@@ -402,11 +402,18 @@ def create_app(backend: Backend) -> FastAPI:
     async def still_placing(_: Request, e: StillPlacing) -> JSONResponse:
         """Refused for now, the user's last call not yet answered; as a conflict, told apart
         from a call refused for the limit's 429."""
-        return JSONResponse({"detail": str(e)}, status_code=409)
+        return JSONResponse({"detail": str(e), "code": "still_placing"}, status_code=409)
 
     @app.exception_handler(CallFailed)
     async def call_failed(_: Request, e: CallFailed) -> JSONResponse:
         return JSONResponse({"detail": str(e)}, status_code=500)
+
+    class _ConversationEnded(Exception):
+        pass
+
+    @app.exception_handler(_ConversationEnded)
+    async def conversation_ended(_: Request, _e: _ConversationEnded) -> JSONResponse:
+        return JSONResponse({"detail": ENDED, "code": "conversation_ended"}, status_code=409)
 
     async def conversation_or_404(conversation_id: str, user_id: str) -> Conversation:
         conversation = await store.get_conversation(conversation_id)
@@ -420,7 +427,7 @@ def create_app(backend: Backend) -> FastAPI:
         """A call into a conversation she has ended (GLOSSARY.md「已结束的对话」) is refused,
         before anything is asked or spent; told apart from the limit's 429."""
         if await store.ended(conversation.id) is not None:
-            raise HTTPException(409, ENDED)
+            raise _ConversationEnded()
 
     async def conversation_to_call(conversation_id: str, user_id: str) -> Conversation:
         """The user's conversation a call is to go into, as `conversation_or_404` finds it,
@@ -671,14 +678,17 @@ def create_app(backend: Backend) -> FastAPI:
         ]
 
     @app.delete("/api/conversations/{conversation_id}", status_code=204)
-    async def delete_conversation(conversation_id: str, user_id: UserId) -> None:
+    async def delete_conversation(conversation_id: str, user_id: UserId) -> Response:
         """Delete a past conversation (GLOSSARY.md「历史对话」), for good; her current one is
         not deleted (409)."""
         conversation = await conversation_or_404(conversation_id, user_id)
         try:
             await store.delete_conversation(conversation)
         except IsCurrent:
-            raise HTTPException(409, "当前对话不能删除") from None
+            return JSONResponse(
+                {"detail": "当前对话不能删除", "code": "is_current"}, status_code=409
+            )
+        return Response(status_code=204)
 
     @app.get("/api/conversations/{conversation_id}/messages")
     async def list_messages(conversation_id: str, user_id: UserId) -> list[dict]:

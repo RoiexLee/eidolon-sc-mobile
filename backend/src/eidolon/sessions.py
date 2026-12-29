@@ -78,15 +78,63 @@ def session_middleware(
     return middleware
 
 
-async def session_user(request: Request) -> User | None:
-    """The user whose session the request's cookie carries, if any; renews the session
-    (and, through the session middleware, the cookie) now and then."""
+def bearer_token(request: Request) -> str | None:
+    """The Bearer token from `Authorization: Bearer <token>`, or None if absent or malformed."""
+    raw = request.headers.get("authorization")
+    if not raw:
+        return None
+    scheme, sep, token = raw.partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return None
+    token = token.strip()
+    return token or None
+
+
+def has_authorization_header(request: Request) -> bool:
+    return "authorization" in request.headers
+
+
+def request_session_token(request: Request) -> tuple[str | None, bool]:
+    """The session token the request carries, and whether it arrived as a Bearer token.
+
+    Security invariant: whenever an `Authorization` header is present, never fall back to
+    `SESSION_COOKIE` — an invalid or non-Bearer header yields `(None, True)` so callers
+    reject it with 401 instead of silently authenticating via cookie.
+    """
+    if has_authorization_header(request):
+        return bearer_token(request), True
+    return request.cookies.get(SESSION_COOKIE), False
+
+
+def is_bearer_request(request: Request) -> bool:
+    """True when the request authenticates via Bearer without carrying a session cookie."""
+    return SESSION_COOKIE not in request.cookies and bearer_token(request) is not None
+
+
+async def cookie_session_user(request: Request) -> User | None:
+    """The user whose session the request's cookie carries, ignoring `Authorization`.
+
+    Admin console routes depend on this so mobile Bearer tokens never reach `/api/admin/*`.
+    """
     backend: "Backend" = request.app.state.backend
     token = request.cookies.get(SESSION_COOKIE)
     session = await backend.store.use_session(token, backend.clock()) if token else None
     if session is None:
         return None
     if session.renewed:
+        request.state.renewed_session = token
+    return session.user
+
+
+async def session_user(request: Request) -> User | None:
+    """The user whose session the request carries (Bearer or cookie), if any; renews the
+    session now and then (setting `Set-Cookie` only for cookie sessions)."""
+    backend: "Backend" = request.app.state.backend
+    token, from_bearer = request_session_token(request)
+    session = await backend.store.use_session(token, backend.clock()) if token else None
+    if session is None:
+        return None
+    if session.renewed and not from_bearer:
         request.state.renewed_session = token
     return session.user
 

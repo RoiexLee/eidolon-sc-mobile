@@ -21,7 +21,7 @@ callback then sends the browser back to the sign-in settings (`/settings/sign-in
 import logging
 import re
 import secrets
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -51,6 +51,13 @@ from eidolon.config import (
 )
 from eidolon.cycles import CyclesOff
 from eidolon.identity import PROVIDER_NAMES, IdentityError
+from eidolon.mobile_auth import (
+    ExchangeRateLimited,
+    MobileAuthStore,
+    is_mobile_state,
+    mobile_callback_url,
+    valid_pkce_challenge,
+)
 from eidolon.moments import MomentsOff
 from eidolon.own_keys import NO_PHOTOS, BroughtKeys, OwnKeyRejected, named_services
 from eidolon.price_catalog import describe_offer, describe_provider, describe_thinking
@@ -62,6 +69,7 @@ from eidolon.sessions import (
     SignedIn,
     UserId,
     clear_session_cookie,
+    request_session_token,
     session_user,
     set_session_cookie,
 )
@@ -85,6 +93,13 @@ def invite_code(invite: str | None) -> str:
 
 class DevLogin(BaseModel):
     name: str = Field(min_length=1, max_length=40)
+
+
+class MobileAuthExchange(BaseModel):
+    """Exchanging a one-time mobile OAuth code and its PKCE verifier for a Bearer token."""
+
+    code: str = Field(min_length=1, max_length=256)
+    code_verifier: str = Field(min_length=43, max_length=128)
 
 
 class Deletion(BaseModel):
@@ -275,6 +290,7 @@ class Consent(BaseModel):
 def add_account_routes(app: FastAPI, backend: Backend) -> None:
     store, settings, clock = backend.store, backend.settings, backend.clock
     accounts, providers = backend.accounts, backend.identity_providers
+    mobile_auth = MobileAuthStore(clock)
 
     def callback_url(provider: str) -> str:
         return f"{settings.public_origin}/api/auth/{provider}/callback"
@@ -294,17 +310,44 @@ def add_account_routes(app: FastAPI, backend: Backend) -> None:
             "providers": [p for p in PROVIDER_NAMES if p in providers],
             "dev_login": settings.dev_login,
             "contact": settings.contact,
+            "mobile_auth": True,
         }
 
     @app.get("/api/auth/{provider}/start")
     async def start_sign_in(
-        provider: str, request: Request, link: bool = False, invite: str | None = None
+        provider: str,
+        request: Request,
+        link: bool = False,
+        invite: str | None = None,
+        client: Literal["web", "mobile"] = "web",
+        code_challenge: str | None = None,
+        code_challenge_method: str | None = None,
     ) -> RedirectResponse:
         """Off to the provider to sign in, through the invite link with the code `invite` if
         given, or with `link`, to link another identity to the signed-in user."""
         identity_provider = providers.get(provider)  # pyright: ignore[reportArgumentType]
         if identity_provider is None:
             raise HTTPException(404, "没有这种登录方式")
+        if client == "mobile":
+            if link:
+                raise HTTPException(422, "移动端请前往网页设置绑定新的登录方式")
+            if code_challenge_method != "S256" or not valid_pkce_challenge(code_challenge):
+                raise HTTPException(422, "缺少有效的 PKCE S256 参数")
+            assert code_challenge is not None
+            state = mobile_auth.issue_state(provider, code_challenge, invite_code(invite))
+            response = RedirectResponse(
+                identity_provider.authorize_url(state, callback_url(provider)), status_code=302
+            )
+            response.set_cookie(
+                STATE_COOKIE,
+                state,
+                max_age=STATE_LIFETIME,
+                path="/api/auth",
+                httponly=True,
+                samesite="lax",
+                secure=settings.domain is not None,
+            )
+            return response
         if link:
             user = await session_user(request)
             if user is None or user.consented_at is None:
@@ -332,16 +375,44 @@ def add_account_routes(app: FastAPI, backend: Backend) -> None:
         state: str | None = None,
         error: str | None = None,
     ) -> RedirectResponse:
-        purpose, expected_provider, expected_state, invite = (
-            request.cookies.get(STATE_COOKIE, "").split(":", 3) + ["", "", ""]
-        )[:4]
-        linking = purpose == "link"
-        back = "/settings/sign-in" if linking else "/login"
+        raw_state_cookie = request.cookies.get(STATE_COOKIE, "")
 
         def go(to: str) -> RedirectResponse:
             response = RedirectResponse(to, status_code=302)
             response.delete_cookie(STATE_COOKIE, path="/api/auth")
             return response
+
+        if is_mobile_state(state) or is_mobile_state(raw_state_cookie):
+            identity_provider = providers.get(provider)  # pyright: ignore[reportArgumentType]
+            if (
+                identity_provider is None
+                or not state
+                or not raw_state_cookie
+                or not secrets.compare_digest(state, raw_state_cookie)
+            ):
+                return go(mobile_callback_url(error="state"))
+            pending = mobile_auth.consume_state(state, provider)
+            if pending is None:
+                return go(mobile_callback_url(error="state"))
+            if error or not code:
+                return go(mobile_callback_url(error="cancelled"))
+            try:
+                identity = await identity_provider.identify(code, callback_url(provider))
+            except IdentityError:
+                log.warning("signing in with %s failed", provider, exc_info=True)
+                return go(mobile_callback_url(error="provider"))
+            try:
+                user = await accounts.sign_in(identity, pending.invite or None)
+            except SignInRefused as e:
+                return go(mobile_callback_url(error=e.reason))
+            auth_code = mobile_auth.issue_code(user.id, pending.code_challenge)
+            return go(mobile_callback_url(code=auth_code))
+
+        purpose, expected_provider, expected_state, invite = (
+            raw_state_cookie.split(":", 3) + ["", "", ""]
+        )[:4]
+        linking = purpose == "link"
+        back = "/settings/sign-in" if linking else "/login"
 
         identity_provider = providers.get(provider)  # pyright: ignore[reportArgumentType]
         if (
@@ -373,12 +444,30 @@ def add_account_routes(app: FastAPI, backend: Backend) -> None:
         await signed_in(user.id, response, request)
         return response
 
+    @app.post("/api/auth/exchange")
+    async def exchange_mobile_code(body: MobileAuthExchange, request: Request) -> dict:
+        """Trade a one-time mobile OAuth code and its PKCE verifier for a Bearer token."""
+        bucket = request.client.host if request.client else "unknown"
+        try:
+            user_id = mobile_auth.exchange_code(body.code, body.code_verifier, bucket=bucket)
+        except ExchangeRateLimited:
+            raise HTTPException(429, "尝试过于频繁，请稍后再试") from None
+        if user_id is None:
+            raise HTTPException(401, "登录码无效或已过期")
+        user = await store.get_user(user_id)
+        if user.banned_at is not None:
+            raise HTTPException(403, "这位用户已被封禁")
+        token = await store.create_session(user.id, clock())
+        return {"token": token}
+
     @app.post("/api/auth/logout", status_code=204)
     async def logout(request: Request, response: Response) -> None:
-        """Sign this browser out; its session ends even if it has already expired."""
-        if token := request.cookies.get(SESSION_COOKIE):
+        """Sign this client out; its session ends even if it has already expired."""
+        token, _ = request_session_token(request)
+        if token:
             await store.end_session(token)
-        clear_session_cookie(response, settings)
+        if SESSION_COOKIE in request.cookies:
+            clear_session_cookie(response, settings)
 
     @app.get("/api/account")
     async def account(user_id: UserId) -> dict:
@@ -442,27 +531,35 @@ def add_account_routes(app: FastAPI, backend: Backend) -> None:
             raise HTTPException(409, "朋友圈没有开放") from None
 
     @app.delete("/api/account/sign-in-methods/{provider}", status_code=204)
-    async def unlink(provider: str, user_id: UserId) -> None:
+    async def unlink(provider: str, user_id: UserId) -> Response:
         """Stop signing in with the identity at `provider`; never the last one."""
         try:
             found = await store.remove_sign_in_method(user_id, provider)
         except LastSignInMethod:
-            raise HTTPException(409, "这是你唯一的登录方式，解绑后就无法再登录了") from None
+            return JSONResponse(
+                {"detail": "这是你唯一的登录方式，解绑后就无法再登录了", "code": "last_sign_in_method"},
+                status_code=409,
+            )
         if not found:
             raise HTTPException(404, "没有绑定这种登录方式")
+        return Response(status_code=204)
 
     @app.post("/api/account/logout-everywhere", status_code=204)
-    async def logout_everywhere(user_id: UserId, response: Response) -> None:
+    async def logout_everywhere(user_id: UserId, request: Request, response: Response) -> None:
         """Sign the user out on every device, this one included."""
         await store.end_sessions(user_id)
-        clear_session_cookie(response, settings)
+        if SESSION_COOKIE in request.cookies:
+            clear_session_cookie(response, settings)
 
     @app.post("/api/account/delete", status_code=204)
-    async def delete_account(body: Deletion, user: SignedIn, response: Response) -> None:
+    async def delete_account(
+        body: Deletion, user: SignedIn, request: Request, response: Response
+    ) -> None:
         """Delete the user and all their data for good, signing them out everywhere; allowed
         before they agree to the terms too."""
         await accounts.delete(user.id)
-        clear_session_cookie(response, settings)
+        if SESSION_COOKIE in request.cookies:
+            clear_session_cookie(response, settings)
 
     own_keys = backend.own_keys
     throttle = Throttle(backend.clock)
@@ -609,8 +706,17 @@ def add_account_routes(app: FastAPI, backend: Backend) -> None:
 
     if settings.dev_login:
 
-        @app.post("/api/auth/dev-login", status_code=204)
-        async def dev_login(body: DevLogin, request: Request, response: Response) -> None:
+        @app.post("/api/auth/dev-login")
+        async def dev_login(
+            body: DevLogin,
+            request: Request,
+            client: Literal["web", "mobile"] = "web",
+        ) -> Response:
             """Sign in as the user with this name, made if there is none (development only)."""
             user = await store.first_user_named(body.name) or await store.create_user(body.name)
+            if client == "mobile":
+                token = await store.create_session(user.id, clock())
+                return JSONResponse({"token": token}, status_code=200)
+            response = Response(status_code=204)
             await signed_in(user.id, response, request)
+            return response

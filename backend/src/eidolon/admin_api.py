@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 
 from eidolon.accounts import is_admin
 from eidolon.assembly import Backend
-from eidolon.sessions import session_user
+from eidolon.sessions import cookie_session_user
 from eidolon.store import User
 
 
@@ -21,7 +21,7 @@ async def admin_user(request: Request) -> User:
     backend: Backend = request.app.state.backend
     if not backend.settings.admin_console:
         raise HTTPException(404)
-    user = await session_user(request)
+    user = await cookie_session_user(request)
     if (
         user is None
         or user.consented_at is None

@@ -16,11 +16,13 @@ from pydantic import BaseModel
 
 from eidolon.assembly import Backend
 from eidolon.moments import AlreadyCommented, CommentInvalid, MomentsOff, NoMoment
-from eidolon.sessions import UserId
+from eidolon.sessions import UserId, is_bearer_request
 
 
 _PICTURE_CACHE = {"Cache-Control": "private, max-age=31536000, immutable"}
 """A moment's picture never changes once posted."""
+
+_NO_STORE = {"Cache-Control": "private, no-store"}
 
 
 class CommentInput(BaseModel):
@@ -51,11 +53,12 @@ def add_moment_routes(app: FastAPI, backend: Backend) -> None:
         return {"unseen": await backend.moments.unseen(user_id)}
 
     @app.get("/api/moments/{moment_id}/image")
-    async def read_picture(moment_id: int, user_id: UserId) -> Response:
+    async def read_picture(moment_id: int, request: Request, user_id: UserId) -> Response:
         image = await backend.moments.picture(user_id, moment_id)
         if image is None:
             raise HTTPException(404, "配图不存在")
-        return Response(image, media_type="image/webp", headers=_PICTURE_CACHE)
+        headers = _NO_STORE if is_bearer_request(request) else _PICTURE_CACHE
+        return Response(image, media_type="image/webp", headers=headers)
 
     @app.put("/api/moments/{moment_id}/like", status_code=204)
     async def like(moment_id: int, user_id: UserId) -> None:

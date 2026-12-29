@@ -5,13 +5,15 @@ on every device, and `/api/letters/{id}/popped` popped up, so it does not again;
 browser's alone to keep. Another's letter, or none, is none (404), to admins too. Whether the
 deployer has letters on or off, the letters written stay to be read."""
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from eidolon.assembly import Backend
-from eidolon.sessions import UserId
+from eidolon.sessions import UserId, is_bearer_request
 
 _VOICE_CACHE = {"Cache-Control": "private, max-age=31536000, immutable"}
 """A letter read aloud never changes once written."""
+
+_NO_STORE = {"Cache-Control": "private, no-store"}
 
 
 def add_letter_routes(app: FastAPI, backend: Backend) -> None:
@@ -28,11 +30,12 @@ def add_letter_routes(app: FastAPI, backend: Backend) -> None:
         return found.shown()
 
     @app.get("/api/letters/{letter_id}/voice/{block}")
-    async def voice(letter_id: int, block: int, user_id: UserId) -> Response:
+    async def voice(letter_id: int, block: int, request: Request, user_id: UserId) -> Response:
         mp3 = await backend.letters.voice(user_id, letter_id, block)
         if mp3 is None:
             raise HTTPException(404, "信不存在")
-        return Response(mp3, media_type="audio/mpeg", headers=_VOICE_CACHE)
+        headers = _NO_STORE if is_bearer_request(request) else _VOICE_CACHE
+        return Response(mp3, media_type="audio/mpeg", headers=headers)
 
     @app.put("/api/letters/{letter_id}/read", status_code=204)
     async def mark_read(letter_id: int, user_id: UserId) -> None:

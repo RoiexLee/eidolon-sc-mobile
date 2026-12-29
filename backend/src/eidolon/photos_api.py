@@ -4,13 +4,15 @@ once sent, at `/api/photos/{id}/image`. Only the user whose conversation it is i
 either; to anyone else, admins too, there is no such photo (404). The picture is the
 browser's alone to keep: never a shared cache's."""
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from eidolon.assembly import Backend
-from eidolon.sessions import UserId
+from eidolon.sessions import UserId, is_bearer_request
 
 _PHOTO_CACHE = {"Cache-Control": "private, max-age=31536000, immutable"}
 """A photo's picture never changes once sent."""
+
+_NO_STORE = {"Cache-Control": "private, no-store"}
 
 NOT_FOUND = "照片不存在"
 
@@ -28,8 +30,9 @@ def add_photo_routes(app: FastAPI, backend: Backend) -> None:
         return {"status": photo.status, "reason": photo.reason}
 
     @app.get("/api/photos/{photo_id}/image")
-    async def read_photo_image(photo_id: str, user_id: UserId) -> Response:
+    async def read_photo_image(photo_id: str, request: Request, user_id: UserId) -> Response:
         image = await store.photo_image(photo_id, user_id)
         if image is None:
             raise HTTPException(404, NOT_FOUND)
-        return Response(image, media_type="image/webp", headers=_PHOTO_CACHE)
+        headers = _NO_STORE if is_bearer_request(request) else _PHOTO_CACHE
+        return Response(image, media_type="image/webp", headers=headers)

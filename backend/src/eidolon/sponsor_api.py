@@ -10,13 +10,14 @@ from pydantic import BaseModel, StrictBool
 
 from eidolon.admin_api import Admin
 from eidolon.assembly import Backend
-from eidolon.sessions import UserId
+from eidolon.sessions import UserId, is_bearer_request
 from eidolon.sponsor import MAX_UPLOAD_BYTES, NotAPicture, SponsorState
 
 _CODE_CACHE = {"Cache-Control": "private, max-age=31536000, immutable"}
 """A code's picture never changes for its version."""
 
 _NOT_KEPT = {"Cache-Control": "no-store"}
+_BEARER_NO_STORE = {"Cache-Control": "private, no-store"}
 
 NOT_FOUND = "没有收款码"
 
@@ -34,13 +35,15 @@ def _described(state: SponsorState) -> dict:
 def add_sponsor_routes(app: FastAPI, backend: Backend) -> None:
     sponsor = backend.sponsor
 
-    async def code_response(asked: str | None) -> Response:
+    async def code_response(asked: str | None, *, no_store: bool = False) -> Response:
         """The code there is; kept for good only if it is the version `asked` for."""
         found = await sponsor.image()
         if found is None:
             raise HTTPException(404, NOT_FOUND)
         image, version = found
-        headers = _CODE_CACHE if asked == version else _NOT_KEPT
+        headers = (
+            _BEARER_NO_STORE if no_store else (_CODE_CACHE if asked == version else _NOT_KEPT)
+        )
         return Response(image, media_type="image/png", headers=headers)
 
     @app.get("/api/admin/sponsor")
@@ -77,8 +80,8 @@ def add_sponsor_routes(app: FastAPI, backend: Backend) -> None:
         return await code_response(v)
 
     @app.get("/api/sponsor/image")
-    async def user_code(_: UserId, v: str | None = None) -> Response:
+    async def user_code(request: Request, _: UserId, v: str | None = None) -> Response:
         """The code, only while users are shown it."""
         if (await sponsor.state()).version is None:
             raise HTTPException(404, NOT_FOUND)
-        return await code_response(v)
+        return await code_response(v, no_store=is_bearer_request(request))
