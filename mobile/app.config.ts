@@ -69,6 +69,11 @@ const config: ExpoConfig = {
           compileSdkVersion: 37,
           targetSdkVersion: 37,
           minSdkVersion: 26,
+          extraProguardRules: [
+            "-dontwarn org.webrtc.**",
+            "-keep class org.webrtc.** { *; }",
+            "-keep class com.oney.WebRTCModule.** { *; }",
+          ].join("\n"),
         },
       },
     ],

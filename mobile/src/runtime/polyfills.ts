@@ -2,7 +2,7 @@
 // upstream `@/lib/*` modules evaluate.
 
 import "react-native-url-polyfill/auto";
-import "@formatjs/intl-supportedvaluesof/polyfill";
+import "@formatjs/intl-supportedvaluesof/polyfill.js";
 
 type Listener = (event: { type: string }) => void;
 
