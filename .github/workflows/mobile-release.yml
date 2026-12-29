@@ -130,8 +130,8 @@ jobs:
             exit 1
           fi
 
-          echo "=== readelf -l ${TARGET_SO} ==="
-          "$READELF_BIN" -l "$TARGET_SO"
+          echo "=== readelf -lW ${TARGET_SO} ==="
+          "$READELF_BIN" -lW "$TARGET_SO"
 
           python3 - "$READELF_BIN" "$SO_DIR" <<'PY'
           import pathlib, re, subprocess, sys
@@ -147,22 +147,15 @@ jobs:
           failures = []
 
           for so_path in so_files:
-              out = subprocess.check_output([readelf_bin, "-l", str(so_path)], text=True)
+              out = subprocess.check_output([readelf_bin, "-lW", str(so_path)], text=True)
               loads = []
               for line in out.splitlines():
                   stripped = line.strip()
-                  if stripped.startswith("LOAD"):
-                      tokens = stripped.split()
-                      align_tok = tokens[-1]
-                      if re.match(r"^0x[0-9a-fA-F]+$", align_tok):
-                          loads.append(int(align_tok, 16))
-              if not loads:
-                  lines = out.splitlines()
-                  for idx, line in enumerate(lines):
-                      if line.strip().startswith("LOAD") and idx + 1 < len(lines):
-                          m = re.search(r"(0x[0-9a-fA-F]+)\s*$", lines[idx + 1].strip())
-                          if m:
-                              loads.append(int(m.group(1), 16))
+                  if stripped.startswith("LOAD "):
+                      # Wide readelf (`-lW`) prints each PT_LOAD on a single line ending with Align (`0x4000`).
+                      m = re.search(r"(0x[0-9a-fA-F]+)\s*$", stripped)
+                      if m:
+                          loads.append(int(m.group(1), 16))
               if not loads:
                   failures.append((so_path.name, "no PT_LOAD segments"))
                   continue
