@@ -39,16 +39,8 @@ import { getActiveServerOrigin } from "@mobile/runtime/storage";
 export type { MicInUse };
 export { getCallSpeakerEnabled, setCallSpeakerEnabled };
 
-/** Pipecat's standard RTVI events, not server messages: her voice starts or stops playing
- * (stopping at once when she is interrupted), the user starts or stops speaking. */
-export type Speaking = { type: (typeof SPEAKING)[number] };
-
-export const SPEAKING = [
-  "bot-started-speaking",
-  "bot-stopped-speaking",
-  "user-started-speaking",
-  "user-stopped-speaking",
-] as const;
+import { SPEAKING, type Speaking } from "@mobile/adapters/callTypes";
+export { SPEAKING, type Speaking };
 
 export type CallHandlers = {
   /** The microphone is open, the call still dialing. On phones opening it puts the system into

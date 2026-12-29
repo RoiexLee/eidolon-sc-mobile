@@ -9,6 +9,8 @@ export default defineConfig({
   resolve: {
     alias: {
       "@mobile": path.resolve(__dirname, "src"),
+      "@/lib/call": path.resolve(__dirname, "src/adapters/callTypes.ts"),
+      "@/lib/readAloud": path.resolve(__dirname, "src/adapters/readAloud.native.ts"),
       "@": path.resolve(repoRoot, "frontend/src"),
     },
   },
