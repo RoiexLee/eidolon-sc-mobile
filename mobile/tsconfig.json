@@ -1,0 +1,27 @@
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "lib": ["ES2022"],
+    "baseUrl": ".",
+    "paths": {
+      "@mobile/*": ["./src/*"],
+      "@/lib/apiTransport": ["./src/adapters/apiTransport.native.ts"],
+      "@/lib/call": ["./src/adapters/call.native.ts"],
+      "@/lib/readAloud": ["./src/adapters/readAloud.native.ts"],
+      "@/*": ["../frontend/src/*"]
+    }
+  },
+  "include": [
+    "app/**/*.ts",
+    "app/**/*.tsx",
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "app.config.ts",
+    ".expo/types/**/*.ts",
+    "expo-env.d.ts"
+  ],
+  "exclude": ["node_modules", "ios", "android"]
+}

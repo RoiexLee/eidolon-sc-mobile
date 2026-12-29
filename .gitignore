@@ -34,3 +34,14 @@ deploy/event-names.toml
 /.scratch/photos/prototype/tags/contact_sheet.png
 
 __pycache__/
+
+# 移动端 Expo CNG 构建产物与原生生成目录（由 expo prebuild 按需生成）
+/mobile/node_modules/
+/mobile/.expo/
+/mobile/ios/
+/mobile/android/
+/mobile/dist/
+/mobile/build/
+/mobile/*.ipa
+/mobile/*.apk
+/mobile/*.aab

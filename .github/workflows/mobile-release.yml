@@ -1,0 +1,477 @@
+# 移动端双端自动出包（Android APK + iOS 未签名 IPA + SideStore Source JSON v2）
+# 触发：推送 `mobile-v*` 标签，或手动 workflow_dispatch。
+name: Mobile Release
+
+on:
+  push:
+    tags:
+      - "mobile-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（例如 0.1.0 或 0.1.0-alpha.1；留空则读取 mobile/package.json）"
+        type: string
+        required: false
+      draft:
+        description: "以草稿形式创建 GitHub Release"
+        type: boolean
+        default: false
+      prerelease:
+        description: "标记为预发布版本（Prerelease）"
+        type: boolean
+        default: true
+
+concurrency:
+  group: mobile-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  android-apk:
+    name: Build Android APK (16 KB Gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve release version metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#mobile-v}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION#mobile-v}"
+            VERSION="${VERSION#v}"
+            TAG="mobile-v${VERSION}"
+          else
+            VERSION="$(node -p "require('./mobile/package.json').version")"
+            TAG="mobile-v${VERSION}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Expo prebuild (Android)
+        working-directory: mobile
+        env:
+          CI: "1"
+          EXPO_NO_TELEMETRY: "1"
+        run: npx expo prebuild --platform android --clean
+
+      - name: Build Android Release APK
+        working-directory: mobile/android
+        env:
+          ORG_GRADLE_PROJECT_versionName: ${{ steps.meta.outputs.version }}
+          ORG_GRADLE_PROJECT_versionCode: ${{ steps.meta.outputs.build_number }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Locate built APK
+        id: apk
+        working-directory: mobile
+        run: |
+          mkdir -p dist
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            SRC="android/app/build/outputs/apk/release/app-release.apk"
+          else
+            SRC="$(find android/app/build/outputs/apk/release -maxdepth 2 -name '*.apk' | head -n 1)"
+          fi
+          if [ -z "${SRC}" ] || [ ! -f "${SRC}" ]; then
+            echo "::error::未找到 Gradle 构建产出的 APK 文件"
+            exit 1
+          fi
+          cp "${SRC}" dist/EidolonSC-android.apk
+          echo "path=mobile/dist/EidolonSC-android.apk" >> "$GITHUB_OUTPUT"
+          ls -lh dist/EidolonSC-android.apk
+
+      - name: Gate - Verify all arm64-v8a native libs 16 KB ELF alignment (0x4000)
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(mktemp -d)"
+          unzip -q -o mobile/dist/EidolonSC-android.apk 'lib/arm64-v8a/*.so' -d "$WORK_DIR" || true
+
+          SO_DIR="$WORK_DIR/lib/arm64-v8a"
+          TARGET_SO="$SO_DIR/libjingle_peerconnection_so.so"
+          if [ ! -f "$TARGET_SO" ]; then
+            echo "::error::APK 中未找到 lib/arm64-v8a/libjingle_peerconnection_so.so，无法通过 16 KB 对齐门禁"
+            find "$WORK_DIR" -type f || true
+            exit 1
+          fi
+
+          READELF_BIN="$(command -v readelf || command -v llvm-readelf || true)"
+          if [ -z "$READELF_BIN" ]; then
+            echo "::error::未找到 readelf / llvm-readelf 工具"
+            exit 1
+          fi
+
+          echo "=== readelf -l ${TARGET_SO} ==="
+          "$READELF_BIN" -l "$TARGET_SO"
+
+          python3 - "$READELF_BIN" "$SO_DIR" <<'PY'
+          import pathlib, re, subprocess, sys
+
+          readelf_bin = sys.argv[1]
+          so_dir = pathlib.Path(sys.argv[2])
+          so_files = sorted(so_dir.glob("*.so"))
+          if not so_files:
+              print("::error::未在 lib/arm64-v8a 中找到任何 .so 文件", file=sys.stderr)
+              sys.exit(1)
+
+          min_align = 0x4000
+          failures = []
+
+          for so_path in so_files:
+              out = subprocess.check_output([readelf_bin, "-l", str(so_path)], text=True)
+              loads = []
+              for line in out.splitlines():
+                  stripped = line.strip()
+                  if stripped.startswith("LOAD"):
+                      tokens = stripped.split()
+                      align_tok = tokens[-1]
+                      if re.match(r"^0x[0-9a-fA-F]+$", align_tok):
+                          loads.append(int(align_tok, 16))
+              if not loads:
+                  lines = out.splitlines()
+                  for idx, line in enumerate(lines):
+                      if line.strip().startswith("LOAD") and idx + 1 < len(lines):
+                          m = re.search(r"(0x[0-9a-fA-F]+)\s*$", lines[idx + 1].strip())
+                          if m:
+                              loads.append(int(m.group(1), 16))
+              if not loads:
+                  failures.append((so_path.name, "no PT_LOAD segments"))
+                  continue
+              bad = [hex(a) for a in loads if a < min_align or (a % min_align) != 0]
+              if bad:
+                  failures.append((so_path.name, f"unaligned PT_LOAD: {bad}"))
+              else:
+                  print(f"OK {so_path.name}: {[hex(a) for a in loads]}")
+
+          if failures:
+              for name, reason in failures:
+                  print(f"::error::16 KB 对齐门禁失败：{name} ({reason})", file=sys.stderr)
+              sys.exit(1)
+          print(f"PASS: All {len(so_files)} arm64-v8a shared libraries satisfy 16 KB (0x4000) ELF page alignment.")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: mobile/dist/EidolonSC-android.apk
+          if-no-files-found: error
+
+  ios-unsigned-ipa:
+    name: Build iOS Unsigned IPA (SideStore Gate)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Resolve release version metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#mobile-v}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION#mobile-v}"
+            VERSION="${VERSION#v}"
+            TAG="mobile-v${VERSION}"
+          else
+            VERSION="$(node -p "require('./mobile/package.json').version")"
+            TAG="mobile-v${VERSION}"
+          fi
+          # CFBundleShortVersionString must be numeric dot-separated (e.g. 0.1.0)
+          MARKETING_VERSION="$(echo "${VERSION}" | sed -E 's/-.*$//')"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "marketing_version=${MARKETING_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Expo prebuild (iOS)
+        working-directory: mobile
+        env:
+          CI: "1"
+          EXPO_NO_TELEMETRY: "1"
+        run: npx expo prebuild --platform ios --clean
+
+      - name: CocoaPods install
+        working-directory: mobile/ios
+        run: pod install --repo-update
+
+      - name: Xcode unsigned archive
+        working-directory: mobile/ios
+        env:
+          MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(find . -maxdepth 1 -name '*.xcworkspace' -print | head -n 1)"
+          if [ -z "$WORKSPACE" ]; then
+            echo "::error::未找到生成的 .xcworkspace"
+            exit 1
+          fi
+          SCHEME="$(xcodebuild -workspace "$WORKSPACE" -list -json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          schemes = data.get("workspace", {}).get("schemes", [])
+          preferred = [s for s in schemes if "Eidolon" in s and "Tests" not in s]
+          print(preferred[0] if preferred else schemes[0])
+          ')"
+          echo "Archiving workspace=${WORKSPACE} scheme=${SCHEME} version=${MARKETING_VERSION} (${BUILD_NUMBER})"
+
+          xcodebuild archive \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$PWD/build/EidolonSC.xcarchive" \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Strip _CodeSignature & Run SideStore Gate Assertions
+        run: |
+          set -euo pipefail
+          ARCHIVE_APPS="mobile/ios/build/EidolonSC.xcarchive/Products/Applications"
+          APP_SRC="$(find "$ARCHIVE_APPS" -maxdepth 1 -name '*.app' -print | head -n 1)"
+          if [ -z "$APP_SRC" ] || [ ! -d "$APP_SRC" ]; then
+            echo "::error::Archive 中未找到 .app 产物"
+            exit 1
+          fi
+
+          STAGE_DIR="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload" mobile/dist
+          cp -R "$APP_SRC" "$STAGE_DIR/Payload/"
+          APP_DIR="$(find "$STAGE_DIR/Payload" -maxdepth 1 -name '*.app' -print | head -n 1)"
+
+          # SideStore Gate 1: No PlugIns/ (App Extensions) or Watch/
+          if [ -d "$APP_DIR/PlugIns" ]; then
+            echo "::error::SideStore 门禁失败：检测到非法 PlugIns/ 目录（免费 Apple ID 禁止 App Extensions）"
+            ls -la "$APP_DIR/PlugIns"
+            exit 1
+          fi
+          if [ -d "$APP_DIR/Watch" ]; then
+            echo "::error::SideStore 门禁失败：检测到非法 Watch/ 目录"
+            exit 1
+          fi
+
+          # SideStore Gate 2: Info.plist & Entitlements checks (MUST run BEFORE stripping *.xcent)
+          python3 - "$APP_DIR" "mobile/ios" <<'PY'
+          import pathlib, plistlib, sys
+
+          app_dir = pathlib.Path(sys.argv[1])
+          ios_dir = pathlib.Path(sys.argv[2])
+
+          info_plist_path = app_dir / "Info.plist"
+          with info_plist_path.open("rb") as f:
+              info = plistlib.load(f)
+
+          bg_modes = info.get("UIBackgroundModes") or []
+          if "voip" in bg_modes:
+              print(f"::error::SideStore 门禁失败：Info.plist UIBackgroundModes 含非法 voip: {bg_modes}", file=sys.stderr)
+              sys.exit(1)
+
+          ats = info.get("NSAppTransportSecurity") or {}
+          if ats.get("NSAllowsArbitraryLoads") is True:
+              print("::error::安全门禁失败：Info.plist 不得开启 NSAllowsArbitraryLoads=true", file=sys.stderr)
+              sys.exit(1)
+
+          FORBIDDEN_ENTITLEMENTS = {
+              "com.apple.security.application-groups",
+              "aps-environment",
+              "com.apple.developer.associated-domains",
+              "com.apple.developer.applesignin",
+              "keychain-access-groups",
+              "com.apple.developer.icloud-container-identifiers",
+              "com.apple.developer.pushkit.unrestricted-voip",
+          }
+
+          for ent_path in list(ios_dir.rglob("*.entitlements")) + list(app_dir.rglob("*.xcent")):
+              with ent_path.open("rb") as f:
+                  ent = plistlib.load(f) or {}
+              bad_keys = sorted(set(ent.keys()) & FORBIDDEN_ENTITLEMENTS)
+              if bad_keys:
+                  print(
+                      f"::error::SideStore 门禁失败：{ent_path} 包含付费/不兼容 Entitlements: {bad_keys}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          print(
+              "PASS: SideStore gate verified (no PlugIns/, no Watch/, no forbidden entitlements, "
+              f"CFBundleShortVersionString={info.get('CFBundleShortVersionString')}, "
+              f"CFBundleVersion={info.get('CFBundleVersion')})."
+          )
+          PY
+
+          # Strip all signature directories and provisioning profiles so SideStore can re-sign cleanly.
+          find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} +
+          find "$APP_DIR" -name "embedded.mobileprovision" -type f -delete
+          find "$APP_DIR" -name "archived-expanded-entitlements.xcent" -type f -delete
+
+          # Package unsigned IPA
+          (cd "$STAGE_DIR" && zip -qry "$GITHUB_WORKSPACE/mobile/dist/EidolonSC-unsigned.ipa" Payload)
+          ls -lh mobile/dist/EidolonSC-unsigned.ipa
+
+      - name: Generate SideStore Source JSON v2
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/EidolonSC-unsigned.ipa"
+          node mobile/scripts/generate-sidestore-source.mjs \
+            --version "${MARKETING_VERSION}" \
+            --build-number "${BUILD_NUMBER}" \
+            --download-url "${DOWNLOAD_URL}" \
+            --ipa "mobile/dist/EidolonSC-unsigned.ipa" \
+            --min-os "16.4" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --notes "Eidolon-SC Mobile ${TAG} (Build ${BUILD_NUMBER}) - 适用于 SideStore 安装的未签名 iOS 版本。" \
+            --out "mobile/dist/sidestore-source.json"
+          cat mobile/dist/sidestore-source.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: |
+            mobile/dist/EidolonSC-unsigned.ipa
+            mobile/dist/sidestore-source.json
+          if-no-files-found: error
+
+  release:
+    name: Publish Mobile GitHub Release
+    needs: [android-apk, ios-unsigned-ipa]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: dist
+
+      - name: Verify release artifacts & create GitHub Release
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          for f in dist/EidolonSC-android.apk dist/EidolonSC-unsigned.ipa dist/sidestore-source.json; do
+            if [ ! -f "$f" ]; then
+              echo "::error::缺少发布产物：$f"
+              exit 1
+            fi
+          done
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#mobile-v}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION#mobile-v}"
+            VERSION="${VERSION#v}"
+            TAG="mobile-v${VERSION}"
+          else
+            VERSION="$(node -p "require('./mobile/package.json').version")"
+            TAG="mobile-v${VERSION}"
+          fi
+
+          APK_SHA="$(sha256sum dist/EidolonSC-android.apk | awk '{print $1}')"
+          IPA_SHA="$(sha256sum dist/EidolonSC-unsigned.ipa | awk '{print $1}')"
+          SOURCE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/sidestore-source.json"
+
+          cat > "$RUNNER_TEMP/mobile-release-notes.md" <<EOF
+          ## Eidolon-SC Mobile ${TAG}
+
+          ### 安装方式
+          - **Android**：下载 \`EidolonSC-android.apk\` 直接安装（已通过 16 KB ELF 页对齐校验）。
+          - **iOS（SideStore）**：下载 \`EidolonSC-unsigned.ipa\` 通过 SideStore 导入重签安装，或在 SideStore 中订阅本版软件源：
+            \`${SOURCE_URL}\`
+
+          ### SHA-256 校验值
+          - \`EidolonSC-android.apk\`: \`${APK_SHA}\`
+          - \`EidolonSC-unsigned.ipa\`: \`${IPA_SHA}\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/EidolonSC-android.apk \
+              dist/EidolonSC-unsigned.ipa \
+              dist/sidestore-source.json \
+              --clobber
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/mobile-release-notes.md"
+          else
+            FLAGS=()
+            if [ "${INPUT_DRAFT:-false}" = "true" ]; then
+              FLAGS+=(--draft)
+            fi
+            if [ "${INPUT_PRERELEASE:-false}" = "true" ] || echo "$VERSION" | grep -q "-"; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              dist/EidolonSC-android.apk \
+              dist/EidolonSC-unsigned.ipa \
+              dist/sidestore-source.json \
+              --target "$GITHUB_SHA" \
+              --title "Eidolon-SC Mobile ${TAG}" \
+              --notes-file "$RUNNER_TEMP/mobile-release-notes.md" \
+              "${FLAGS[@]}"
+          fi

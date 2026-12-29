@@ -1,0 +1,79 @@
+# 移动端 CI：仅在移动端代码、同仓共享前端逻辑或移动端后端契约测试变更时触发。
+name: Mobile CI
+
+on:
+  pull_request:
+    paths:
+      - "mobile/**"
+      - "frontend/src/lib/**"
+      - "frontend/src/i18n/**"
+      - "backend/tests/test_mobile_contract.py"
+      - ".github/workflows/mobile-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "mobile/**"
+      - "frontend/src/lib/**"
+      - "frontend/src/i18n/**"
+      - "backend/tests/test_mobile_contract.py"
+      - ".github/workflows/mobile-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: mobile-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  mobile-checks:
+    name: Mobile Typecheck & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install mobile dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Mobile unit tests
+        run: npm test
+
+      - name: Upstream shared domain logic tests
+        run: npm run test:upstream
+
+  backend-mobile-contract:
+    name: Backend Mobile Contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          working-directory: backend
+          enable-cache: true
+
+      - run: uv sync --locked
+
+      - name: Run mobile backend contract tests
+        run: uv run pytest tests/test_mobile_contract.py -o faulthandler_timeout=120
