@@ -66,8 +66,8 @@ const config: ExpoConfig = {
           deploymentTarget: "16.4",
         },
         android: {
-          compileSdkVersion: 36,
-          targetSdkVersion: 36,
+          compileSdkVersion: 37,
+          targetSdkVersion: 37,
           minSdkVersion: 26,
         },
       },
