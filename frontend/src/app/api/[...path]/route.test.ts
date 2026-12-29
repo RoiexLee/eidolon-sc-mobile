@@ -78,4 +78,14 @@ describe("forwarding /api/* to the backend", () => {
     expect(res.headers.get("content-disposition")).toBe('attachment; filename="eidolon-data-package-2026-10-19.zip"');
     expect(res.headers.get("content-length")).toBe("3");
   });
+
+  it("forwards Authorization Bearer headers for mobile clients", async () => {
+    const fetch = backendAnswers(() => new Response(JSON.stringify({ id: "u1" }), { status: 200 }));
+
+    const res = await get("account", { authorization: "Bearer mobile-tok" });
+
+    const sent = new Headers(fetch.mock.calls[0][1].headers);
+    expect(sent.get("authorization")).toBe("Bearer mobile-tok");
+    expect(res.status).toBe(200);
+  });
 });

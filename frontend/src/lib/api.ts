@@ -20,8 +20,17 @@ import type { ServedBody } from "@/lib/barMixer";
 import type { VisitEvent } from "@/lib/barVisit";
 import type { Letter, LetterSummary } from "@/lib/letter";
 import type { Rewarded } from "@/lib/rewards";
-import { detectTimezone } from "@/lib/timezone";
+import {
+  CONSENT_REQUIRED,
+  api,
+  apiHeaders,
+  followRedirect,
+  readServerSentEvents,
+  redirectFor,
+} from "@/lib/apiTransport";
 import type { Speaking } from "@/lib/call";
+
+export { CONSENT_REQUIRED, api, apiHeaders, followRedirect, redirectFor };
 import type { Said } from "@/lib/readAloud";
 import type { Emotion, Nod } from "@/lib/standAnimations";
 import type { Stats, StatsRange } from "@/lib/stats";
@@ -394,18 +403,6 @@ const OVER_LIMIT = 429;
  * is done with gifts while they are not open, told apart by their bodies. */
 const CONFLICT = 409;
 
-/** The status of a request from a user who has not yet agreed to the privacy policy and
- * terms of use. */
-export const CONSENT_REQUIRED = 428;
-
-/** The page a response sends the browser to before it can go on, if any: the landing page,
- * to sign in there, when it is not signed in; agreeing to the terms when the user has not yet. */
-export function redirectFor(status: number): string | null {
-  if (status === 401) return "/";
-  if (status === CONSENT_REQUIRED) return "/consent";
-  return null;
-}
-
 export async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const body = await res.json().catch(() => null);
@@ -443,32 +440,14 @@ function describe(detail: unknown): string | undefined {
   return typeof first === "string" ? first.replace(/^Value error, /, "") : undefined;
 }
 
-/** The headers every backend request carries besides the session cookie: the time zone
- * this browser reports. */
-export function apiHeaders(init?: HeadersInit): Headers {
-  const headers = new Headers(init);
-  headers.set("x-timezone", detectTimezone());
-  return headers;
-}
-
-/** Sends the browser to the page a response says it must go to first, unless it is there. */
-export function followRedirect(res: Response): void {
-  const to = redirectFor(res.status);
-  if (to && window.location.pathname !== to) window.location.assign(to);
-}
-
-/** fetch() for the backend API, which every request from the browser goes through: it carries
- * the time zone header, and sends the browser on when it has to sign in, or agree to the terms,
- * first. Read the response with `json` or `expectNoContent` for the backend's reason on failure. */
-export async function api(path: string, init: RequestInit = {}): Promise<Response> {
-  const res = await fetch(path, { ...init, headers: apiHeaders(init.headers) });
-  followRedirect(res);
-  return res;
-}
-
 /** The ways to sign in the backend offers, and how to reach the deployer (null if the
  * deployer gave none), which a banned user is told. */
-export type SignInOptions = { providers: Provider[]; dev_login: boolean; contact: string | null };
+export type SignInOptions = {
+  providers: Provider[];
+  dev_login: boolean;
+  contact: string | null;
+  mobile_auth?: boolean;
+};
 
 /** What the landing page shows that belongs to no one character. `memory_still_url`: its act about
  * memory as one picture, for visitors who see no animation, in the stands' bucket; null unless the
@@ -1083,26 +1062,5 @@ export async function readAloud(said: Said, userId: string): Promise<ArrayBuffer
 
 /** The server-sent events of a response, each as it arrives; a refusal thrown as `json` throws it. */
 async function* serverSentEvents<T>(res: Response): AsyncGenerator<T> {
-  if (!res.ok || !res.body) {
-    await json(res);
-    return;
-  }
-  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += value;
-    let end;
-    while ((end = buffer.indexOf("\n\n")) >= 0) {
-      const frame = buffer.slice(0, end);
-      buffer = buffer.slice(end + 2);
-      const data = frame
-        .split("\n")
-        .filter((line) => line.startsWith("data: "))
-        .map((line) => line.slice(6))
-        .join("\n");
-      if (data) yield JSON.parse(data) as T;
-    }
-  }
+  yield* readServerSentEvents<T>(res, json);
 }
