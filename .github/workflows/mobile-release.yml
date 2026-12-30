@@ -20,6 +20,14 @@ on:
         description: "标记为预发布版本（Prerelease）"
         type: boolean
         default: true
+      platforms:
+        description: "选择要编译的平台（日常快速验证可单选 android 或 ios）"
+        type: choice
+        default: "both"
+        options:
+          - "both"
+          - "android"
+          - "ios"
       ios_runner:
         description: "iOS 构建机标签（macos-26-intel 自带 Xcode 26 / Swift 6.2 且避开 arm64 拥堵）"
         type: choice
@@ -39,6 +47,7 @@ permissions:
 jobs:
   android-apk:
     name: Build Android APK (16 KB Gate)
+    if: ${{ github.event_name == 'push' || inputs.platforms != 'ios' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -196,6 +205,7 @@ jobs:
 
   ios-unsigned-ipa:
     name: Build iOS Unsigned IPA (SideStore Gate)
+    if: ${{ github.event_name == 'push' || inputs.platforms != 'android' }}
     runs-on: ${{ inputs.ios_runner || 'macos-26-intel' }}
     timeout-minutes: 90
     steps:
@@ -410,21 +420,32 @@ jobs:
   release:
     name: Publish Mobile GitHub Release
     needs: [android-apk, ios-unsigned-ipa]
+    if: >-
+      ${{
+        always() && !cancelled() &&
+        (needs.android-apk.result == 'success' || needs.android-apk.result == 'skipped') &&
+        (needs.ios-unsigned-ipa.result == 'success' || needs.ios-unsigned-ipa.result == 'skipped') &&
+        (needs.android-apk.result == 'success' || needs.ios-unsigned-ipa.result == 'success')
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      HAS_ANDROID: ${{ needs.android-apk.result == 'success' }}
+      HAS_IOS: ${{ needs.ios-unsigned-ipa.result == 'success' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v4
+        if: ${{ needs.android-apk.result == 'success' }}
         with:
           name: android-apk
           path: dist
 
       - uses: actions/download-artifact@v4
+        if: ${{ needs.ios-unsigned-ipa.result == 'success' }}
         with:
           name: ios-unsigned-ipa
           path: dist
@@ -437,12 +458,21 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh dist/
-          for f in dist/EidolonSC-android.apk dist/EidolonSC-unsigned.ipa dist/sidestore-source.json; do
-            if [ ! -f "$f" ]; then
-              echo "::error::缺少发布产物：$f"
+
+          UPLOAD_FILES=()
+          NOTES_INSTALL=""
+          NOTES_SHA=""
+
+          if [ "${HAS_ANDROID}" = "true" ]; then
+            if [ ! -f dist/EidolonSC-android.apk ]; then
+              echo "::error::缺少发布产物：dist/EidolonSC-android.apk"
               exit 1
             fi
-          done
+            UPLOAD_FILES+=(dist/EidolonSC-android.apk)
+            APK_SHA="$(sha256sum dist/EidolonSC-android.apk | awk '{print $1}')"
+            NOTES_INSTALL="${NOTES_INSTALL}- **Android**：下载 \`EidolonSC-android.apk\` 直接安装（已通过 16 KB ELF 页对齐校验）。"$'\n'
+            NOTES_SHA="${NOTES_SHA}- \`EidolonSC-android.apk\`: \`${APK_SHA}\`"$'\n'
+          fi
 
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
@@ -456,30 +486,34 @@ jobs:
             TAG="mobile-v${VERSION}"
           fi
 
-          APK_SHA="$(sha256sum dist/EidolonSC-android.apk | awk '{print $1}')"
-          IPA_SHA="$(sha256sum dist/EidolonSC-unsigned.ipa | awk '{print $1}')"
-          SOURCE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/sidestore-source.json"
+          if [ "${HAS_IOS}" = "true" ]; then
+            for f in dist/EidolonSC-unsigned.ipa dist/sidestore-source.json; do
+              if [ ! -f "$f" ]; then
+                echo "::error::缺少发布产物：$f"
+                exit 1
+              fi
+            done
+            UPLOAD_FILES+=(dist/EidolonSC-unsigned.ipa dist/sidestore-source.json)
+            IPA_SHA="$(sha256sum dist/EidolonSC-unsigned.ipa | awk '{print $1}')"
+            SOURCE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/sidestore-source.json"
+            NOTES_INSTALL="${NOTES_INSTALL}- **iOS（SideStore）**：下载 \`EidolonSC-unsigned.ipa\` 通过 SideStore 导入重签安装，或在 SideStore 中订阅本版软件源："$'\n'"  \`${SOURCE_URL}\`"$'\n'
+            NOTES_SHA="${NOTES_SHA}- \`EidolonSC-unsigned.ipa\`: \`${IPA_SHA}\`"$'\n'
+          fi
 
           cat > "$RUNNER_TEMP/mobile-release-notes.md" <<EOF
           ## Eidolon-SC Mobile ${TAG}
 
           ### 安装方式
-          - **Android**：下载 \`EidolonSC-android.apk\` 直接安装（已通过 16 KB ELF 页对齐校验）。
-          - **iOS（SideStore）**：下载 \`EidolonSC-unsigned.ipa\` 通过 SideStore 导入重签安装，或在 SideStore 中订阅本版软件源：
-            \`${SOURCE_URL}\`
-
+          ${NOTES_INSTALL}
           ### SHA-256 校验值
-          - \`EidolonSC-android.apk\`: \`${APK_SHA}\`
-          - \`EidolonSC-unsigned.ipa\`: \`${IPA_SHA}\`
+          ${NOTES_SHA}
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/EidolonSC-android.apk \
-              dist/EidolonSC-unsigned.ipa \
-              dist/sidestore-source.json \
-              --clobber
-            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/mobile-release-notes.md"
+            gh release upload "$TAG" "${UPLOAD_FILES[@]}" --clobber
+            if [ "${HAS_ANDROID}" = "true" ] && [ "${HAS_IOS}" = "true" ]; then
+              gh release edit "$TAG" --notes-file "$RUNNER_TEMP/mobile-release-notes.md"
+            fi
           else
             FLAGS=()
             if [ "${INPUT_DRAFT:-false}" = "true" ]; then
@@ -489,9 +523,7 @@ jobs:
               FLAGS+=(--prerelease)
             fi
             gh release create "$TAG" \
-              dist/EidolonSC-android.apk \
-              dist/EidolonSC-unsigned.ipa \
-              dist/sidestore-source.json \
+              "${UPLOAD_FILES[@]}" \
               --target "$GITHUB_SHA" \
               --title "Eidolon-SC Mobile ${TAG}" \
               --notes-file "$RUNNER_TEMP/mobile-release-notes.md" \

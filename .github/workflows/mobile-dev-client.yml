@@ -1,0 +1,182 @@
+# 一次性开发壳构建（Expo Dev Client）：装进手机后，日常改界面/JS 走手机热点或 Wi-Fi
+# 连电脑 `npx expo start --dev-client --lan` 即可 1 秒热刷新，无需每次重编原生包。
+# 仅在构建期临时安装 `expo-dev-client`，不污染正式 Release 包。
+name: Mobile Dev Client
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "选择要编译的开发壳平台"
+        type: choice
+        default: "android"
+        options:
+          - "android"
+          - "ios"
+          - "both"
+      ios_runner:
+        description: "iOS 构建机标签"
+        type: choice
+        default: "macos-26-intel"
+        options:
+          - "macos-26-intel"
+          - "macos-26"
+          - "macos-latest"
+
+concurrency:
+  group: mobile-dev-client-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  android-dev-client:
+    name: Build Android Dev Client APK
+    if: ${{ inputs.platforms != 'ios' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install mobile dependencies & temporary expo-dev-client
+        working-directory: mobile
+        env:
+          EXPO_NO_TELEMETRY: "1"
+        run: |
+          npm ci
+          npx expo install expo-dev-client
+
+      - name: Bundle public assets
+        working-directory: mobile
+        run: npm run build:assets
+
+      - name: Expo prebuild (Android)
+        working-directory: mobile
+        env:
+          CI: "1"
+          EXPO_NO_TELEMETRY: "1"
+        run: npx expo prebuild --platform android --clean
+
+      - name: Build Android Debug Dev Client APK
+        working-directory: mobile/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug -PreactNativeArchitectures=arm64-v8a --no-daemon
+
+      - name: Package dev APK artifact
+        working-directory: mobile
+        run: |
+          mkdir -p dist
+          SRC="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$SRC" ]; then
+            SRC="$(find android/app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)"
+          fi
+          cp "$SRC" dist/EidolonSC-dev-android.apk
+          ls -lh dist/EidolonSC-dev-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-dev-client-apk
+          path: mobile/dist/EidolonSC-dev-android.apk
+          if-no-files-found: error
+
+  ios-dev-client:
+    name: Build iOS Dev Client Unsigned IPA
+    if: ${{ inputs.platforms != 'android' }}
+    runs-on: ${{ inputs.ios_runner || 'macos-26-intel' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Print Xcode and Swift version
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install mobile dependencies & temporary expo-dev-client
+        working-directory: mobile
+        env:
+          EXPO_NO_TELEMETRY: "1"
+        run: |
+          npm ci
+          npx expo install expo-dev-client
+
+      - name: Bundle public assets
+        working-directory: mobile
+        run: npm run build:assets
+
+      - name: Expo prebuild (iOS)
+        working-directory: mobile
+        env:
+          CI: "1"
+          EXPO_NO_TELEMETRY: "1"
+        run: npx expo prebuild --platform ios --clean
+
+      - name: CocoaPods install
+        working-directory: mobile/ios
+        run: pod install --repo-update
+
+      - name: Xcode Debug unsigned archive
+        working-directory: mobile/ios
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(find . -maxdepth 1 -name '*.xcworkspace' -print | head -n 1)"
+          SCHEME="$(xcodebuild -workspace "$WORKSPACE" -list -json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          schemes = data.get("workspace", {}).get("schemes", [])
+          preferred = [s for s in schemes if "Eidolon" in s and "Tests" not in s]
+          print(preferred[0] if preferred else schemes[0])
+          ')"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/EidolonSC-dev.xcarchive" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" \
+            archive
+
+      - name: Package unsigned Dev IPA
+        run: |
+          set -euo pipefail
+          mkdir -p mobile/dist
+          APP_SRC="$(find mobile/ios/build/EidolonSC-dev.xcarchive/Products/Applications -maxdepth 1 -name '*.app' -print | head -n 1)"
+          STAGE_DIR="$(mktemp -d)"
+          mkdir -p "$STAGE_DIR/Payload"
+          cp -R "$APP_SRC" "$STAGE_DIR/Payload/"
+          APP_DIR="$STAGE_DIR/Payload/$(basename "$APP_SRC")"
+          find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} +
+          find "$APP_DIR" -name "embedded.mobileprovision" -type f -delete
+          find "$APP_DIR" -name "archived-expanded-entitlements.xcent" -type f -delete
+          (cd "$STAGE_DIR" && zip -qry "$GITHUB_WORKSPACE/mobile/dist/EidolonSC-dev-unsigned.ipa" Payload)
+          ls -lh mobile/dist/EidolonSC-dev-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-dev-client-ipa
+          path: mobile/dist/EidolonSC-dev-unsigned.ipa
+          if-no-files-found: error
