@@ -13,6 +13,7 @@ import { AdminEntry } from "@/components/AdminEntry";
 import { DeleteAccount } from "@/components/DeleteAccount";
 import { LegalFooter } from "@/components/LegalFooter";
 import { MomentsPage } from "@/components/moments/MomentsPage";
+import { OwnKeysSettings } from "@/components/OwnKeysSettings";
 import { PageShell } from "@/components/app/PageShell";
 import { SubpageHeader } from "@/components/app/SubpageHeader";
 import { AchievementsSubpage } from "@/components/play/AchievementsSubpage";
@@ -34,7 +35,14 @@ import { playSubpage } from "@/lib/playRoute";
 import { calendarWho } from "@/lib/schedule";
 import { settingsCategory, type SettingsCategory } from "@/lib/settingsCategory";
 
+import {
+  hasLocalEnhancementKeys,
+  pushEnhancementKeysToBackend,
+  readLocalEnhancementKeys,
+} from "./bridge/localEnhancementKeys";
 import { syncAllStoredOwnKeys } from "./bridge/ownKeysSync";
+import { getRuntimeMode, isNativeWebView } from "./bridge/transportClient";
+import { LocalEnhancementKeysSection } from "./components/LocalEnhancementKeysSection";
 import { RuntimeModeSection } from "./components/RuntimeModeSection";
 import {
   NotFoundError,
@@ -114,6 +122,14 @@ function AboutPage() {
 }
 
 function SettingsRouteContent({ category }: { category: SettingsCategory }) {
+  if (category === "own-keys") {
+    return (
+      <SettingsPane category="own-keys">
+        <OwnKeysSettings />
+        <LocalEnhancementKeysSection />
+      </SettingsPane>
+    );
+  }
   if (category === "sign-in") {
     return (
       <SettingsPane category="sign-in">
@@ -212,6 +228,26 @@ function AppRoutes() {
 export function App() {
   useEffect(() => {
     syncAllStoredOwnKeys();
+
+    const storedEnhancement = readLocalEnhancementKeys();
+    if (!hasLocalEnhancementKeys(storedEnhancement)) return;
+
+    let active = true;
+    const syncEnhancement = async () => {
+      try {
+        if (isNativeWebView()) {
+          const snapshot = await getRuntimeMode();
+          if (!active || snapshot.mode !== "local") return;
+        }
+        await pushEnhancementKeysToBackend(storedEnhancement);
+      } catch {
+        // Ignore silent startup sync failures.
+      }
+    };
+    void syncEnhancement();
+    return () => {
+      active = false;
+    };
   }, []);
 
   return (

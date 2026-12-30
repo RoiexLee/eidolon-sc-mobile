@@ -6,19 +6,37 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 
-import type { LLMOffer, LLMProvider } from "@/lib/llmProviders";
+import {
+  BAILIAN_REGIONS,
+  FISH_AUDIO_MODELS,
+  IMAGE_FORMATS,
+  LLM_PROTOCOLS,
+  STT_PROVIDERS,
+  type LocalOwnKeys,
+} from "@/lib/localOwnKeys";
+import { REASONING_EFFORTS } from "@/lib/reasoningEffort";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
-import { LLM_PROVIDER_PRESETS } from "@mobile/engine/llm/presets";
-import type { LlmEndpointConfig, LocalLlmSettings, ReasoningEffort } from "@mobile/engine/llm/types";
+import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
+import { findProviderPresetByBaseUrl } from "@mobile/engine/llm/presets";
+import type {
+  LlmEndpointConfig,
+  LlmProtocol,
+  LocalLlmSettings,
+  ReasoningEffort,
+} from "@mobile/engine/llm/types";
 import { LocalRouter } from "@mobile/engine/router/localRouter";
 import { isLocalSseResponse, LOCAL_SSE_STREAM } from "@mobile/engine/router/sseSymbol";
+import { createServiceStatusTracker } from "@mobile/engine/serviceStatus";
+
+const DEV_ENHANCEMENT_KEYS_PREF = "dev_enhancement_keys";
+const DEV_OWN_KEYS_PREF = "dev_own_keys";
 
 interface DevRuntime {
   router: LocalRouter;
   store: LocalStore;
-  updateSettingsFromBody: (bodyText: string | undefined) => void;
+  updateOwnKeysFromBody: (bodyText: string | undefined) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -38,27 +56,39 @@ const MIME_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
 };
 
-const VALID_EFFORTS = new Set<string>(["none", "minimal", "low", "medium", "high", "xhigh"]);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isOneOf<T extends string>(value: unknown, known: readonly T[]): value is T {
+  return typeof value === "string" && (known as readonly string[]).includes(value);
+}
+
+function normalizeProtocol(raw: unknown): LlmProtocol {
+  if (raw === "anthropic") return "anthropic";
+  if (raw === "responses") return "responses";
+  return "openai";
+}
 
 function toEndpointConfig(raw: unknown): LlmEndpointConfig | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const apiKey = typeof obj.api_key === "string" ? obj.api_key.trim() : "";
-  const baseUrl = typeof obj.base_url === "string" ? obj.base_url.trim() : "";
-  const model = typeof obj.model === "string" ? obj.model.trim() : "";
+  if (!isRecord(raw)) return null;
+  const apiKey = typeof raw.api_key === "string" ? raw.api_key.trim() : "";
+  const baseUrl = typeof raw.base_url === "string" ? raw.base_url.trim() : "";
+  const model = typeof raw.model === "string" ? raw.model.trim() : "";
   if (!apiKey || !baseUrl || !model) return null;
-  const protocol = obj.protocol === "anthropic" ? "anthropic" : "openai";
-  const effort =
-    typeof obj.reasoning_effort === "string" && VALID_EFFORTS.has(obj.reasoning_effort)
-      ? (obj.reasoning_effort as ReasoningEffort)
-      : null;
+  const protocol = normalizeProtocol(raw.protocol);
+  const effort = isOneOf(raw.reasoning_effort, REASONING_EFFORTS)
+    ? (raw.reasoning_effort as ReasoningEffort)
+    : null;
+  const preset = findProviderPresetByBaseUrl(baseUrl);
   return {
-    providerId: "custom",
+    providerId: preset?.id ?? "custom",
     protocol,
     baseUrl,
     apiKey,
     model,
-    reasoningEffort: effort,
+    ...(effort ? { reasoningEffort: effort } : {}),
+    ...(isRecord(raw.extra_body) ? { extraBody: raw.extra_body } : {}),
   };
 }
 
@@ -67,7 +97,7 @@ function readEnvDefaultSettings(): LocalLlmSettings | null {
   if (!apiKey) return null;
   const baseUrl = (process.env.EIDOLON_LLM_BASE_URL || "https://api.openai.com/v1").trim();
   const model = (process.env.EIDOLON_LLM_MODEL || "gpt-4.1-mini").trim();
-  const protocol = process.env.EIDOLON_LLM_PROTOCOL === "anthropic" ? "anthropic" : "openai";
+  const protocol = normalizeProtocol(process.env.EIDOLON_LLM_PROTOCOL);
   return {
     chat: {
       providerId: "env",
@@ -79,34 +109,131 @@ function readEnvDefaultSettings(): LocalLlmSettings | null {
   };
 }
 
+function mergeOwnKeys(prev: LocalOwnKeys, incoming: Record<string, unknown>): LocalOwnKeys {
+  const next: LocalOwnKeys = { ...prev };
+
+  if (isRecord(incoming.llm)) {
+    const raw = incoming.llm;
+    if (
+      typeof raw.api_key === "string" &&
+      raw.api_key.trim() &&
+      typeof raw.base_url === "string" &&
+      raw.base_url.trim() &&
+      typeof raw.model === "string" &&
+      raw.model.trim() &&
+      isOneOf(raw.protocol, LLM_PROTOCOLS)
+    ) {
+      next.llm = {
+        api_key: raw.api_key.trim(),
+        base_url: raw.base_url.trim(),
+        model: raw.model.trim(),
+        protocol: raw.protocol,
+        ...(isOneOf(raw.reasoning_effort, REASONING_EFFORTS)
+          ? { reasoning_effort: raw.reasoning_effort }
+          : {}),
+        ...(isOneOf(raw.call_reasoning_effort, REASONING_EFFORTS)
+          ? { call_reasoning_effort: raw.call_reasoning_effort }
+          : {}),
+        ...(isRecord(raw.extra_body) ? { extra_body: raw.extra_body } : {}),
+      };
+    }
+  }
+
+  if (isRecord(incoming.memory_llm)) {
+    const raw = incoming.memory_llm;
+    if (
+      typeof raw.api_key === "string" &&
+      raw.api_key.trim() &&
+      typeof raw.base_url === "string" &&
+      raw.base_url.trim() &&
+      typeof raw.model === "string" &&
+      raw.model.trim() &&
+      isOneOf(raw.protocol, LLM_PROTOCOLS)
+    ) {
+      next.memory_llm = {
+        api_key: raw.api_key.trim(),
+        base_url: raw.base_url.trim(),
+        model: raw.model.trim(),
+        protocol: raw.protocol,
+        ...(isOneOf(raw.reasoning_effort, REASONING_EFFORTS)
+          ? { reasoning_effort: raw.reasoning_effort }
+          : {}),
+        ...(isRecord(raw.extra_body) ? { extra_body: raw.extra_body } : {}),
+      };
+    }
+  } else if ("memory_llm" in incoming && incoming.memory_llm === null) {
+    delete next.memory_llm;
+  }
+
+  if (isRecord(incoming.tts) && typeof incoming.tts.api_key === "string" && incoming.tts.api_key.trim()) {
+    next.tts = {
+      api_key: incoming.tts.api_key.trim(),
+      ...(isOneOf(incoming.tts.model, FISH_AUDIO_MODELS) ? { model: incoming.tts.model } : {}),
+    };
+  }
+
+  if (
+    isRecord(incoming.stt) &&
+    typeof incoming.stt.api_key === "string" &&
+    incoming.stt.api_key.trim() &&
+    isOneOf(incoming.stt.provider, STT_PROVIDERS)
+  ) {
+    next.stt = {
+      api_key: incoming.stt.api_key.trim(),
+      provider: incoming.stt.provider,
+      ...(incoming.stt.provider === "bailian" && isOneOf(incoming.stt.region, BAILIAN_REGIONS)
+        ? { region: incoming.stt.region }
+        : {}),
+    };
+  }
+
+  if (
+    isRecord(incoming.image) &&
+    isOneOf(incoming.image.api_format, IMAGE_FORMATS) &&
+    typeof incoming.image.base_url === "string" &&
+    incoming.image.base_url.trim() &&
+    typeof incoming.image.api_key === "string" &&
+    incoming.image.api_key.trim() &&
+    typeof incoming.image.model === "string" &&
+    incoming.image.model.trim()
+  ) {
+    next.image = {
+      api_format: incoming.image.api_format,
+      base_url: incoming.image.base_url.trim(),
+      api_key: incoming.image.api_key.trim(),
+      model: incoming.image.model.trim(),
+    };
+  }
+
+  return next;
+}
+
+function ownKeysToSettings(
+  ownKeys: LocalOwnKeys,
+  fallback: LocalLlmSettings | null,
+): LocalLlmSettings | null {
+  const chat = toEndpointConfig(ownKeys.llm);
+  if (!chat) return fallback;
+  const background = toEndpointConfig(ownKeys.memory_llm);
+  return { chat, background };
+}
+
+function readStoredJson<T>(store: LocalStore, key: string, fallback: T): T {
+  const raw = store.getLocalPref(key);
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 /**
  * Rewrites `bundle://...` asset URIs in JSON responses into `/bundled/...` so browser preview
  * loads avatars, SCSP avatars, backgrounds, and signatures directly from `mobile/assets/bundled/`.
  */
 function rewriteBundleUris(text: string): string {
   return text.replace(/"bundle:\/\/([^"]+)"/g, '"/bundled/$1"');
-}
-
-function buildPresetProviders(): LLMProvider[] {
-  return LLM_PROVIDER_PRESETS.filter((p) => p.id !== "custom" && p.baseUrl).map((p) => ({
-    id: p.id,
-    name: p.name,
-    protocol: p.protocol === "anthropic" ? "anthropic" : "chat-completions",
-    base_url: p.baseUrl,
-    base_urls: [p.baseUrl],
-  }));
-}
-
-function buildPresetModels(providerId: string): LLMOffer[] {
-  const preset = LLM_PROVIDER_PRESETS.find((p) => p.id === providerId);
-  if (!preset || !preset.baseUrl) return [];
-  const protocol = preset.protocol === "anthropic" ? "anthropic" : "chat-completions";
-  return preset.models.map((m) => ({
-    model: m.id,
-    name: m.label,
-    protocol,
-    base_url: preset.baseUrl,
-  }));
 }
 
 async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
@@ -120,8 +247,17 @@ async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
 function createRuntime(dbPath: string): DevRuntime {
   const db = openNodeSqlite(dbPath);
   const store = new LocalStore(db);
+  const statusTracker = createServiceStatusTracker();
+  const envDefaults = readEnvDefaultSettings();
 
-  let cachedSettings: LocalLlmSettings | null = readEnvDefaultSettings();
+  let cachedOwnKeys: LocalOwnKeys = readStoredJson<LocalOwnKeys>(store, DEV_OWN_KEYS_PREF, {});
+  let cachedSettings: LocalLlmSettings | null = ownKeysToSettings(cachedOwnKeys, envDefaults);
+  let cachedEnhancementKeys: LocalEnhancementKeys = readStoredJson<LocalEnhancementKeys>(
+    store,
+    DEV_ENHANCEMENT_KEYS_PREF,
+    {},
+  );
+
   const activeAborts = new Set<AbortController>();
   const registerAbort = (controller: AbortController) => {
     activeAborts.add(controller);
@@ -129,20 +265,21 @@ function createRuntime(dbPath: string): DevRuntime {
   };
 
   const getSettings = () => cachedSettings;
+  const getOwnKeys = () => cachedOwnKeys;
+  const getEnhancementKeys = () => cachedEnhancementKeys;
+  const setEnhancementKeys = async (keys: LocalEnhancementKeys) => {
+    cachedEnhancementKeys = keys;
+    await store.setLocalPref(DEV_ENHANCEMENT_KEYS_PREF, JSON.stringify(keys));
+  };
 
-  const updateSettingsFromBody = (bodyText: string | undefined) => {
+  const updateOwnKeysFromBody = async (bodyText: string | undefined) => {
     if (!bodyText) return;
     try {
       const parsed = JSON.parse(bodyText) as Record<string, unknown>;
-      const ownKeys =
-        parsed.own_keys && typeof parsed.own_keys === "object" && !Array.isArray(parsed.own_keys)
-          ? (parsed.own_keys as Record<string, unknown>)
-          : null;
-      if (!ownKeys) return;
-      const chat = toEndpointConfig(ownKeys.llm);
-      if (!chat) return;
-      const background = toEndpointConfig(ownKeys.memory_llm);
-      cachedSettings = { chat, background };
+      if (!isRecord(parsed.own_keys)) return;
+      cachedOwnKeys = mergeOwnKeys(cachedOwnKeys, parsed.own_keys);
+      cachedSettings = ownKeysToSettings(cachedOwnKeys, envDefaults);
+      await store.setLocalPref(DEV_OWN_KEYS_PREF, JSON.stringify(cachedOwnKeys));
     } catch {
       // Non-JSON body; ignore.
     }
@@ -151,6 +288,9 @@ function createRuntime(dbPath: string): DevRuntime {
   const engine = new LocalConversationEngine({
     store,
     getSettings,
+    getEnhancementKeys,
+    statusTracker,
+    enableMemoryExtraction: true,
     registerAbort,
   });
 
@@ -158,19 +298,23 @@ function createRuntime(dbPath: string): DevRuntime {
     store,
     engine,
     getSettings,
+    statusTracker,
+    getEnhancementKeys,
+    setEnhancementKeys,
+    getOwnKeys,
     registerAbort,
   });
 
   return {
     router,
     store,
-    updateSettingsFromBody,
+    updateOwnKeysFromBody,
     async close() {
       for (const ctrl of Array.from(activeAborts)) {
         ctrl.abort();
       }
       activeAborts.clear();
-      await engine.waitForPendingTitles().catch(() => {});
+      await engine.waitForPendingBackground().catch(() => {});
       await store.close().catch(() => {});
     },
   };
@@ -225,26 +369,6 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     }
 
     const method = (req.method ?? "GET").toUpperCase();
-    const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
-
-    // Supply built-in provider/model presets so `/settings/own-keys` picker works out of the box in dev preview.
-    if (parsedUrl.pathname === "/api/account/keys/llm/providers" && method === "GET") {
-      res.statusCode = 200;
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ providers: buildPresetProviders() }));
-      return;
-    }
-    const providerModelsMatch = /^\/api\/account\/keys\/llm\/providers\/([^/]+)\/models$/.exec(
-      parsedUrl.pathname,
-    );
-    if (providerModelsMatch && method === "GET") {
-      const providerId = decodeURIComponent(providerModelsMatch[1]);
-      res.statusCode = 200;
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ models: buildPresetModels(providerId) }));
-      return;
-    }
-
     const controller = new AbortController();
     const onClose = () => controller.abort();
     req.on("close", onClose);
@@ -261,7 +385,7 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
         const raw = await readRequestBody(req);
         if (raw.length > 0) {
           bodyText = raw.toString("utf8");
-          runtime.updateSettingsFromBody(bodyText);
+          await runtime.updateOwnKeysFromBody(bodyText);
         }
       }
 

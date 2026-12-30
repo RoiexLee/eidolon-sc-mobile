@@ -3,13 +3,20 @@
 
 import {
   NATIVE_BRIDGE_CALLBACK,
+  type LocalEnhancementKeys,
   type NativeToWebMessage,
   type RuntimeModeKind,
   type RuntimeModeSnapshot,
   type WebToNativeMessage,
 } from "@mobile/bridge/protocol";
 
-export type { NativeToWebMessage, RuntimeModeKind, RuntimeModeSnapshot, WebToNativeMessage };
+export type {
+  LocalEnhancementKeys,
+  NativeToWebMessage,
+  RuntimeModeKind,
+  RuntimeModeSnapshot,
+  WebToNativeMessage,
+};
 
 interface ReactNativeWebViewHandle {
   postMessage(message: string): void;
@@ -211,4 +218,9 @@ export function openNativeUrl(url: string): boolean {
 /** Shares a base64-encoded image through the native share sheet. */
 export function shareNativeImage(filename: string, base64: string): boolean {
   return postToNative({ type: "native.shareImage", filename, base64 });
+}
+
+/** Syncs optional local enhancement keys (`judge` / `embedding` / `rerank`) to the native vault. */
+export function syncEnhancementKeys(keys: LocalEnhancementKeys): boolean {
+  return postToNative({ type: "enhancementKeys.sync", keys });
 }
