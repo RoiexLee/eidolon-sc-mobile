@@ -1,0 +1,98 @@
+// Public bundled catalog loader and API Character mapper.
+
+import type { Character, Greeting } from "@/lib/api";
+import rawPublicCatalog from "../../generated/publicCatalog.json";
+import type { BundledCharacter, BundledWorld, PublicCatalog } from "../catalogTypes";
+
+let testCatalogOverride: PublicCatalog | null = null;
+let loadedCatalog: PublicCatalog | null = null;
+
+const PAIRED_TAGS = ["whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful"];
+const PAIRED_TAG_RE = new RegExp(`</?(?:${PAIRED_TAGS.join("|")})>`, "g");
+const BRACKET_CUE_RE = /\[[A-Za-z][A-Za-z ,'-]*\]/g;
+const MULTI_SPACE_RE = / {2,}/g;
+
+/** Removes voice delivery cues (e.g. `[shyly]`, `<whisper>...</whisper>`) for display text. */
+function stripDeliveryCues(text: string): string {
+  return text
+    .replace(BRACKET_CUE_RE, "")
+    .replace(PAIRED_TAG_RE, "")
+    .replace(MULTI_SPACE_RE, " ")
+    .trim();
+}
+
+export function getPublicCatalog(): PublicCatalog {
+  if (testCatalogOverride !== null) {
+    return testCatalogOverride;
+  }
+  if (loadedCatalog === null) {
+    loadedCatalog = rawPublicCatalog as unknown as PublicCatalog;
+  }
+  return loadedCatalog;
+}
+
+export function setPublicCatalogForTest(catalog: PublicCatalog | null): void {
+  testCatalogOverride = catalog;
+}
+
+export function listBundledCharacters(): BundledCharacter[] {
+  return [...getPublicCatalog().characters].sort((a, b) => {
+    const aNull = a.idol_id === null ? 1 : 0;
+    const bNull = b.idol_id === null ? 1 : 0;
+    if (aNull !== bNull) return aNull - bNull;
+    return (a.idol_id ?? 0) - (b.idol_id ?? 0);
+  });
+}
+
+export function getBundledCharacter(id: string): BundledCharacter | undefined {
+  return getPublicCatalog().characters.find((c) => c.id === id);
+}
+
+export function toApiCharacter(char: BundledCharacter, world: BundledWorld): Character {
+  let unit: string | null = null;
+  let unit_reading: string | null = null;
+  let unit_order: number | null = null;
+
+  const units = world?.units ?? [];
+  for (let i = 0; i < units.length; i += 1) {
+    if (units[i].members.includes(char.name)) {
+      unit = units[i].name;
+      unit_reading = units[i].reading ?? null;
+      unit_order = i;
+      break;
+    }
+  }
+
+  let greeting: Greeting | null = null;
+  if (char.greeting && char.greeting_subtitle) {
+    greeting = {
+      ja: stripDeliveryCues(char.greeting),
+      subtitle: char.greeting_subtitle,
+      audio_url: null,
+    };
+  }
+
+  return {
+    id: char.id,
+    name: char.name,
+    intro: char.intro,
+    avatar_url: char.avatar_uri,
+    scsp_avatar_url: char.scsp_avatar_uri,
+    color: char.color,
+    birthday: char.birthday ?? "",
+    background_url: char.background_uri,
+    stand: null,
+    idol_id: char.idol_id,
+    short_name: char.short_name || null,
+    name_zh: char.name_zh || null,
+    name_kana: char.name_kana || null,
+    name_romaji: char.name_romaji || null,
+    unit,
+    unit_reading,
+    unit_order,
+    greeting,
+    call_opener: null,
+    call_poster_url: null,
+    voxels_url: null,
+  };
+}

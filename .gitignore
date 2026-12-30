@@ -45,3 +45,5 @@ __pycache__/
 /mobile/*.ipa
 /mobile/*.apk
 /mobile/*.aab
+/mobile/src/generated/
+/mobile/assets/bundled/

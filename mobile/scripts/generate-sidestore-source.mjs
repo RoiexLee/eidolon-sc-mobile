@@ -31,6 +31,7 @@ const APP_PERMISSIONS = {
     NSMicrophoneUsageDescription: "用于与 283 事务所的角色进行实时语音通话。",
     NSPhotoLibraryAddUsageDescription: "用于将角色发来的照片与统计分享图保存到相册。",
     NSLocationWhenInUseUsageDescription: "用于在制作人档案中自动查找你所在的城市，不会保存精确位置。",
+    NSLocalNetworkUsageDescription: "用于连接局域网内的自托管 Eidolon-SC 服务器或静态资源源。",
   },
 };
 
@@ -123,7 +124,7 @@ async function main() {
     name: "Eidolon-SC",
     subtitle: "和 283 事务所的偶像说说话",
     description:
-      "Eidolon-SC 自托管移动端客户端（非官方粉丝作品），支持文字对话与实时语音通话。",
+      "Eidolon-SC 移动端客户端（非官方粉丝作品）：内置 29 位角色填 API Key 开箱即聊，并支持切换连接自托管服务器进行实时语音通话。",
     ...(iconURL ? { iconURL } : {}),
     ...(website ? { website } : {}),
     tintColor: TINT_COLOR,
@@ -135,7 +136,7 @@ async function main() {
         developerName: "Eidolon-SC",
         subtitle: "和 283 事务所的偶像说说话",
         localizedDescription:
-          "连接你的自托管 Eidolon-SC 服务器，与 283 事务所的偶像进行文字对话与实时语音通话。非官方粉丝作品，与版权方无关；角色由 AI 扮演。",
+          "开箱即用的 283 事务所角色对话客户端：默认纯本地独立运行（内置 29 位角色，填入大语言模型 API Key 即可聊天，数据仅存本机），亦可在设置中连接自托管 Eidolon-SC 服务器体验完整语音通话。非官方粉丝作品，与版权方无关；角色由 AI 扮演。",
         ...(iconURL ? { iconURL } : {}),
         tintColor: TINT_COLOR,
         category: "social",

@@ -3,7 +3,7 @@ import type { ExpoConfig } from "expo/config";
 const config: ExpoConfig = {
   name: "Eidolon-SC",
   slug: "eidolon-sc-mobile",
-  version: "0.1.0",
+  version: "0.2.0",
   scheme: "eidolon-sc",
   orientation: "portrait",
   userInterfaceStyle: "automatic",
@@ -20,6 +20,7 @@ const config: ExpoConfig = {
       NSMicrophoneUsageDescription: "用于与 283 事务所的角色进行实时语音通话。",
       NSPhotoLibraryAddUsageDescription: "用于将角色发来的照片与统计分享图保存到相册。",
       NSLocationWhenInUseUsageDescription: "用于在制作人档案中自动查找你所在的城市，不会保存精确位置。",
+      NSLocalNetworkUsageDescription: "用于连接局域网内的自托管 Eidolon-SC 服务器或静态资源源。",
     },
     entitlements: {},
   },
@@ -45,6 +46,13 @@ const config: ExpoConfig = {
     "expo-router",
     "expo-secure-store",
     "expo-font",
+    [
+      "expo-sqlite",
+      {
+        enableFTS: true,
+        useSQLCipher: false,
+      },
+    ],
     [
       "expo-splash-screen",
       {
