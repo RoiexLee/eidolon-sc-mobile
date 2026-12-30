@@ -40,6 +40,8 @@ const config: ExpoConfig = {
       "android.permission.POST_NOTIFICATIONS",
       "android.permission.BLUETOOTH_CONNECT",
       "android.permission.WAKE_LOCK",
+      "android.permission.ACCESS_COARSE_LOCATION",
+      "android.permission.ACCESS_FINE_LOCATION",
     ],
   },
   plugins: [

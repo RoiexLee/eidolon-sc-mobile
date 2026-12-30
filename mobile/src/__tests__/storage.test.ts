@@ -58,23 +58,28 @@ import {
   bootstrapMobileStorage,
   clearLocalEnhancementKeys,
   clearLocalLlmSettings,
+  createLocalAssetSourceUrlStore,
   createLocalEnhancementKeysStore,
   createLocalLlmStore,
   createScopedLocalStorage,
   getAppMode,
   getBootState,
+  getLocalAssetSourceUrl,
   getLocalEnhancementKeys,
   getLocalLlmSettings,
   hasLocalLlmKey,
+  LOCAL_ASSET_SOURCE_URL_VAULT_KEY,
   LOCAL_ENHANCEMENT_KEYS_VAULT_KEY,
   LOCAL_SCOPE_ID,
   LOCAL_USER_ID,
   saveLocalLlmSettings,
   setAppMode,
+  setLocalAssetSourceUrl,
   setLocalEnhancementKeys,
   StorageNotReadyError,
   syncWebOwnKeysToNativeStorage,
   syncWebOwnKeysToVault,
+  validateLocalAssetSourceUrl,
   type StorageBackend,
 } from "@mobile/runtime/storage";
 
@@ -652,6 +657,75 @@ describe("bootstrapMobileStorage & dual-mode lifecycle", () => {
     const unready = createLocalEnhancementKeysStore(() => null);
     expect(unready.get()).toEqual({});
     expect(() => unready.set(sampleKeys)).toThrow(StorageNotReadyError);
+    expect(() => unready.clear()).toThrow(StorageNotReadyError);
+  });
+
+  it("persists local external assetSourceUrl with path prefixes in Vault and rejects invalid URLs", async () => {
+    await bootstrapMobileStorage();
+
+    expect(getLocalAssetSourceUrl()).toBeNull();
+
+    // Preserves path prefix and strips trailing slash for localhost, LAN, Tailscale, host.docker.internal, and HTTPS.
+    await setLocalAssetSourceUrl("http://localhost:9000/eidolon-stand/");
+    expect(getLocalAssetSourceUrl()).toBe("http://localhost:9000/eidolon-stand");
+
+    // Stored strictly in encrypted Vault under eidolon.assetSourceUrl.local, never in plain MMKV.
+    const vaultMap = mockState.mmkvStores.get("eidolon-own-keys");
+    expect(vaultMap?.get(LOCAL_ASSET_SOURCE_URL_VAULT_KEY)).toBe(
+      "http://localhost:9000/eidolon-stand",
+    );
+    const plainValues = Array.from(mockState.mmkvStores.get("eidolon-prefs")?.values() ?? []);
+    expect(plainValues.some((v) => v.includes("eidolon-stand"))).toBe(false);
+
+    await setLocalAssetSourceUrl("http://host.docker.internal:9000/eidolon-stand");
+    expect(getLocalAssetSourceUrl()).toBe("http://host.docker.internal:9000/eidolon-stand");
+
+    await setLocalAssetSourceUrl("http://192.168.1.25:9000/bucket/prefix///");
+    expect(getLocalAssetSourceUrl()).toBe("http://192.168.1.25:9000/bucket/prefix");
+
+    await setLocalAssetSourceUrl("http://100.64.2.3:9000/stands");
+    expect(getLocalAssetSourceUrl()).toBe("http://100.64.2.3:9000/stands");
+
+    await setLocalAssetSourceUrl("https://cdn.example.com/eidolon-stand/");
+    expect(getLocalAssetSourceUrl()).toBe("https://cdn.example.com/eidolon-stand");
+
+    await setLocalAssetSourceUrl("cdn.example.com/assets/");
+    expect(getLocalAssetSourceUrl()).toBe("https://cdn.example.com/assets");
+
+    // Rejects public cleartext HTTP and unsafe schemes without clobbering the saved value.
+    await expect(setLocalAssetSourceUrl("http://example.com/eidolon-stand")).rejects.toThrow(
+      /HTTPS/,
+    );
+    await expect(setLocalAssetSourceUrl("javascript:alert(1)")).rejects.toThrow();
+    await expect(setLocalAssetSourceUrl("file:///etc/passwd")).rejects.toThrow();
+    await expect(setLocalAssetSourceUrl("ftp://example.com/stand")).rejects.toThrow();
+    expect(getLocalAssetSourceUrl()).toBe("https://cdn.example.com/assets");
+
+    // Validation helper checks directly.
+    expect(validateLocalAssetSourceUrl("http://localhost:9000/eidolon-stand/")).toEqual({
+      ok: true,
+      url: "http://localhost:9000/eidolon-stand",
+    });
+    expect(validateLocalAssetSourceUrl("http://example.com/stand").ok).toBe(false);
+
+    // Independent from localStorage.clear() and ownKeys / enhancementKeys clears.
+    globalThis.localStorage.clear();
+    clearLocalEnhancementKeys();
+    expect(getLocalAssetSourceUrl()).toBe("https://cdn.example.com/assets");
+
+    // Clearing via null or blank string removes the Vault entry cleanly.
+    await setLocalAssetSourceUrl(null);
+    expect(getLocalAssetSourceUrl()).toBeNull();
+    expect(vaultMap?.has(LOCAL_ASSET_SOURCE_URL_VAULT_KEY)).toBe(false);
+
+    await setLocalAssetSourceUrl("https://assets.example.com/v1");
+    await setLocalAssetSourceUrl("   ");
+    expect(getLocalAssetSourceUrl()).toBeNull();
+
+    // Pure store throws StorageNotReadyError when vault is null.
+    const unready = createLocalAssetSourceUrlStore(() => null);
+    expect(unready.get()).toBeNull();
+    expect(() => unready.set("https://assets.example.com")).toThrow(StorageNotReadyError);
     expect(() => unready.clear()).toThrow(StorageNotReadyError);
   });
 });

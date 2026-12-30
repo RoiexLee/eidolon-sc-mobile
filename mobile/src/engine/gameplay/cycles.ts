@@ -12,6 +12,7 @@ import type {
 } from "@/lib/cycles";
 import type { LocalStore } from "@mobile/engine/db/store";
 import type { SqlDatabase } from "@mobile/engine/db/types";
+import { getTrueHerCycleState } from "@mobile/engine/gameplay/herCycle";
 import { getBundledCharacter, listBundledCharacters } from "@mobile/engine/prompt/catalog";
 import { effectiveTimeZone } from "@mobile/engine/prompt/producer";
 import { getZonedDateTimeParts } from "@mobile/engine/prompt/today";
@@ -312,7 +313,10 @@ function parseRecordId(recordId: string): number {
   return numeric;
 }
 
-/** Returns `"period"` / `"premenstrual"` when the character is currently in her cycle days, else `null`. */
+/**
+ * Returns `"period"` / `"premenstrual"` when the character is currently in her true hidden
+ * cycle days (ADR-0029), else `null`. Independent of manual user cycle records.
+ */
 export function getCharacterHerDays(
   store: LocalStore,
   characterId: string,
@@ -320,15 +324,11 @@ export function getCharacterHerDays(
   now: Date = new Date(),
 ): "period" | "premenstrual" | null {
   if (!isCyclesEnabled(store)) return null;
-  const today = producerTodayIso(store, deviceTimeZone, now);
-  const records = readHerRecordsInTx(store.getDatabase(), characterId);
-  const est = estimateCycle(records, today);
-  const status = est?.today;
-  if (!status) return null;
-  return status.kind === "premenstrual" ? "premenstrual" : "period";
+  const tz = effectiveTimeZone(store.getProfile(), deviceTimeZone);
+  return getTrueHerCycleState(store, characterId, tz, now).daysKind;
 }
 
-/** Whether the character is currently in a recorded/estimated period or premenstrual window. */
+/** Whether the character is currently in her true hidden period or premenstrual window. */
 export function isCharacterInHerCycleDaysInTx(
   store: LocalStore,
   characterId: string,

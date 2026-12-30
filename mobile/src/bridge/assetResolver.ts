@@ -1,5 +1,6 @@
 // Native bundled-asset resolver turning `bundle://...` (and offline `/gifts/...`, `/reset-card/...`,
-// `/sounds/...`) into cached `data:<mime>;base64,...` URIs for the embedded WebView with zero local HTTP ports.
+// `/sounds/...`, `/bar/img/...`, `/bar/fonts/...`) into cached `data:<mime>;base64,...` URIs for the
+// embedded WebView with zero local HTTP ports.
 
 import { Asset } from "expo-asset";
 import { File } from "expo-file-system";
@@ -21,6 +22,9 @@ const MIME_BY_EXT: Record<string, string> = {
   ".mp3": "audio/mpeg",
   ".ogg": "audio/ogg",
   ".wav": "audio/wav",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ttf": "font/ttf",
 };
 
 const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -62,7 +66,7 @@ function rewriteOfflineSound(bundleUrl: string): string {
   return bundleUrl;
 }
 
-/** Normalizes `bundle://...`, `/gifts/...`, `/reset-card/...`, and `/sounds/...` into a canonical `bundle://` key. */
+/** Normalizes `bundle://...`, `/gifts/...`, `/reset-card/...`, `/sounds/...`, `/bar/img/...`, and `/bar/fonts/...` into a canonical `bundle://` key. */
 export function normalizeBundleUrl(raw: string): string | null {
   if (!raw || typeof raw !== "string") return null;
   let value = raw.trim();
@@ -81,7 +85,9 @@ export function normalizeBundleUrl(raw: string): string | null {
   if (
     withoutQuery.startsWith("/gifts/") ||
     withoutQuery.startsWith("/reset-card/") ||
-    withoutQuery.startsWith("/sounds/")
+    withoutQuery.startsWith("/sounds/") ||
+    withoutQuery.startsWith("/bar/img/") ||
+    withoutQuery.startsWith("/bar/fonts/")
   ) {
     return rewriteOfflineSound(`bundle://${withoutQuery.slice(1)}`);
   }

@@ -12,7 +12,7 @@ import { getCachedAssetUrlMapper, warmAvatarDataUris } from "@mobile/bridge/asse
 import { createNativeBridgeHost, parseSafeExternalUrl } from "@mobile/bridge/host";
 import { NATIVE_BRIDGE_CALLBACK, type NativeToWebMessage } from "@mobile/bridge/protocol";
 import { WEB_SHELL_HTML } from "@mobile/generated/webShellHtml";
-import { setLocalAssetUrlMapper } from "@mobile/runtime/engineContainer";
+import { bumpRuntimeEpoch, setLocalAssetUrlMapper } from "@mobile/runtime/engineContainer";
 
 const OFFLINE_BASE_URL = "https://eidolon.local/";
 const OFFLINE_ORIGIN = "https://eidolon.local";
@@ -50,6 +50,8 @@ export default function WebViewShellScreen() {
   const insets = useSafeAreaInsets();
   const webViewRef = useRef<WebView<object> | null>(null);
   const canGoBackRef = useRef(false);
+  const hasLoadedOnceRef = useRef(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const devUrl = useMemo(() => {
     const raw = process.env.EXPO_PUBLIC_WEB_DEV_URL?.trim();
@@ -117,6 +119,7 @@ export default function WebViewShellScreen() {
   }, []);
 
   const handleLoadEnd = useCallback(() => {
+    hasLoadedOnceRef.current = true;
     webViewRef.current?.injectJavaScript(safeAreaScript);
   }, [safeAreaScript]);
 
@@ -139,6 +142,22 @@ export default function WebViewShellScreen() {
             });
             return false;
           }
+          // In offline WebView mode, intercept full-page navigations to `/` (e.g. `window.location.assign("/")`
+          // after account deletion or sign-out) and reload the embedded HTML shell instead of hitting an
+          // unreachable `https://eidolon.local/` URL that would blank the screen.
+          if (
+            !devUrl &&
+            hasLoadedOnceRef.current &&
+            request.isTopFrame !== false &&
+            (parsed.pathname === "/" || parsed.pathname === "")
+          ) {
+            hasLoadedOnceRef.current = false;
+            canGoBackRef.current = false;
+            hostRef.current?.reset();
+            bumpRuntimeEpoch();
+            setReloadNonce((n) => n + 1);
+            return false;
+          }
         } catch {
           // Allow normal offline navigation on parse failure.
         }
@@ -157,7 +176,7 @@ export default function WebViewShellScreen() {
       }
       return false;
     },
-    [devOrigin],
+    [devOrigin, devUrl],
   );
 
   const source = useMemo(
@@ -171,12 +190,14 @@ export default function WebViewShellScreen() {
     <View style={[styles.container, { backgroundColor: bg }]}>
       {assetsReady ? (
         <WebView<object>
+          key={reloadNonce}
           ref={webViewRef}
           source={source}
           style={[styles.webView, { backgroundColor: bg }]}
           originWhitelist={["https://*", "http://*", "about:*", "data:*", "blob:*"]}
           javaScriptEnabled
           domStorageEnabled
+          geolocationEnabled
           allowsInlineMediaPlayback
           mediaPlaybackRequiresUserAction={false}
           contentInsetAdjustmentBehavior="never"

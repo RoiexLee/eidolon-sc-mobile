@@ -9,7 +9,12 @@ import type { ProducerProfile } from "@/lib/api";
 import type { BundledCharacter, BundledWorld } from "../catalogTypes";
 import type { LlmMessage } from "../llm/types";
 import { buildHerNowSection } from "./herNow";
-import { buildProducerPrompt, effectiveTimeZone } from "./producer";
+import {
+  buildProducerNowLines,
+  buildProducerPrompt,
+  effectiveTimeZone,
+  type ProducerOccasion,
+} from "./producer";
 import { getZonedDateTimeParts, herBirthdayLine } from "./today";
 import type { TokyoWeather } from "./weather";
 import { buildWorldPrompt, formatCharacterFacts } from "./world";
@@ -58,6 +63,16 @@ export interface BuildSystemPromptOptions {
   scheduleBlock?: string | null;
   /** Optional affinity tier / turn feelings / warning / parting cues for per-turn dynamic context. */
   affinityLines?: readonly string[] | null;
+  /** Talking occasion (`"typing"` default, `"in_call"` for voice calls, `"apart"` for reach-outs). */
+  occasion?: ProducerOccasion;
+  /** Optional timestamp of last contact with the producer, formatted into `# 此刻`. */
+  lastContact?: Date | string | null;
+  /** Optional hidden-cycle feeling/keeping lines appended at the end of `# 此刻`. */
+  cycleLines?: readonly string[] | null;
+  /** Optional override for the reply format instructions section (e.g. `buildFormatInstructions(voicedBy)`). */
+  formatInstructions?: string | null;
+  /** Optional photo capability / failure prompt lines injected into dynamic context. */
+  photoPromptLines?: readonly string[] | null;
 }
 
 export type BuildTurnPromptInput = BuildSystemPromptOptions;
@@ -74,6 +89,15 @@ function cleanSheet(sheet: string): string {
     return trimmed.slice(DRAFT_MARKER.length).trim();
   }
   return trimmed;
+}
+
+function resolveLastContact(value?: Date | string | null): Date | null {
+  if (!value) return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value;
+  }
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
 export function buildSystemPrompt(opts: BuildSystemPromptOptions): BuiltPrompt {
@@ -107,12 +131,16 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): BuiltPrompt {
     stableParts.push(factsPrompt);
   }
 
-  stableParts.push(LOCAL_FORMAT_INSTRUCTIONS);
+  const customFormat = opts.formatInstructions?.trim();
+  stableParts.push(customFormat || LOCAL_FORMAT_INSTRUCTIONS);
   stableParts.push(buildProducerPrompt(opts.producer));
 
   const stableText = stableParts.join("\n\n");
 
-  const herNowText = buildHerNowSection({
+  const occasion: ProducerOccasion = opts.occasion ?? "typing";
+  const lastContactDate = resolveLastContact(opts.lastContact);
+
+  let herNowText = buildHerNowSection({
     character: opts.character,
     world: opts.world,
     allCharacters: opts.allCharacters,
@@ -121,7 +149,35 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): BuiltPrompt {
     producerTimeZone,
     tokyoWeather: opts.tokyoWeather,
     producerWeather: opts.producerWeather,
+    lastContact: lastContactDate,
   });
+
+  if (occasion !== "typing") {
+    const typingProducerLines = buildProducerNowLines(
+      opts.producer,
+      now,
+      producerTimeZone,
+      lastContactDate,
+      "typing",
+    );
+    const occasionProducerLines = buildProducerNowLines(
+      opts.producer,
+      now,
+      producerTimeZone,
+      lastContactDate,
+      occasion,
+    );
+    const nowLines = herNowText.split("\n");
+    nowLines.splice(1, typingProducerLines.length, ...occasionProducerLines);
+    herNowText = nowLines.join("\n");
+  }
+
+  const cycleLines = (opts.cycleLines ?? [])
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (cycleLines.length > 0) {
+    herNowText = `${herNowText}\n${cycleLines.join("\n")}`;
+  }
 
   // Keep ADR-0020 static prefix untouched; append non-empty per-turn dynamic blocks only.
   const dynamicSections: string[] = [herNowText];
@@ -134,6 +190,12 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): BuiltPrompt {
     .filter((line) => line.length > 0);
   if (affinityLines.length > 0) {
     dynamicSections.push(affinityLines.join("\n"));
+  }
+  const photoPromptLines = (opts.photoPromptLines ?? [])
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (photoPromptLines.length > 0) {
+    dynamicSections.push(photoPromptLines.join("\n"));
   }
   const memoriesBlock = opts.memoriesBlock?.trim();
   if (memoriesBlock) {

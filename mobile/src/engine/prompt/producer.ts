@@ -6,6 +6,8 @@ import { getZonedDateTimeParts, isBirthdayOn, TOKYO_TIMEZONE } from "./today";
 
 export const DEFAULT_TIMEZONE = "Asia/Shanghai";
 
+export type ProducerOccasion = "typing" | "in_call" | "apart";
+
 const GENDER_NAMES: Record<Gender, string> = {
   male: "男性",
   female: "女性",
@@ -16,8 +18,13 @@ const EXCLUDED_TIMEZONES = new Set(["localtime", "Factory"]);
 const TYPING_LINE =
   "制作人正在用文字和你聊天，你们没有在打电话；不想聊的时候就说不想聊，不要说挂电话或挂断。";
 
+const IN_CALL_LINE = "制作人正在和你打电话。";
+
 const PRODUCER_BIRTHDAY_LINE =
   "今天是制作人的生日。请在合适的时候用你自己的方式祝福一次：先回应制作人说的话，不要每句都提。";
+
+const PRODUCER_BIRTHDAY_APART_LINE =
+  "今天是制作人的生日。今天还没祝福过的话，用你自己的方式祝福一次。";
 
 export function isValidTimeZone(name: string): boolean {
   const trimmed = name.trim();
@@ -147,15 +154,26 @@ export function buildProducerPrompt(profile: ProducerProfile): string {
   return lines.join("\n");
 }
 
+function parseOptionalDate(value?: Date | string | null): Date | null {
+  if (!value) return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value;
+  }
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
 /**
- * Dynamic lines describing the producer's current local time, Tokyo offset, typing mode,
- * optional time since last contact, and producer birthday notice on the day itself.
+ * Dynamic lines describing the producer's current local time, Tokyo offset, talking occasion
+ * (`"typing"` | `"in_call"` | `"apart"`), optional time since last contact, and producer
+ * birthday notice on the day itself.
  */
 export function buildProducerNowLines(
   profile: ProducerProfile,
   now: Date,
   timeZone: string,
-  lastContact?: Date | null,
+  lastContact?: Date | string | null,
+  occasion: ProducerOccasion = "typing",
 ): string[] {
   const local = getZonedDateTimeParts(now, timeZone);
   const tokyo = getZonedDateTimeParts(now, TOKYO_TIMEZONE);
@@ -166,13 +184,19 @@ export function buildProducerNowLines(
     ? `现在是 ${local.year}年${local.month}月${local.day}日（星期${local.weekdayZh}）${pad2(local.hour)}:${pad2(local.minute)}（东京时间，制作人也在东京时区）。`
     : `现在是 ${local.year}年${local.month}月${local.day}日（星期${local.weekdayZh}）${pad2(local.hour)}:${pad2(local.minute)}（制作人所在时区 ${timeZone}，${offsetHint}；东京此刻 ${pad2(tokyo.hour)}:${pad2(tokyo.minute)}）。`;
 
-  const lines: string[] = [timeLine, TYPING_LINE];
+  const lines: string[] = [timeLine];
+  if (occasion === "typing") {
+    lines.push(TYPING_LINE);
+  } else if (occasion === "in_call") {
+    lines.push(IN_CALL_LINE);
+  }
 
-  if (lastContact) {
-    const then = getZonedDateTimeParts(lastContact, timeZone);
+  const lastContactDate = parseOptionalDate(lastContact);
+  if (lastContactDate) {
+    const then = getZonedDateTimeParts(lastContactDate, timeZone);
     const yearPrefix = then.year !== local.year ? `${then.year}年` : "";
     lines.push(
-      `上次和制作人说话是 ${yearPrefix}${then.month}月${then.day}日 ${pad2(then.hour)}:${pad2(then.minute)}，隔了 ${formatHowLong(now.getTime() - lastContact.getTime())}。`,
+      `上次和制作人说话是 ${yearPrefix}${then.month}月${then.day}日 ${pad2(then.hour)}:${pad2(then.minute)}，隔了 ${formatHowLong(now.getTime() - lastContactDate.getTime())}。`,
     );
   }
 
@@ -180,7 +204,7 @@ export function buildProducerNowLines(
     profile.birthday &&
     isBirthdayOn(profile.birthday, { year: local.year, month: local.month, day: local.day })
   ) {
-    lines.push(PRODUCER_BIRTHDAY_LINE);
+    lines.push(occasion === "apart" ? PRODUCER_BIRTHDAY_APART_LINE : PRODUCER_BIRTHDAY_LINE);
   }
 
   return lines;

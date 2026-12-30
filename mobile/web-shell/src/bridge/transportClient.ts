@@ -27,6 +27,20 @@ type NativeMessageListener = (msg: NativeToWebMessage) => void;
 const listeners = new Set<NativeMessageListener>();
 const assetCache = new Map<string, string | null>();
 const inflightAssets = new Map<string, Promise<string | null>>();
+const pendingAccountDeleteIds = new Set<string>();
+
+const LOCAL_ENHANCEMENT_KEYS_STORAGE_KEY = "eidolon.enhancementKeys.local";
+const LOCAL_ASSET_SOURCE_STORAGE_KEY = "eidolon.assetSourceUrl.local";
+
+function clearLocalAccountExtrasInStorage(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(LOCAL_ENHANCEMENT_KEYS_STORAGE_KEY);
+    localStorage.removeItem(LOCAL_ASSET_SOURCE_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors in restricted webviews.
+  }
+}
 
 let reqSeq = 0;
 let bridgeInstalled = false;
@@ -71,6 +85,13 @@ function dispatchNativeMessage(raw: unknown): void {
     return;
   }
   const typed = msg as NativeToWebMessage;
+  if (typed.type === "api.response" && pendingAccountDeleteIds.delete(typed.id)) {
+    if (typed.status === 204) {
+      clearLocalAccountExtrasInStorage();
+    }
+  } else if (typed.type === "api.error") {
+    pendingAccountDeleteIds.delete(typed.id);
+  }
   for (const listener of Array.from(listeners)) {
     try {
       listener(typed);
@@ -94,6 +115,15 @@ export function postToNative(msg: WebToNativeMessage): boolean {
   ensureBridgeInstalled();
   const webview = getRNWebView();
   if (!webview) return false;
+  if (
+    msg.type === "api.request" &&
+    msg.method.toUpperCase() === "POST" &&
+    (msg.path.split("?")[0] ?? msg.path) === "/api/account/delete"
+  ) {
+    pendingAccountDeleteIds.add(msg.id);
+  } else if (msg.type === "api.abort") {
+    pendingAccountDeleteIds.delete(msg.id);
+  }
   webview.postMessage(JSON.stringify(msg));
   return true;
 }
@@ -223,6 +253,11 @@ export function shareNativeImage(filename: string, base64: string): boolean {
 /** Syncs optional local enhancement keys (`judge` / `embedding` / `rerank`) to the native vault. */
 export function syncEnhancementKeys(keys: LocalEnhancementKeys): boolean {
   return postToNative({ type: "enhancementKeys.sync", keys });
+}
+
+/** Syncs optional external static asset source URL to the native vault. */
+export function syncAssetSourceUrl(url: string | null): boolean {
+  return postToNative({ type: "assetSource.sync", url });
 }
 
 /** Triggers a native download & system share/save flow for a binary API endpoint inside WebView. */

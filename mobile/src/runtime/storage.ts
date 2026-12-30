@@ -46,7 +46,7 @@ import type {
   LocalLlmSettings,
   ReasoningEffort,
 } from "@mobile/engine/llm/types";
-import { originNamespace } from "./serverOrigin";
+import { originNamespace, validateServerOrigin } from "./serverOrigin";
 
 export type AppMode = "local" | "remote";
 
@@ -68,6 +68,7 @@ const OWN_KEYS_PREFIX = "eidolon.ownKeys.";
 const LOCAL_LLM_MOBILE_KEY = `${OWN_KEYS_PREFIX}${LOCAL_USER_ID}.mobile`;
 const LOCAL_OWN_KEYS_COMPAT_KEY = `${OWN_KEYS_PREFIX}${LOCAL_USER_ID}`;
 export const LOCAL_ENHANCEMENT_KEYS_VAULT_KEY = "eidolon.enhancementKeys.local";
+export const LOCAL_ASSET_SOURCE_URL_VAULT_KEY = "eidolon.assetSourceUrl.local";
 const SEP = "\x00";
 
 export class StorageNotReadyError extends Error {
@@ -780,6 +781,82 @@ export function createLocalEnhancementKeysStore(
 
 const moduleLocalEnhancementKeysStore = createLocalEnhancementKeysStore(() => vaultStore);
 
+export type AssetSourceUrlCheckResult =
+  | { ok: true; url: string }
+  | { ok: false; reason: string };
+
+/**
+ * Validates and normalizes an optional external static asset source URL using `validateServerOrigin`
+ * (allowing HTTPS plus loopback / LAN / Tailscale / `host.docker.internal` / `.local` HTTP), while
+ * preserving any path prefix such as `http://localhost:9000/eidolon-stand`.
+ */
+export function validateLocalAssetSourceUrl(input: string): AssetSourceUrlCheckResult {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "请输入资源源地址" };
+  }
+  const checked = validateServerOrigin(trimmed);
+  if (!checked.ok) {
+    return { ok: false, reason: checked.reason };
+  }
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return { ok: false, reason: "资源源地址格式无效" };
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return { ok: true, url: `${checked.origin}${cleanPath}` };
+}
+
+export type LocalAssetSourceUrlStore = {
+  get(): string | null;
+  set(url: string | null): void;
+  clear(): void;
+};
+
+/**
+ * Pure vault-backed store for the optional external static asset source URL
+ * (`eidolon.assetSourceUrl.local`), isolated from `eidolon.ownKeys.*` and scoped `localStorage`.
+ */
+export function createLocalAssetSourceUrlStore(
+  getVault: () => StorageBackend | null,
+): LocalAssetSourceUrlStore {
+  function get(): string | null {
+    const vault = getVault();
+    if (!vault) return null;
+    const raw = vault.getString(LOCAL_ASSET_SOURCE_URL_VAULT_KEY);
+    if (!raw) return null;
+    const checked = validateLocalAssetSourceUrl(raw);
+    return checked.ok ? checked.url : null;
+  }
+
+  function set(url: string | null): void {
+    const vault = getVault();
+    if (!vault) throw new StorageNotReadyError();
+    if (url === null || !url.trim()) {
+      vault.remove(LOCAL_ASSET_SOURCE_URL_VAULT_KEY);
+      return;
+    }
+    const checked = validateLocalAssetSourceUrl(url);
+    if (!checked.ok) {
+      throw new Error(checked.reason);
+    }
+    vault.set(LOCAL_ASSET_SOURCE_URL_VAULT_KEY, checked.url);
+  }
+
+  function clear(): void {
+    const vault = getVault();
+    if (!vault) throw new StorageNotReadyError();
+    vault.remove(LOCAL_ASSET_SOURCE_URL_VAULT_KEY);
+  }
+
+  return { get, set, clear };
+}
+
+const moduleLocalAssetSourceUrlStore = createLocalAssetSourceUrlStore(() => vaultStore);
+
 /**
  * Pure localStorage shim builder (exported separately so unit tests can exercise it with
  * in-memory backends without touching native MMKV).
@@ -985,6 +1062,14 @@ export function setLocalEnhancementKeys(keys: LocalEnhancementKeys): void {
 
 export function clearLocalEnhancementKeys(): void {
   moduleLocalEnhancementKeysStore.clear();
+}
+
+export function getLocalAssetSourceUrl(): string | null {
+  return moduleLocalAssetSourceUrlStore.get();
+}
+
+export async function setLocalAssetSourceUrl(url: string | null): Promise<void> {
+  moduleLocalAssetSourceUrlStore.set(url);
 }
 
 /**

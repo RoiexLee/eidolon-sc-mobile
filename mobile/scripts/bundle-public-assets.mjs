@@ -14,7 +14,16 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
@@ -148,6 +157,423 @@ function parseJobs(jobsPath) {
   return jobs;
 }
 
+const VALID_PLACE_CATEGORIES = new Set([
+  "cafe",
+  "park",
+  "shrine",
+  "shopping-street",
+  "fashion-street",
+  "books",
+  "mall",
+  "seaside",
+  "amusement",
+  "museum",
+  "night-view",
+  "bath",
+  "seasonal",
+  "venue",
+]);
+const VALID_PLACE_SEASONS = ["spring", "summer", "autumn", "winter"];
+const VALID_PLACE_SEASON_SET = new Set(VALID_PLACE_SEASONS);
+
+/** Parses and validates `characters/places.toml` matching `backend/src/eidolon/place_pool.py`. */
+function parsePlaces(placesPath) {
+  if (!existsSync(placesPath)) return [];
+  const parsed = parseToml(readFileSync(placesPath, "utf8"));
+  const entries = Array.isArray(parsed.places) ? parsed.places : [];
+  const seenIds = new Set();
+  const places = [];
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`Invalid [[places]] entry in ${placesPath}`);
+    }
+    const id = String(entry.id || "");
+    if (!VALID_JOB_ID_RE.test(id)) {
+      throw new Error(`Invalid place id "${id}" in ${placesPath}`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate place id "${id}" in ${placesPath}`);
+    }
+    const category = String(entry.category || "");
+    if (!VALID_PLACE_CATEGORIES.has(category)) {
+      throw new Error(`Place "${id}" has invalid category "${category}"`);
+    }
+    for (const fieldName of ["name", "area", "note"]) {
+      const val = entry[fieldName];
+      if (typeof val !== "string" || !val.trim() || /[\r\n]/.test(val)) {
+        throw new Error(`Place "${id}" field "${fieldName}" must be a non-empty single-line string`);
+      }
+    }
+    if (typeof entry.lat !== "number" || typeof entry.lon !== "number") {
+      throw new Error(`Place "${id}" must have numeric lat/lon`);
+    }
+
+    const idols = Array.isArray(entry.idols) ? entry.idols.map(String) : [];
+    const venues = Array.isArray(entry.venues) ? entry.venues.map(String) : [];
+    let seasons = null;
+    if (entry.seasons !== undefined && entry.seasons !== null) {
+      if (
+        !Array.isArray(entry.seasons) ||
+        entry.seasons.length === 0 ||
+        entry.seasons.some((s) => typeof s !== "string" || !VALID_PLACE_SEASON_SET.has(s))
+      ) {
+        throw new Error(`Place "${id}" has invalid seasons`);
+      }
+      seasons = VALID_PLACE_SEASONS.filter((s) => entry.seasons.includes(s));
+    }
+
+    let slots = null;
+    if (entry.slots !== undefined && entry.slots !== null) {
+      if (
+        !Array.isArray(entry.slots) ||
+        entry.slots.length === 0 ||
+        entry.slots.some((s) => typeof s !== "string" || !VALID_JOB_SLOT_SET.has(s))
+      ) {
+        throw new Error(`Place "${id}" has invalid slots`);
+      }
+      slots = VALID_JOB_SLOTS.filter((s) => entry.slots.includes(s));
+    }
+
+    // Never ship maintainer `source` citation URLs to client; preserve only boolean holy-site flag.
+    const is_holy_site = typeof entry.source === "string" && entry.source.trim().length > 0;
+
+    seenIds.add(id);
+    places.push({
+      id,
+      name: entry.name,
+      area: entry.area,
+      lat: entry.lat,
+      lon: entry.lon,
+      category,
+      note: entry.note,
+      idols,
+      is_holy_site,
+      seasons,
+      slots,
+      venues,
+    });
+  }
+  return places;
+}
+
+const VALID_DRINK_FLAVORS = new Set(["sweet", "bitter", "sour", "spicy", "bubbly"]);
+const VALID_DRINK_KINDS = new Set(["girly", "manly", "classic", "classy", "promo"]);
+const VALID_MIXED_METHODS = new Set(["mix", "blend"]);
+
+/** Parses and validates `characters/drinks.toml` matching `backend/src/eidolon/drink_catalog.py`. */
+function parseDrinks(drinksPath) {
+  if (!existsSync(drinksPath)) return [];
+  const parsed = parseToml(readFileSync(drinksPath, "utf8"));
+  const entries = Array.isArray(parsed.drinks) ? parsed.drinks : [];
+  const seenIds = new Set();
+  const drinks = [];
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`Invalid [[drinks]] entry in ${drinksPath}`);
+    }
+    const id = String(entry.id || "");
+    if (!VALID_JOB_ID_RE.test(id)) {
+      throw new Error(`Invalid drink id "${id}" in ${drinksPath}`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate drink id "${id}" in ${drinksPath}`);
+    }
+    for (const fieldName of ["name", "name_ja", "short_name", "description"]) {
+      const val = entry[fieldName];
+      if (typeof val !== "string" || !val.trim() || /[\r\n]/.test(val)) {
+        throw new Error(`Drink "${id}" field "${fieldName}" must be a non-empty single-line string`);
+      }
+    }
+    const flavor = String(entry.flavor || "");
+    const kind = String(entry.kind || "");
+    if (!VALID_DRINK_FLAVORS.has(flavor)) {
+      throw new Error(`Drink "${id}" has invalid flavor "${flavor}"`);
+    }
+    if (!VALID_DRINK_KINDS.has(kind)) {
+      throw new Error(`Drink "${id}" has invalid kind "${kind}"`);
+    }
+
+    seenIds.add(id);
+    if (entry.method === "bottle") {
+      if (typeof entry.karmotrine !== "number" || !Number.isInteger(entry.karmotrine)) {
+        throw new Error(`Bottled drink "${id}" must have integer karmotrine`);
+      }
+      drinks.push({
+        id,
+        name: entry.name,
+        name_ja: entry.name_ja,
+        short_name: entry.short_name,
+        flavor,
+        kind,
+        description: entry.description,
+        method: "bottle",
+        karmotrine: entry.karmotrine,
+      });
+    } else {
+      if (typeof entry.method !== "string" || !VALID_MIXED_METHODS.has(entry.method)) {
+        throw new Error(`Mixed drink "${id}" has invalid method "${String(entry.method)}"`);
+      }
+      for (const ing of ["adelhyde", "bronson_extract", "powdered_delta", "flanergide"]) {
+        if (typeof entry[ing] !== "number" || !Number.isInteger(entry[ing])) {
+          throw new Error(`Mixed drink "${id}" field "${ing}" must be an integer`);
+        }
+      }
+      const karmotrine =
+        entry.karmotrine === "optional"
+          ? "optional"
+          : typeof entry.karmotrine === "number" && Number.isInteger(entry.karmotrine)
+            ? entry.karmotrine
+            : null;
+      if (karmotrine === null) {
+        throw new Error(`Mixed drink "${id}" has invalid karmotrine`);
+      }
+      if (typeof entry.ice !== "boolean" || typeof entry.aged !== "boolean") {
+        throw new Error(`Mixed drink "${id}" must specify boolean ice and aged`);
+      }
+      const big = entry.big === undefined ? false : entry.big;
+      if (typeof big !== "boolean") {
+        throw new Error(`Mixed drink "${id}" field "big" must be boolean`);
+      }
+      if (typeof entry.page !== "number" || !Number.isInteger(entry.page) || entry.page < 1) {
+        throw new Error(`Mixed drink "${id}" must have positive integer page`);
+      }
+      drinks.push({
+        id,
+        name: entry.name,
+        name_ja: entry.name_ja,
+        short_name: entry.short_name,
+        flavor,
+        kind,
+        description: entry.description,
+        method: entry.method,
+        adelhyde: entry.adelhyde,
+        bronson_extract: entry.bronson_extract,
+        powdered_delta: entry.powdered_delta,
+        flanergide: entry.flanergide,
+        karmotrine,
+        ice: entry.ice,
+        aged: entry.aged,
+        big,
+        page: entry.page,
+      });
+    }
+  }
+  return drinks;
+}
+
+const VALID_BAR_EMOTIONS = new Set([
+  "calm",
+  "happy",
+  "shy",
+  "surprised",
+  "sad",
+  "angry",
+  "thinking",
+]);
+const BAR_ORDER_PHRASINGS = [
+  "name",
+  "name_big",
+  "flavor",
+  "kind",
+  "conditions",
+  "analogy",
+  "my_favorite",
+  "your_call",
+  "usual",
+];
+const BAR_REACTION_TIERS = ["best", "right", "wrong"];
+const BAR_FAREWELL_SOBRIETIES = ["sober", "drunk"];
+
+function parseBarLineGroup(list, label) {
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error(`bar_lines.toml group "${label}" must be a non-empty array`);
+  }
+  return list.map((entry, idx) => {
+    if (!entry || typeof entry !== "object") {
+      throw new Error(`bar_lines.toml ${label}[${idx}] must be a table`);
+    }
+    if (typeof entry.ja !== "string" || typeof entry.zh !== "string") {
+      throw new Error(`bar_lines.toml ${label}[${idx}] requires ja and zh strings`);
+    }
+    const emotion = entry.emotion === undefined ? "calm" : String(entry.emotion);
+    if (!VALID_BAR_EMOTIONS.has(emotion)) {
+      throw new Error(`bar_lines.toml ${label}[${idx}] has invalid emotion "${emotion}"`);
+    }
+    return { ja: entry.ja, zh: entry.zh, emotion };
+  });
+}
+
+/** Parses and validates `characters/bar_lines.toml` matching `backend/src/eidolon/bar_lines.py`. */
+function parseBarLines(barLinesPath) {
+  if (!existsSync(barLinesPath)) return null;
+  const parsed = parseToml(readFileSync(barLinesPath, "utf8"));
+  if (!Array.isArray(parsed.enjoy) || parsed.enjoy.length === 0) {
+    throw new Error(`bar_lines.toml requires non-empty enjoy array`);
+  }
+  const enjoy = parsed.enjoy.map(String);
+
+  const orders = {};
+  const rawOrders = parsed.orders && typeof parsed.orders === "object" ? parsed.orders : {};
+  for (const key of BAR_ORDER_PHRASINGS) {
+    orders[key] = parseBarLineGroup(rawOrders[key], `orders.${key}`);
+  }
+
+  const no_alcohol = parseBarLineGroup(parsed.no_alcohol, "no_alcohol");
+
+  const reactions = {};
+  const rawReactions =
+    parsed.reactions && typeof parsed.reactions === "object" ? parsed.reactions : {};
+  for (const key of BAR_REACTION_TIERS) {
+    reactions[key] = parseBarLineGroup(rawReactions[key], `reactions.${key}`);
+  }
+
+  const farewells = {};
+  const rawFarewells =
+    parsed.farewells && typeof parsed.farewells === "object" ? parsed.farewells : {};
+  for (const key of BAR_FAREWELL_SOBRIETIES) {
+    farewells[key] = parseBarLineGroup(rawFarewells[key], `farewells.${key}`);
+  }
+
+  return { enjoy, orders, no_alcohol, reactions, farewells };
+}
+
+const VALID_BAR_MOODS = new Set(["happy", "annoyed", "tired", "down", "calm"]);
+
+/** Parses and validates `characters/bar_visits.toml` matching `backend/src/eidolon/bar_visits.py`. */
+function parseBarVisits(barVisitsPath) {
+  if (!existsSync(barVisitsPath)) return null;
+  const parsed = parseToml(readFileSync(barVisitsPath, "utf8"));
+  const rawReasons = Array.isArray(parsed.reasons) ? parsed.reasons : [];
+  const rawTopics = Array.isArray(parsed.topics) ? parsed.topics : [];
+
+  const seenReasonIds = new Set();
+  const reasons = rawReasons.map((entry) => {
+    const id = String(entry?.id || "");
+    if (!VALID_JOB_ID_RE.test(id) || seenReasonIds.has(id)) {
+      throw new Error(`Invalid or duplicate bar reason id "${id}"`);
+    }
+    const mood = String(entry?.mood || "");
+    if (!VALID_BAR_MOODS.has(mood)) {
+      throw new Error(`Bar reason "${id}" has invalid mood "${mood}"`);
+    }
+    if (typeof entry?.note !== "string" || !entry.note.trim()) {
+      throw new Error(`Bar reason "${id}" requires non-empty note`);
+    }
+    seenReasonIds.add(id);
+    return {
+      id,
+      note: entry.note,
+      mood,
+      not_for: Array.isArray(entry.not_for) ? entry.not_for.map(String) : [],
+    };
+  });
+
+  const seenTopicIds = new Set();
+  const topics = rawTopics.map((entry) => {
+    const id = String(entry?.id || "");
+    if (!VALID_JOB_ID_RE.test(id) || seenTopicIds.has(id)) {
+      throw new Error(`Invalid or duplicate bar topic id "${id}"`);
+    }
+    if (typeof entry?.note !== "string" || !entry.note.trim()) {
+      throw new Error(`Bar topic "${id}" requires non-empty note`);
+    }
+    seenTopicIds.add(id);
+    return {
+      id,
+      note: entry.note,
+      not_for: Array.isArray(entry.not_for) ? entry.not_for.map(String) : [],
+    };
+  });
+
+  return { reasons, topics };
+}
+
+const VALID_LETTER_OCCASIONS = new Set([
+  "close",
+  "intimate",
+  "complete",
+  "her_birthday",
+  "producer_birthday",
+  "anniversary",
+]);
+
+/** Parses and validates `characters/letter_music.toml` matching `backend/src/eidolon/letter_music.py`. */
+function parseLetterMusic(letterMusicPath) {
+  if (!existsSync(letterMusicPath)) return [];
+  const parsed = parseToml(readFileSync(letterMusicPath, "utf8"));
+  const entries = [];
+  for (const [occasion, raw] of Object.entries(parsed)) {
+    if (!VALID_LETTER_OCCASIONS.has(occasion)) {
+      throw new Error(`Unknown letter_music occasion "${occasion}"`);
+    }
+    if (!raw || typeof raw !== "object" || typeof raw.file !== "string" || !raw.file.trim()) {
+      throw new Error(`letter_music [${occasion}] requires non-empty file`);
+    }
+    const climax = typeof raw.climax === "number" ? raw.climax : null;
+    const fade = typeof raw.fade === "number" ? raw.fade : null;
+    const loop =
+      Array.isArray(raw.loop) &&
+      raw.loop.length === 2 &&
+      typeof raw.loop[0] === "number" &&
+      typeof raw.loop[1] === "number"
+        ? [raw.loop[0], raw.loop[1]]
+        : null;
+    entries.push({
+      occasion,
+      file: raw.file,
+      climax,
+      fade,
+      loop,
+    });
+  }
+  return entries;
+}
+
+const PHOTO_CROSSINGS = [
+  "nudity",
+  "underwear",
+  "exposure",
+  "bathing",
+  "pose",
+  "expression",
+  "appearance",
+  "style",
+  "people",
+];
+
+/** Parses `backend/src/eidolon/photo_tags.json` using an explicit whitelist schema. */
+function parsePhotoTags(photoTagsPath) {
+  if (!existsSync(photoTagsPath)) return null;
+  const raw = JSON.parse(readFileSync(photoTagsPath, "utf8"));
+  if (!raw || typeof raw !== "object") {
+    throw new Error(`Invalid photo_tags.json at ${photoTagsPath}`);
+  }
+  const blocked = {};
+  const rawBlocked = raw.blocked && typeof raw.blocked === "object" ? raw.blocked : {};
+  for (const crossing of PHOTO_CROSSINGS) {
+    const rule = rawBlocked[crossing];
+    blocked[crossing] = {
+      tags: Array.isArray(rule?.tags) ? rule.tags.map(String) : [],
+      words: Array.isArray(rule?.words) ? rule.words.map(String) : [],
+    };
+  }
+  const rewrites = {};
+  if (raw.rewrites && typeof raw.rewrites === "object") {
+    for (const [k, v] of Object.entries(raw.rewrites)) {
+      if (typeof v === "string") rewrites[k] = v;
+    }
+  }
+  return {
+    model: typeof raw.model === "string" ? raw.model : "",
+    known: Array.isArray(raw.known) ? raw.known.map(String) : [],
+    rewrites,
+    allowed: Array.isArray(raw.allowed) ? raw.allowed.map(String) : [],
+    blocked,
+  };
+}
+
 function main() {
   if (!existsSync(path.join(charactersRoot, "characters.toml"))) {
     throw new Error(`Missing upstream characters.toml at ${charactersRoot}`);
@@ -214,10 +640,19 @@ function main() {
       speakers: Array.isArray(entry.speakers) ? entry.speakers.map(String) : [],
       liked_gifts: Array.isArray(entry.liked_gifts) ? entry.liked_gifts.map(String) : [],
       place_likes: Array.isArray(entry.place_likes) ? entry.place_likes.map(String) : [],
+      bar_flavors: Array.isArray(entry.bar_flavors) ? entry.bar_flavors.map(String) : [],
+      bar_kind: typeof entry.bar_kind === "string" ? entry.bar_kind : null,
+      bar_favorites: Array.isArray(entry.bar_favorites) ? entry.bar_favorites.map(String) : [],
+      bar_disliked_flavor:
+        typeof entry.bar_disliked_flavor === "string" ? entry.bar_disliked_flavor : null,
+      bar_tolerance: typeof entry.bar_tolerance === "string" ? entry.bar_tolerance : null,
       photo_tag: typeof entry.photo_tag === "string" ? entry.photo_tag : null,
       photo_appearance: typeof entry.photo_appearance === "string" ? entry.photo_appearance : null,
       greeting: typeof entry.greeting === "string" ? entry.greeting : null,
       greeting_subtitle: typeof entry.greeting_subtitle === "string" ? entry.greeting_subtitle : null,
+      call_opener: typeof entry.call_opener === "string" ? entry.call_opener : null,
+      call_opener_subtitle:
+        typeof entry.call_opener_subtitle === "string" ? entry.call_opener_subtitle : null,
     };
   });
 
@@ -280,8 +715,8 @@ function main() {
     }
   }
 
-  // Extra static public assets for offline WebView (reset card & call tones).
-  // `gifts/` is already bundled above from `characters/gifts.toml`; `bar/` stays in `web-shell/public/bar/`.
+  // Extra static public assets for offline WebView (reset card, call tones, and VA-283 bar assets).
+  // `gifts/` is already bundled above from `characters/gifts.toml`.
   copyRepoAsset(
     path.join(repoRoot, "frontend", "public", "reset-card", "reset-card.webp"),
     "reset-card/reset-card.webp",
@@ -294,6 +729,28 @@ function main() {
     path.join(repoRoot, "frontend", "public", "sounds", "hang-up.mp3"),
     "sounds/hang-up.mp3",
   );
+
+  // VA-283 bar offline sprites (`frontend/public/bar/img/*.png`) and pixel fonts (`*.woff2`).
+  let bundledBarImages = 0;
+  let bundledBarFonts = 0;
+  const barImgDir = path.join(repoRoot, "frontend", "public", "bar", "img");
+  if (existsSync(barImgDir)) {
+    for (const fileName of readdirSync(barImgDir).sort()) {
+      if (!fileName.toLowerCase().endsWith(".png")) continue;
+      if (copyRepoAsset(path.join(barImgDir, fileName), `bar/img/${fileName}`)) {
+        bundledBarImages += 1;
+      }
+    }
+  }
+  const barFontsDir = path.join(repoRoot, "frontend", "public", "bar", "fonts");
+  if (existsSync(barFontsDir)) {
+    for (const fileName of readdirSync(barFontsDir).sort()) {
+      if (!fileName.toLowerCase().endsWith(".woff2")) continue;
+      if (copyRepoAsset(path.join(barFontsDir, fileName), `bar/fonts/${fileName}`)) {
+        bundledBarFonts += 1;
+      }
+    }
+  }
 
   // `connect.mp3`: prefer git-tracked static copy -> web-shell public copy -> ffmpeg fallback.
   const staticConnectMp3 = path.join(mobileRoot, "assets", "static", "sounds", "connect.mp3");
@@ -320,6 +777,15 @@ function main() {
   // Weekly job catalog (`characters/jobs.toml`).
   const jobs = parseJobs(path.join(charactersRoot, "jobs.toml"));
 
+  // Extended gameplay catalogs (`places.toml`, `drinks.toml`, `bar_lines.toml`, `bar_visits.toml`,
+  // `letter_music.toml`, and `backend/src/eidolon/photo_tags.json`).
+  const places = parsePlaces(path.join(charactersRoot, "places.toml"));
+  const drinks = parseDrinks(path.join(charactersRoot, "drinks.toml"));
+  const barLines = parseBarLines(path.join(charactersRoot, "bar_lines.toml"));
+  const barVisits = parseBarVisits(path.join(charactersRoot, "bar_visits.toml"));
+  const letterMusic = parseLetterMusic(path.join(charactersRoot, "letter_music.toml"));
+  const photoTags = parsePhotoTags(path.join(repoRoot, "backend", "src", "eidolon", "photo_tags.json"));
+
   const catalog = {
     generated_at: new Date().toISOString(),
     characters,
@@ -327,6 +793,12 @@ function main() {
     readings,
     gifts,
     jobs,
+    places,
+    drinks,
+    ...(barLines ? { barLines } : {}),
+    ...(barVisits ? { barVisits } : {}),
+    letterMusic,
+    ...(photoTags ? { photoTags } : {}),
   };
 
   const catalogJsonPath = path.join(generatedDir, "publicCatalog.json");
@@ -356,6 +828,15 @@ function main() {
       readings: readings.length,
       gifts: gifts.length,
       jobs: jobs.length,
+      places: places.length,
+      drinks: drinks.length,
+      barReasons: barVisits?.reasons.length ?? 0,
+      barTopics: barVisits?.topics.length ?? 0,
+      barEnjoyLines: barLines?.enjoy.length ?? 0,
+      letterMusic: letterMusic.length,
+      photoKnownTags: photoTags?.known.length ?? 0,
+      bundledBarImages,
+      bundledBarFonts,
       bundledImages: sortedAssets.length,
       catalogKB: Math.round(catalogBytes / 1024),
       imagesKB: Math.round(totalImageBytes / 1024),

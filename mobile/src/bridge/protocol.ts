@@ -87,6 +87,10 @@ export type WebToNativeMessage =
       keys: LocalEnhancementKeys;
     }
   | {
+      type: "assetSource.sync";
+      url: string | null;
+    }
+  | {
       type: "runtime.getMode";
       id: string;
     }

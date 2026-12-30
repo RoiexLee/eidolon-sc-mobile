@@ -1,4 +1,4 @@
-// React Native message host implementing all 19 `WebToNativeMessage` handlers defined in
+// React Native message host implementing all 20 `WebToNativeMessage` handlers defined in
 // `mobile/src/bridge/protocol.ts`, bridging the embedded WebView UI to:
 // - In-process `LocalRouter` (SQLite + direct LLM/TTS) or Remote `apiTransport.native.ts`
 // - Native hardware-AEC voice calls (`call.native.ts`)
@@ -30,9 +30,11 @@ import {
 } from "@mobile/runtime/engineContainer";
 import { validateServerOrigin as defaultValidateServerOrigin } from "@mobile/runtime/serverOrigin";
 import {
+  clearLocalEnhancementKeys as defaultClearLocalEnhancementKeys,
   getActiveServerOrigin as defaultGetActiveServerOrigin,
   getAppMode as defaultGetAppMode,
   setActiveServerOrigin as defaultSetActiveServerOrigin,
+  setLocalAssetSourceUrl as defaultSetLocalAssetSourceUrl,
   setLocalEnhancementKeys as defaultSetLocalEnhancementKeys,
   syncWebOwnKeysToNativeStorage as defaultSyncWebOwnKeysToNativeStorage,
   type AppMode,
@@ -174,6 +176,14 @@ function isSafeDownloadPath(raw: string): boolean {
   return trimmed.startsWith("/") && !trimmed.startsWith("//");
 }
 
+function pathnameOf(path: string): string {
+  try {
+    return new URL(path, "http://eidolon.local").pathname;
+  } catch {
+    return path.split("?")[0] ?? path;
+  }
+}
+
 async function defaultSaveDownloadFile(filename: string, bytes: Uint8Array): Promise<void> {
   const safeName = sanitizeDownloadFilename(filename, `eidolon-data-package-${Date.now()}.zip`);
   const file = new File(Paths.cache, safeName);
@@ -255,6 +265,8 @@ export interface NativeBridgeHostDeps {
   createReadAloudController?: (userId: string) => NativeReadAloudController;
   syncWebOwnKeysToNativeStorage?: (ownKeys: SyncableWebOwnKeys) => Promise<void>;
   setLocalEnhancementKeys?: (keys: LocalEnhancementKeys) => void | Promise<void>;
+  clearLocalEnhancementKeys?: () => void | Promise<void>;
+  setLocalAssetSourceUrl?: (url: string | null) => void | Promise<void>;
   resolveAssetDataUri?: (bundleUrl: string) => Promise<string | null>;
   openUrl?: (url: string) => Promise<void>;
   shareImage?: (filename: string, base64: string) => Promise<void>;
@@ -263,6 +275,7 @@ export interface NativeBridgeHostDeps {
 
 export interface NativeBridgeHost {
   handleMessage(raw: string | WebToNativeMessage): void;
+  reset(): void;
   dispose(): void;
 }
 
@@ -288,6 +301,10 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     deps.syncWebOwnKeysToNativeStorage ?? defaultSyncWebOwnKeysToNativeStorage;
   const setLocalEnhancementKeys =
     deps.setLocalEnhancementKeys ?? defaultSetLocalEnhancementKeys;
+  const clearLocalEnhancementKeys =
+    deps.clearLocalEnhancementKeys ?? defaultClearLocalEnhancementKeys;
+  const setLocalAssetSourceUrl =
+    deps.setLocalAssetSourceUrl ?? defaultSetLocalAssetSourceUrl;
   const resolveAssetDataUri = deps.resolveAssetDataUri ?? defaultResolveAssetDataUri;
   const openUrl = deps.openUrl ?? defaultOpenUrl;
   const shareImage = deps.shareImage ?? defaultShareImage;
@@ -475,6 +492,23 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
 
       // 3. Standard response (204/205/304, binary base64, or text/JSON).
       if (isNullBodyStatus(res.status)) {
+        if (
+          useLocal &&
+          res.status === 204 &&
+          msg.method.toUpperCase() === "POST" &&
+          pathnameOf(msg.path) === "/api/account/delete"
+        ) {
+          try {
+            await Promise.resolve(clearLocalEnhancementKeys());
+          } catch {
+            // Ignore cleanup errors if storage is not ready.
+          }
+          try {
+            await Promise.resolve(setLocalAssetSourceUrl(null));
+          } catch {
+            // Ignore cleanup errors if storage is not ready.
+          }
+        }
         send({
           type: "api.response",
           id: msg.id,
@@ -873,6 +907,14 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
         }
         return;
 
+      case "assetSource.sync":
+        try {
+          void Promise.resolve(setLocalAssetSourceUrl(msg.url)).catch(() => {});
+        } catch {
+          // Ignore sync errors if storage is not ready or URL is invalid.
+        }
+        return;
+
       case "runtime.getMode":
         send({
           type: "runtime.mode",
@@ -912,6 +954,27 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     }
   };
 
+  const cleanupActiveSessions = (): void => {
+    abortAllInflightRequests();
+
+    activeCallSessionId += 1;
+    callStartAbort?.abort();
+    callStartAbort = null;
+    const call = activeCall;
+    activeCall = null;
+    if (call) {
+      void call.leave().catch(() => {});
+    }
+
+    unsubscribeReadAloud?.();
+    unsubscribeReadAloud = null;
+    readAloudController?.dispose();
+    readAloudController = null;
+    readAloudUserId = null;
+    trackedReadAloudKeys.clear();
+    lastReadAloudSnapshots.clear();
+  };
+
   return {
     handleMessage(raw: string | WebToNativeMessage): void {
       if (disposed) return;
@@ -933,27 +996,15 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
       dispatch(parsed as WebToNativeMessage);
     },
 
+    reset(): void {
+      if (disposed) return;
+      cleanupActiveSessions();
+    },
+
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      abortAllInflightRequests();
-
-      activeCallSessionId += 1;
-      callStartAbort?.abort();
-      callStartAbort = null;
-      const call = activeCall;
-      activeCall = null;
-      if (call) {
-        void call.leave().catch(() => {});
-      }
-
-      unsubscribeReadAloud?.();
-      unsubscribeReadAloud = null;
-      readAloudController?.dispose();
-      readAloudController = null;
-      readAloudUserId = null;
-      trackedReadAloudKeys.clear();
-      lastReadAloudSnapshots.clear();
+      cleanupActiveSessions();
     },
   };
 }

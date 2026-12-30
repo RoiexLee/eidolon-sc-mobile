@@ -2,7 +2,7 @@
 
 import type { SqlDatabase } from "./types";
 
-export const APP_SCHEMA_VERSION = 3;
+export const APP_SCHEMA_VERSION = 4;
 export const CURRENT_SCHEMA_VERSION = APP_SCHEMA_VERSION;
 
 export class SchemaVersionTooNewError extends Error {
@@ -245,6 +245,105 @@ function migrateToV3(db: SqlDatabase): void {
   });
 }
 
+const SCHEMA_V4_SQL = `
+CREATE INDEX IF NOT EXISTS idx_local_call_log_conv
+  ON local_call_log (conversation_id, created_at);
+
+CREATE TABLE IF NOT EXISTS photos (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  message_id INTEGER,
+  character_id TEXT NOT NULL,
+  tag TEXT NOT NULL,
+  prompt TEXT,
+  status TEXT NOT NULL,
+  reason TEXT,
+  image_blob BLOB,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_photos_conv ON photos (conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_photos_msg ON photos (message_id);
+
+CREATE TABLE IF NOT EXISTS letters (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  character_id TEXT NOT NULL,
+  occasions_json TEXT NOT NULL,
+  day TEXT NOT NULL,
+  written_at TEXT NOT NULL,
+  salutation TEXT NOT NULL,
+  paragraphs_json TEXT NOT NULL,
+  read_at TEXT,
+  popped_at TEXT,
+  UNIQUE(character_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_letters_written ON letters (written_at DESC);
+
+CREATE TABLE IF NOT EXISTS bar_visits (
+  id TEXT PRIMARY KEY,
+  character_id TEXT NOT NULL,
+  state_json TEXT NOT NULL,
+  served_count INTEGER NOT NULL DEFAULT 0,
+  rewarded INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bar_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  character_id TEXT NOT NULL,
+  date_key TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bar_history_char ON bar_history (character_id, date_key);
+
+CREATE TABLE IF NOT EXISTS moments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  character_id TEXT NOT NULL,
+  ja TEXT NOT NULL,
+  zh TEXT NOT NULL,
+  segments_json TEXT NOT NULL,
+  image_blob BLOB,
+  image_mime TEXT,
+  place_id TEXT,
+  liked INTEGER NOT NULL DEFAULT 0,
+  seen INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_moments_created ON moments (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS moment_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  moment_id INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  text TEXT,
+  ja TEXT,
+  zh TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_moment_comments_moment ON moment_comments (moment_id, created_at);
+
+CREATE TABLE IF NOT EXISTS models_dev_cache (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  payload_json TEXT NOT NULL,
+  fetched_at TEXT NOT NULL
+);
+`;
+
+function ensureCallLogConversationIdColumn(db: SqlDatabase): void {
+  const cols = db.all<{ name: string }>("PRAGMA table_info(local_call_log)");
+  if (!cols.some((c) => c.name === "conversation_id")) {
+    db.exec("ALTER TABLE local_call_log ADD COLUMN conversation_id TEXT;");
+  }
+}
+
+function migrateToV4(db: SqlDatabase): void {
+  db.transaction(() => {
+    ensureCallLogConversationIdColumn(db);
+    db.exec(SCHEMA_V4_SQL);
+    db.exec("PRAGMA user_version = 4;");
+  });
+}
+
 function ensureMessageAffinityColumn(db: SqlDatabase): void {
   const cols = db.all<{ name: string }>("PRAGMA table_info(messages)");
   if (!cols.some((c) => c.name === "affinity_json")) {
@@ -288,5 +387,10 @@ export function migrateUserDatabase(db: SqlDatabase): void {
   if (currentVersion < 3) {
     migrateToV3(db);
     currentVersion = 3;
+  }
+
+  if (currentVersion < 4) {
+    migrateToV4(db);
+    currentVersion = 4;
   }
 }

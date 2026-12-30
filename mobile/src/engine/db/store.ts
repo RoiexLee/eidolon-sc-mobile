@@ -59,6 +59,66 @@ interface EventRow extends Record<string, unknown> {
   created_at: string;
 }
 
+interface ReachOutRow extends Record<string, unknown> {
+  id: number;
+  conversation_id: string;
+  character_id: string;
+  ja: string;
+  zh: string;
+  segments_json: string;
+  raw_content: string | null;
+  created_at: string;
+}
+
+interface MessageWithPhotoRow extends MessageRow {
+  photo_id: string | null;
+  photo_tag: string | null;
+  photo_status: string | null;
+  photo_reason: string | null;
+}
+
+export interface ImportedCallSessionInput {
+  characterId: string;
+  conversationId?: string | null;
+  connectedAt: string;
+  durationS: number;
+}
+
+export type PromptTimelineEntry =
+  | {
+      kind: "message";
+      id: number;
+      role: "user" | "assistant";
+      content: string;
+      createdAt: string;
+      photo: {
+        id: string;
+        tag: string;
+        status: string;
+        reason: string | null;
+      } | null;
+    }
+  | {
+      kind: "event";
+      id: number;
+      eventKind: EventKind;
+      createdAt: string;
+      giftId?: string;
+      giftName?: string;
+      liked?: boolean;
+      firstDay?: string;
+      daysAgo?: number;
+    }
+  | {
+      kind: "reach_out";
+      id: number;
+      ja: string;
+      zh: string;
+      segments: Segment[];
+      rawContent: string;
+      createdAt: string;
+    };
+
 interface ActivityRow extends Record<string, unknown> {
   turns: number;
   characters_json: string;
@@ -294,6 +354,7 @@ export class LocalStore {
     characterId: string,
     seconds: number,
     createdAt?: string,
+    conversationId?: string | null,
   ): Promise<void> {
     const duration = Math.max(0, Math.round(seconds));
     const ts = createdAt ?? new Date().toISOString();
@@ -301,9 +362,9 @@ export class LocalStore {
     await this.enqueueWrite(() =>
       this.db.transaction(() => {
         this.db.run(
-          `INSERT INTO local_call_log (character_id, seconds, created_at)
-           VALUES (?, ?, ?)`,
-          [characterId, duration, ts],
+          `INSERT INTO local_call_log (character_id, conversation_id, seconds, created_at)
+           VALUES (?, ?, ?, ?)`,
+          [characterId, conversationId ?? null, duration, ts],
         );
         if (duration > 0) {
           recordAchievementProgressInTx(this.db, {
@@ -314,6 +375,97 @@ export class LocalStore {
         }
       }),
     );
+  }
+
+  listCallsForConversation(
+    conversationId: string,
+  ): Array<{ connected_at: string; duration_s: number }> {
+    this.assertOpen();
+    const rows = this.db.all<{ created_at: string; seconds: number }>(
+      `SELECT created_at, seconds
+       FROM local_call_log
+       WHERE conversation_id = ?
+       ORDER BY created_at ASC, id ASC`,
+      [conversationId],
+    );
+    return rows.map((row) => ({
+      connected_at: row.created_at,
+      duration_s: Number(row.seconds),
+    }));
+  }
+
+  async insertImportedCallSession(input: ImportedCallSessionInput): Promise<void> {
+    const duration = Number.isFinite(input.durationS)
+      ? Math.max(0, Math.round(input.durationS))
+      : 0;
+    await this.enqueueWrite(() => {
+      this.db.run(
+        `INSERT INTO local_call_log (character_id, conversation_id, seconds, created_at)
+         VALUES (?, ?, ?, ?)`,
+        [input.characterId, input.conversationId ?? null, duration, input.connectedAt],
+      );
+    });
+  }
+
+  hasUnwellEventForFirstDay(conversationId: string, firstDay: string): boolean {
+    this.assertOpen();
+    const rows = this.db.all<{ payload_json: string }>(
+      `SELECT payload_json
+       FROM conversation_events
+       WHERE conversation_id = ? AND kind = 'unwell'`,
+      [conversationId],
+    );
+    for (const row of rows) {
+      const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+      if (payload.first_day === firstDay) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getLastContactAt(characterId: string, before?: string | Date): string | null {
+    this.assertOpen();
+    const beforeIso =
+      before instanceof Date ? before.toISOString() : typeof before === "string" ? before : null;
+
+    let latest: string | null = null;
+    const consider = (candidate: string | null | undefined): void => {
+      if (!candidate) return;
+      if (beforeIso !== null && compareTimestamps(candidate, beforeIso) >= 0) return;
+      if (latest === null || compareTimestamps(candidate, latest) > 0) {
+        latest = candidate;
+      }
+    };
+
+    const msgRows = this.db.all<{ created_at: string }>(
+      `SELECT m.created_at
+       FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE c.character_id = ?`,
+      [characterId],
+    );
+    for (const row of msgRows) {
+      consider(row.created_at);
+    }
+
+    const callRows = this.db.all<{ created_at: string; seconds: number }>(
+      `SELECT created_at, seconds
+       FROM local_call_log
+       WHERE character_id = ?`,
+      [characterId],
+    );
+    for (const row of callRows) {
+      const startMs = Date.parse(row.created_at);
+      const durationSec = Math.max(0, Number(row.seconds) || 0);
+      if (!Number.isNaN(startMs) && durationSec > 0) {
+        consider(new Date(startMs + durationSec * 1000).toISOString());
+      } else {
+        consider(row.created_at);
+      }
+    }
+
+    return latest;
   }
 
   async appendConversationEvent(
@@ -351,6 +503,7 @@ export class LocalStore {
     const nowIso = new Date().toISOString();
     await this.enqueueWrite(() =>
       this.db.transaction(() => {
+        this.db.run("DELETE FROM photos");
         this.db.run("DELETE FROM messages");
         this.db.run("DELETE FROM conversation_events");
         this.db.run("DELETE FROM conversations");
@@ -372,6 +525,11 @@ export class LocalStore {
         this.db.run("DELETE FROM memory_vectors");
         this.db.run("DELETE FROM memories");
         this.db.run("DELETE FROM affinity_hurts");
+        this.db.run("DELETE FROM letters");
+        this.db.run("DELETE FROM bar_visits");
+        this.db.run("DELETE FROM bar_history");
+        this.db.run("DELETE FROM moment_comments");
+        this.db.run("DELETE FROM moments");
         const ftsTable = this.db.get<{ name: string }>(
           "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'",
         );
@@ -669,6 +827,141 @@ export class LocalStore {
         content: raw,
       };
     });
+  }
+
+  /**
+   * Returns a chronological timeline combining `messages`, `conversation_events`, and `reach_outs`
+   * for LLM prompt construction (matching `backend/src/eidolon/store.py:read_record`).
+   */
+  listConversationTimelineForPrompt(
+    conversationId: string,
+    limit?: number,
+  ): PromptTimelineEntry[] {
+    this.assertOpen();
+    if (limit !== undefined && limit <= 0) {
+      return [];
+    }
+
+    const messageRows = this.db.all<MessageWithPhotoRow>(
+      `SELECT m.id, m.conversation_id, m.role, m.text, m.ja, m.zh,
+              m.segments_json, m.raw_content, m.created_at,
+              p.id AS photo_id, p.tag AS photo_tag, p.status AS photo_status, p.reason AS photo_reason
+       FROM messages m
+       LEFT JOIN photos p ON p.message_id = m.id
+       WHERE m.conversation_id = ?
+       ORDER BY m.id ASC`,
+      [conversationId],
+    );
+
+    const eventRows = this.db.all<EventRow>(
+      `SELECT id, conversation_id, kind, payload_json, created_at
+       FROM conversation_events
+       WHERE conversation_id = ?
+       ORDER BY created_at ASC, id ASC`,
+      [conversationId],
+    );
+
+    const reachOutRows = this.db.all<ReachOutRow>(
+      `SELECT id, conversation_id, character_id, ja, zh, segments_json, raw_content, created_at
+       FROM reach_outs
+       WHERE conversation_id = ?
+       ORDER BY created_at ASC, id ASC`,
+      [conversationId],
+    );
+
+    const between: Array<Extract<PromptTimelineEntry, { kind: "event" | "reach_out" }>> = [];
+    for (const row of eventRows) {
+      const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+      between.push({
+        kind: "event",
+        id: Number(row.id),
+        eventKind: row.kind as EventKind,
+        createdAt: row.created_at,
+        ...(typeof payload.gift_id === "string" ? { giftId: payload.gift_id } : {}),
+        ...(typeof payload.gift_name === "string" ? { giftName: payload.gift_name } : {}),
+        ...(typeof payload.liked === "boolean" ? { liked: payload.liked } : {}),
+        ...(typeof payload.first_day === "string" ? { firstDay: payload.first_day } : {}),
+        ...(typeof payload.days_ago === "number" ? { daysAgo: payload.days_ago } : {}),
+      });
+    }
+    for (const row of reachOutRows) {
+      const segments = parseSegments(row.segments_json);
+      const rawContent =
+        row.raw_content && row.raw_content.length > 0
+          ? row.raw_content
+          : formatSegmentsAsRaw(segments, row.ja, row.zh);
+      between.push({
+        kind: "reach_out",
+        id: Number(row.id),
+        ja: row.ja,
+        zh: row.zh,
+        segments,
+        rawContent,
+        createdAt: row.created_at,
+      });
+    }
+
+    between.sort((a, b) => {
+      const cmp = compareTimestamps(a.createdAt, b.createdAt);
+      if (cmp !== 0) return cmp;
+      const rankA = a.kind === "event" ? 0 : 1;
+      const rankB = b.kind === "event" ? 0 : 1;
+      if (rankA !== rankB) return rankA - rankB;
+      return a.id - b.id;
+    });
+
+    const timeline: PromptTimelineEntry[] = [];
+    let pendingIdx = 0;
+
+    for (const row of messageRows) {
+      if (row.role === "user") {
+        while (
+          pendingIdx < between.length &&
+          compareTimestamps(between[pendingIdx].createdAt, row.created_at) < 0
+        ) {
+          timeline.push(between[pendingIdx]);
+          pendingIdx += 1;
+        }
+        timeline.push({
+          kind: "message",
+          id: Number(row.id),
+          role: "user",
+          content: row.text ?? "",
+          createdAt: row.created_at,
+          photo: null,
+        });
+      } else {
+        const raw =
+          row.raw_content && row.raw_content.length > 0
+            ? row.raw_content
+            : formatSegmentsAsRaw(parseSegments(row.segments_json), row.ja, row.zh);
+        timeline.push({
+          kind: "message",
+          id: Number(row.id),
+          role: "assistant",
+          content: raw,
+          createdAt: row.created_at,
+          photo: row.photo_id
+            ? {
+                id: row.photo_id,
+                tag: row.photo_tag ?? "",
+                status: row.photo_status ?? "pending",
+                reason: row.photo_reason ?? null,
+              }
+            : null,
+        });
+      }
+    }
+
+    while (pendingIdx < between.length) {
+      timeline.push(between[pendingIdx]);
+      pendingIdx += 1;
+    }
+
+    if (limit !== undefined && timeline.length > limit) {
+      return timeline.slice(-limit);
+    }
+    return timeline;
   }
 
   countUserMessages(conversationId: string): number {

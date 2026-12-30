@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HerAchievements } from "@/lib/achievements";
 import type { AffinityStatus } from "@/lib/affinity";
-import type { Account, Conversation, TurnEvent } from "@/lib/api";
+import type { Account, BarState, Conversation, TurnEvent } from "@/lib/api";
 import type { Holiday } from "@/lib/calendar";
 import type { CyclesView, Her } from "@/lib/cycles";
 import type { DrawResult, GiftInfo, GiftState, Given } from "@/lib/gifts";
@@ -566,6 +566,8 @@ describe("LocalRouter end-to-end gameplay, stats, holidays, read-aloud & key che
   it("serves dynamic account cycles switch, graceful empty endpoints, and Japan holidays", async () => {
     const acc1 = (await (await router.handle("/api/account")).json()) as Account;
     expect(acc1.cycles).toBe(true);
+    expect(acc1.moments).toBe(true);
+    expect(acc1.letters).toBe(true);
     expect(acc1.exempting_keys).toEqual(["llm"]);
 
     const turnOff = await router.handle("/api/account/cycles", {
@@ -606,7 +608,7 @@ describe("LocalRouter end-to-end gameplay, stats, holidays, read-aloud & key che
     // Invalid year returns []
     expect(await (await router.handle("/api/calendar/holidays?year=abc")).json()).toEqual([]);
 
-    // Local service-status & schedule are now enabled; server-only endpoints stay graceful
+    // Local service-status, schedule, bar, letters, and moments are now enabled
     expect(await (await router.handle("/api/service-status")).json()).toEqual({
       window_minutes: 30,
       services: [{ service: "chat_llm", status: "idle" }],
@@ -614,7 +616,12 @@ describe("LocalRouter end-to-end gameplay, stats, holidays, read-aloud & key che
     expect(await (await router.handle("/api/announcements")).json()).toEqual([]);
     const schedule = (await (await router.handle("/api/schedule")).json()) as { enabled: boolean };
     expect(schedule.enabled).toBe(true);
-    expect(await (await router.handle("/api/bar")).json()).toEqual({ enabled: false });
+    const bar = (await (await router.handle("/api/bar")).json()) as BarState;
+    expect(bar.enabled).toBe(true);
+    if (bar.enabled) {
+      expect(bar.drinks).toHaveLength(28);
+      expect(bar.reward_today).toBe(true);
+    }
     expect(await (await router.handle("/api/letters")).json()).toEqual({ letters: [] });
   });
 

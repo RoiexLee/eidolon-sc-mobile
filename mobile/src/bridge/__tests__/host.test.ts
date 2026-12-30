@@ -26,9 +26,11 @@ vi.mock("@mobile/runtime/engineContainer", () => ({
   switchAppModeWithReset: vi.fn(),
 }));
 vi.mock("@mobile/runtime/storage", () => ({
+  clearLocalEnhancementKeys: vi.fn(),
   getAppMode: vi.fn(() => "local"),
   getActiveServerOrigin: vi.fn(() => null),
   setActiveServerOrigin: vi.fn(),
+  setLocalAssetSourceUrl: vi.fn(),
   setLocalEnhancementKeys: vi.fn(),
   syncWebOwnKeysToNativeStorage: vi.fn(),
 }));
@@ -807,6 +809,184 @@ describe("NativeBridgeHost", () => {
       ok: false,
       error: "无效的下载路径",
     });
+
+    host.dispose();
+  });
+
+  it("forwards assetSource.sync messages to setLocalAssetSourceUrl", async () => {
+    const sent: NativeToWebMessage[] = [];
+    const setAssetSource = vi.fn(async () => {});
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      setLocalAssetSourceUrl: setAssetSource,
+    });
+
+    host.handleMessage({
+      type: "assetSource.sync",
+      url: "http://localhost:9000/eidolon-stand",
+    });
+    host.handleMessage({
+      type: "assetSource.sync",
+      url: null,
+    });
+
+    await flushMicrotasks();
+
+    expect(setAssetSource).toHaveBeenCalledTimes(2);
+    expect(setAssetSource).toHaveBeenNthCalledWith(1, "http://localhost:9000/eidolon-stand");
+    expect(setAssetSource).toHaveBeenNthCalledWith(2, null);
+
+    host.dispose();
+  });
+
+  it("clears local enhancement keys and assetSourceUrl after local POST /api/account/delete returns 204", async () => {
+    const sent: NativeToWebMessage[] = [];
+    const clearEnhancementKeys = vi.fn();
+    const setAssetSource = vi.fn(async () => {});
+
+    const handleLocalApiRequest = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/account/delete" && init?.method === "POST") {
+        const parsed = typeof init.body === "string" ? JSON.parse(init.body) : null;
+        if (parsed?.confirm === true) return makeNoContentResponse();
+        return makeJsonResponse(422, { detail: "需要确认" });
+      }
+      return makeJsonResponse(404, { detail: "not found" });
+    });
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      getAppMode: () => "local",
+      handleLocalApiRequest,
+      clearLocalEnhancementKeys: clearEnhancementKeys,
+      setLocalAssetSourceUrl: setAssetSource,
+    });
+
+    // Rejected delete (422) must NOT clear local keys.
+    host.handleMessage({
+      type: "api.request",
+      id: "del_refused",
+      path: "/api/account/delete",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ confirm: false }),
+    });
+    await flushMicrotasks();
+
+    expect(clearEnhancementKeys).not.toHaveBeenCalled();
+    expect(setAssetSource).not.toHaveBeenCalled();
+    expect(sent).toContainEqual(
+      expect.objectContaining({ type: "api.response", id: "del_refused", status: 422 }),
+    );
+
+    // Confirmed delete (204) clears both enhancement keys and external asset source URL.
+    host.handleMessage({
+      type: "api.request",
+      id: "del_ok",
+      path: "/api/account/delete",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    });
+    await flushMicrotasks();
+
+    expect(clearEnhancementKeys).toHaveBeenCalledTimes(1);
+    expect(setAssetSource).toHaveBeenCalledTimes(1);
+    expect(setAssetSource).toHaveBeenCalledWith(null);
+    expect(sent).toContainEqual({
+      type: "api.response",
+      id: "del_ok",
+      status: 204,
+      headers: {},
+    });
+
+    host.dispose();
+  });
+
+  it("does not clear local enhancement keys when remote POST /api/account/delete returns 204", async () => {
+    const sent: NativeToWebMessage[] = [];
+    const clearEnhancementKeys = vi.fn();
+    const setAssetSource = vi.fn(async () => {});
+    const remoteApi = vi.fn(async () => new Response(null, { status: 204 }));
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      getAppMode: () => "remote",
+      remoteApi,
+      clearLocalEnhancementKeys: clearEnhancementKeys,
+      setLocalAssetSourceUrl: setAssetSource,
+    });
+
+    host.handleMessage({
+      type: "api.request",
+      id: "remote_del",
+      path: "/api/account/delete",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    });
+    await flushMicrotasks();
+
+    expect(clearEnhancementKeys).not.toHaveBeenCalled();
+    expect(setAssetSource).not.toHaveBeenCalled();
+    expect(sent).toContainEqual({
+      type: "api.response",
+      id: "remote_del",
+      status: 204,
+      headers: {},
+    });
+
+    host.dispose();
+  });
+
+  it("resets inflight requests via host.reset() while remaining usable for subsequent messages", async () => {
+    const sent: NativeToWebMessage[] = [];
+    let aborted = false;
+
+    const handleLocalApiRequest = vi.fn((path: string, init?: RequestInit) => {
+      if (path === "/api/slow") {
+        return new Promise<LocalTransportResponse>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          });
+        });
+      }
+      return Promise.resolve(makeJsonResponse(200, { ok: true }));
+    });
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      getAppMode: () => "local",
+      handleLocalApiRequest,
+    });
+
+    host.handleMessage({
+      type: "api.request",
+      id: "slow_1",
+      path: "/api/slow",
+      method: "GET",
+      headers: {},
+    });
+    host.reset();
+
+    host.handleMessage({
+      type: "api.request",
+      id: "after_reset",
+      path: "/api/account",
+      method: "GET",
+      headers: {},
+    });
+    await flushMicrotasks();
+
+    expect(aborted).toBe(true);
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "api.response",
+        id: "after_reset",
+        status: 200,
+      }),
+    );
 
     host.dispose();
   });

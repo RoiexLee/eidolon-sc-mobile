@@ -1,8 +1,22 @@
 // Public bundled catalog loader and API Character mapper.
 
-import type { Character, Greeting } from "@/lib/api";
+import type { Character, Greeting, Stand } from "@/lib/api";
 import rawPublicCatalog from "../../generated/publicCatalog.json";
-import type { BundledCharacter, BundledGift, BundledJob, BundledWorld, PublicCatalog } from "../catalogTypes";
+import type {
+  BundledBarConfig,
+  BundledBarLines,
+  BundledBarVisits,
+  BundledCharacter,
+  BundledDrink,
+  BundledGift,
+  BundledJob,
+  BundledLetterMusicEntry,
+  BundledLetterOccasion,
+  BundledPhotoTags,
+  BundledPlace,
+  BundledWorld,
+  PublicCatalog,
+} from "../catalogTypes";
 
 let testCatalogOverride: PublicCatalog | null = null;
 let loadedCatalog: PublicCatalog | null = null;
@@ -60,7 +74,75 @@ export function getBundledGift(id: string): BundledGift | undefined {
   return (getPublicCatalog().gifts ?? []).find((g) => g.id === id);
 }
 
-export function toApiCharacter(char: BundledCharacter, world: BundledWorld): Character {
+export function listBundledPlaces(): readonly BundledPlace[] {
+  return getPublicCatalog().places ?? [];
+}
+
+export function getBundledPlace(id: string): BundledPlace | undefined {
+  return listBundledPlaces().find((p) => p.id === id);
+}
+
+export function listBundledDrinks(): readonly BundledDrink[] {
+  return getPublicCatalog().drinks ?? [];
+}
+
+export function getBundledDrink(id: string): BundledDrink | undefined {
+  return listBundledDrinks().find((d) => d.id === id);
+}
+
+export function getBundledBarLines(): BundledBarLines | null {
+  return getPublicCatalog().barLines ?? null;
+}
+
+export function getBundledBarVisits(): BundledBarVisits | null {
+  return getPublicCatalog().barVisits ?? null;
+}
+
+export function getBundledBarConfig(): BundledBarConfig {
+  const catalog = getPublicCatalog();
+  return {
+    drinks: catalog.drinks ?? [],
+    lines: catalog.barLines ?? null,
+    visits: catalog.barVisits ?? null,
+  };
+}
+
+export function listBundledLetterMusic(): readonly BundledLetterMusicEntry[] {
+  return getPublicCatalog().letterMusic ?? [];
+}
+
+export function getBundledLetterMusic(
+  occasion: BundledLetterOccasion,
+): BundledLetterMusicEntry | undefined {
+  return listBundledLetterMusic().find((entry) => entry.occasion === occasion);
+}
+
+export function getBundledPhotoTags(): BundledPhotoTags | null {
+  return getPublicCatalog().photoTags ?? null;
+}
+
+function buildCharacterStand(
+  char: BundledCharacter,
+  standAssetsUrl?: string | null,
+): Stand | null {
+  const baseUrl = standAssetsUrl?.trim().replace(/\/+$/, "");
+  if (!baseUrl || char.idol_id === null || char.default_outfit === null) {
+    return null;
+  }
+  return {
+    default_outfit: {
+      id: char.default_outfit,
+      url: `${baseUrl}/spine/idols/${char.default_outfit}/`,
+    },
+    outfits_url: `${baseUrl}/outfits/${char.idol_id}.json`,
+  };
+}
+
+export function toApiCharacter(
+  char: BundledCharacter,
+  world: BundledWorld,
+  standAssetsUrl?: string | null,
+): Character {
   let unit: string | null = null;
   let unit_reading: string | null = null;
   let unit_order: number | null = null;
@@ -93,7 +175,7 @@ export function toApiCharacter(char: BundledCharacter, world: BundledWorld): Cha
     color: char.color,
     birthday: char.birthday ?? "",
     background_url: char.background_uri,
-    stand: null,
+    stand: buildCharacterStand(char, standAssetsUrl),
     idol_id: char.idol_id,
     short_name: char.short_name || null,
     name_zh: char.name_zh || null,
