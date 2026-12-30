@@ -1,5 +1,6 @@
 // Anthropic Messages API streaming client and model listing for local direct mode.
 
+import { mergeExtraBody } from "@mobile/engine/llm/openaiCompat";
 import { normalizeLlmBaseUrl } from "@mobile/engine/llm/presets";
 import {
   LlmClientError,
@@ -191,14 +192,21 @@ export async function* streamAnthropicChat(
   const fetchFn = await resolveFetch(opts.fetchImpl);
   const { system, messages } = prepareAnthropicMessages(opts.messages);
 
-  const payload: Record<string, unknown> = {
+  const basePayload: Record<string, unknown> = {
     model,
     max_tokens: opts.maxTokens ?? DEFAULT_MAX_TOKENS,
     stream: true,
     messages,
   };
-  if (system.length > 0) payload.system = system;
-  if (opts.temperature !== undefined) payload.temperature = opts.temperature;
+  if (system.length > 0) basePayload.system = system;
+  if (opts.temperature !== undefined) basePayload.temperature = opts.temperature;
+  if (config.reasoningEffort === "none") {
+    basePayload.thinking = { type: "disabled" };
+  } else if (config.reasoningEffort) {
+    basePayload.thinking = { type: "adaptive", display: "omitted" };
+    basePayload.output_config = { effort: config.reasoningEffort };
+  }
+  const payload = mergeExtraBody(basePayload, config.extraBody);
 
   let res: Response;
   try {

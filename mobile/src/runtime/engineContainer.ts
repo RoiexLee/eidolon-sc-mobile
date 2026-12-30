@@ -4,7 +4,7 @@
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openExpoSqlite } from "@mobile/engine/db/expoSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
-import { LocalRouter } from "@mobile/engine/router/localRouter";
+import { LocalRouter, type AssetUrlMapper } from "@mobile/engine/router/localRouter";
 import type { LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
 import { getLocalLlmSettings, setAppMode, type AppMode } from "@mobile/runtime/storage";
 
@@ -12,6 +12,7 @@ let store: LocalStore | null = null;
 let engine: LocalConversationEngine | null = null;
 let router: LocalRouter | null = null;
 let pendingDispose: Promise<void> | null = null;
+let assetUrlMapper: AssetUrlMapper | null = null;
 const activeAborts = new Set<AbortController>();
 
 let runtimeEpoch = 0;
@@ -40,6 +41,8 @@ function ensureRouter(): LocalRouter {
       engine: nextEngine,
       getSettings: getLocalLlmSettings,
       registerAbort,
+      assetUrlMapper: (bundleUrl) =>
+        assetUrlMapper ? assetUrlMapper(bundleUrl) : bundleUrl,
     });
 
     store = nextStore;
@@ -54,6 +57,11 @@ function ensureRouter(): LocalRouter {
     }
     throw err;
   }
+}
+
+/** Registers an optional character asset URL mapper (e.g. bundled URI -> data URI / `/bundled/...`). */
+export function setLocalAssetUrlMapper(mapper: AssetUrlMapper | null): void {
+  assetUrlMapper = mapper;
 }
 
 /** Registers an AbortController with the local engine lifecycle so mode switches abort it cleanly. */

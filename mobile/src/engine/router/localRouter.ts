@@ -4,14 +4,29 @@
 // `expectNoContent`, and `apiTransport.native.ts`'s `LOCAL_SSE_STREAM` fast path without touching
 // network sockets or relying on browser-only `ReadableStream` constructors in Hermes.
 
-import type { Account, Birthday, City, Gender, ProducerProfile, TurnEvent } from "@/lib/api";
+import type {
+  Account,
+  Birthday,
+  City,
+  Gender,
+  ProducerProfile,
+  SignInOptions,
+  TurnEvent,
+} from "@/lib/api";
 import type { Holiday } from "@/lib/calendar";
+import type { LLMOffer, LLMProvider } from "@/lib/llmProviders";
 import {
   DEFAULT_FISH_AUDIO_MODEL,
   FISH_AUDIO_MODELS,
   localOwnKeys,
   type FishAudioModel,
+  type LLMProtocol,
 } from "@/lib/localOwnKeys";
+import {
+  REASONING_EFFORTS,
+  type EffortHint,
+  type ReasoningEffort as FrontendReasoningEffort,
+} from "@/lib/reasoningEffort";
 import { STATS_RANGES, type StatsRange } from "@/lib/stats";
 import { voicedText } from "@mobile/engine/conversation/deliveryCues";
 import {
@@ -54,6 +69,11 @@ import {
 import { computeLocalStats } from "@mobile/engine/gameplay/stats";
 import { listLlmModels, testLlmConnection } from "@mobile/engine/llm/client";
 import {
+  findProviderPreset,
+  findProviderPresetByBaseUrl,
+  LLM_PROVIDER_PRESETS,
+} from "@mobile/engine/llm/presets";
+import {
   LlmClientError,
   type LlmEndpointConfig,
   type LlmProtocol,
@@ -84,19 +104,27 @@ const UNSUPPORTED_MESSAGE =
 
 const MAX_FORM_OF_ADDRESS_LENGTH = 40;
 const DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-const VALID_EFFORTS: ReadonlySet<string> = new Set([
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-]);
+const VALID_EFFORTS: ReadonlySet<string> = new Set(REASONING_EFFORTS);
+const EXTRA_BODY_REFUSED = [
+  "model",
+  "stream",
+  "stream_options",
+  "messages",
+  "input",
+  "instructions",
+  "system",
+  "tools",
+  "tool_choice",
+] as const;
 const VALID_STATS_RANGES: ReadonlySet<string> = new Set(STATS_RANGES);
 const VALID_FISH_MODELS: ReadonlySet<string> = new Set(FISH_AUDIO_MODELS);
 const HOLIDAY_YEAR_RE = /^[0-9]{1,4}$/;
 const MAX_HOLIDAY_CACHE = 16;
 const holidayYearCache = new Map<number, Holiday[]>();
+
+export type AssetUrlMapper = (bundleUrl: string | null) => string | null;
+
+const IDENTITY_ASSET_MAPPER: AssetUrlMapper = (bundleUrl) => bundleUrl;
 
 export interface LocalRouterOptions {
   store: LocalStore;
@@ -106,6 +134,7 @@ export interface LocalRouterOptions {
   fetchImpl?: typeof fetch;
   webSocketImpl?: typeof WebSocket;
   now?: () => Date;
+  assetUrlMapper?: AssetUrlMapper;
 }
 
 function encodeUtf8(str: string): ArrayBuffer {
@@ -284,13 +313,235 @@ function readHeader(headers: HeadersInit | undefined, name: string): string | un
 
 function normalizeProtocol(raw: unknown): LlmProtocol {
   if (raw === "anthropic") return "anthropic";
+  if (raw === "responses") return "responses";
   return "openai";
+}
+
+function toUpstreamProtocol(protocol: LlmProtocol): LLMProtocol {
+  if (protocol === "anthropic") return "anthropic";
+  if (protocol === "responses") return "responses";
+  return "chat-completions";
 }
 
 function normalizeReasoningEffort(raw: unknown): ReasoningEffort | null {
   if (typeof raw === "string" && VALID_EFFORTS.has(raw)) {
     return raw as ReasoningEffort;
   }
+  return null;
+}
+
+function parseExtraBodyValue(
+  raw: unknown,
+): { ok: true; value: Record<string, unknown> | null } | { ok: false; detail: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      detail: '额外请求参数需要是一个 JSON 对象，例如 {"enable_thinking": false}',
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const refused = EXTRA_BODY_REFUSED.filter((key) => key in obj);
+  if (refused.length > 0) {
+    return {
+      ok: false,
+      detail: `额外请求参数不能包含 ${refused.map((k) => `「${k}」`).join("、")}：这些由系统生成，改了会弄坏请求`,
+    };
+  }
+  return { ok: true, value: obj };
+}
+
+type ParsedOwnLlm =
+  | { kind: "absent" }
+  | { kind: "invalid"; detail: string }
+  | { kind: "present"; config: LlmEndpointConfig };
+
+function parseOwnLlmInput(raw: unknown): ParsedOwnLlm {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { kind: "absent" };
+  }
+  const rec = raw as Record<string, unknown>;
+  const apiKey = typeof rec.api_key === "string" ? rec.api_key.trim() : "";
+  const baseUrl = typeof rec.base_url === "string" ? rec.base_url.trim() : "";
+  const model = typeof rec.model === "string" ? rec.model.trim() : "";
+  if (!apiKey || !baseUrl || !model) {
+    return { kind: "absent" };
+  }
+
+  const protocol = normalizeProtocol(rec.protocol);
+  const rawEffort = rec.reasoning_effort;
+  let reasoningEffort: ReasoningEffort | null = null;
+  if (rawEffort !== undefined && rawEffort !== null && rawEffort !== "") {
+    const normalized = normalizeReasoningEffort(rawEffort);
+    if (!normalized) {
+      return { kind: "invalid", detail: `不支持的思考强度：${String(rawEffort)}` };
+    }
+    if (protocol === "anthropic" && normalized === "minimal") {
+      return { kind: "invalid", detail: "Anthropic 接口没有「极低」（minimal）这一档" };
+    }
+    reasoningEffort = normalized;
+  }
+
+  const extraChecked = parseExtraBodyValue(rec.extra_body);
+  if (!extraChecked.ok) {
+    return { kind: "invalid", detail: extraChecked.detail };
+  }
+
+  const preset = findProviderPresetByBaseUrl(baseUrl);
+  const config: LlmEndpointConfig = {
+    providerId: preset?.id ?? "custom",
+    protocol,
+    baseUrl,
+    apiKey,
+    model,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(extraChecked.value ? { extraBody: extraChecked.value } : {}),
+  };
+  return { kind: "present", config };
+}
+
+function listUpstreamLlmProviders(): LLMProvider[] {
+  return LLM_PROVIDER_PRESETS.filter(
+    (preset) => preset.id !== "custom" && preset.baseUrl.trim().length > 0,
+  ).map((preset) => ({
+    id: preset.id,
+    name: preset.name,
+    protocol: toUpstreamProtocol(preset.protocol),
+    base_url: preset.baseUrl,
+    base_urls: [preset.baseUrl],
+  }));
+}
+
+function listUpstreamLlmProviderModels(providerId: string): LLMOffer[] {
+  const preset = findProviderPreset(providerId);
+  if (!preset || !preset.baseUrl.trim()) {
+    return [];
+  }
+  const protocol = toUpstreamProtocol(preset.protocol);
+  return preset.models.map((m) => ({
+    model: m.id,
+    name: m.label,
+    protocol,
+    base_url: preset.baseUrl,
+  }));
+}
+
+function describeLocalEffortHint(
+  protocol: string,
+  baseUrl: string,
+  rawModel: string,
+): EffortHint | null {
+  const model = rawModel.trim();
+  if (!model) return null;
+
+  const isAnthropic = protocol === "anthropic";
+  const bare = model.toLowerCase().split("/").pop() ?? model.toLowerCase();
+  const matchedProvider = findProviderPresetByBaseUrl(baseUrl)?.id;
+  const openAiEfforts: FrontendReasoningEffort[] = isAnthropic
+    ? ["low", "medium", "high"]
+    : ["minimal", "low", "medium", "high"];
+
+  if (/^claude-(sonnet|opus|haiku)-4/.test(bare)) {
+    const efforts: FrontendReasoningEffort[] = /opus-4[-.]6/.test(bare)
+      ? ["low", "medium", "high", "max"]
+      : ["low", "medium", "high"];
+    return {
+      provider: matchedProvider ?? "anthropic",
+      model,
+      thinks: true,
+      efforts,
+      turns_off: isAnthropic ? "by_effort" : "by_switch",
+    };
+  }
+
+  if (/^(gpt-5|o1|o3|o4)/.test(bare)) {
+    const turnsOff = /^gpt-5\.[1-9]/.test(bare) ? "by_effort" : null;
+    const efforts: FrontendReasoningEffort[] = /^gpt-5\.[2-9]/.test(bare)
+      ? isAnthropic
+        ? ["low", "medium", "high", "xhigh"]
+        : ["minimal", "low", "medium", "high", "xhigh"]
+      : openAiEfforts;
+    return {
+      provider: matchedProvider ?? "openai",
+      model,
+      thinks: true,
+      efforts,
+      turns_off: turnsOff,
+    };
+  }
+
+  if (/^gpt-4(\.1|o)/.test(bare)) {
+    return {
+      provider: matchedProvider ?? "openai",
+      model,
+      thinks: false,
+      efforts: [],
+      turns_off: null,
+    };
+  }
+
+  if (/^gemini-2\.5-flash/.test(bare)) {
+    return {
+      provider: matchedProvider ?? "gemini",
+      model,
+      thinks: true,
+      efforts: openAiEfforts,
+      turns_off: "by_effort",
+    };
+  }
+
+  if (/^gemini-2\.5-pro/.test(bare)) {
+    return {
+      provider: matchedProvider ?? "gemini",
+      model,
+      thinks: true,
+      efforts: openAiEfforts,
+      turns_off: null,
+    };
+  }
+
+  if (bare === "deepseek-reasoner" || bare.startsWith("deepseek-r1")) {
+    return {
+      provider: matchedProvider ?? "deepseek",
+      model,
+      thinks: true,
+      efforts: [],
+      turns_off: null,
+    };
+  }
+
+  if (bare === "deepseek-chat" || bare.startsWith("deepseek-v3")) {
+    return {
+      provider: matchedProvider ?? "deepseek",
+      model,
+      thinks: false,
+      efforts: [],
+      turns_off: null,
+    };
+  }
+
+  if (/^qwen3/.test(bare)) {
+    return {
+      provider: matchedProvider ?? "dashscope",
+      model,
+      thinks: true,
+      efforts: [],
+      turns_off: "by_switch",
+    };
+  }
+
+  if (/^qwen-(plus|max|turbo)$/.test(bare)) {
+    return {
+      provider: matchedProvider ?? "dashscope",
+      model,
+      thinks: false,
+      efforts: [],
+      turns_off: null,
+    };
+  }
+
   return null;
 }
 
@@ -514,6 +765,7 @@ export class LocalRouter {
   private readonly fetchImpl?: typeof fetch;
   private readonly webSocketImpl?: typeof WebSocket;
   private readonly now: () => Date;
+  private readonly assetUrlMapper: AssetUrlMapper;
 
   constructor(opts: LocalRouterOptions) {
     this.store = opts.store;
@@ -523,6 +775,7 @@ export class LocalRouter {
     this.fetchImpl = opts.fetchImpl;
     this.webSocketImpl = opts.webSocketImpl;
     this.now = opts.now ?? (() => new Date());
+    this.assetUrlMapper = opts.assetUrlMapper ?? IDENTITY_ASSET_MAPPER;
   }
 
   private buildLocalAccount(): Account {
@@ -548,9 +801,26 @@ export class LocalRouter {
     const query = url.searchParams;
     const deviceTimeZone = readHeader(init.headers, "x-timezone");
 
-    // 1. Account, switches, deletion & key probes
+    // 1. Auth, account, switches, deletion & key probes
+    if (pathname === "/api/auth/providers" && method === "GET") {
+      const signInOptions: SignInOptions = {
+        providers: [],
+        dev_login: false,
+        contact: null,
+      };
+      return jsonResponse(200, signInOptions);
+    }
+
+    if (pathname === "/api/auth/logout" && method === "POST") {
+      return noContentResponse();
+    }
+
     if (pathname === "/api/account" && method === "GET") {
       return jsonResponse(200, this.buildLocalAccount());
+    }
+
+    if (pathname === "/api/account/logout-everywhere" && method === "POST") {
+      return noContentResponse();
     }
 
     if (pathname === "/api/account/cycles" && method === "PUT") {
@@ -571,12 +841,58 @@ export class LocalRouter {
       return noContentResponse();
     }
 
+    if (pathname === "/api/account/data-package/export-check" && method === "GET") {
+      return jsonResponse(422, {
+        detail: "纯本地模式暂不支持数据包导出，如需导出请连接自托管服务器。",
+      });
+    }
+
+    if (pathname === "/api/account/data-package" && method === "POST") {
+      return jsonResponse(422, {
+        detail: "纯本地模式暂不支持数据包导入，如需迁移数据请连接自托管服务器。",
+      });
+    }
+
     if (pathname === "/api/account/keys/exemption" && method === "GET") {
-      return jsonResponse(200, { turns: true, calls: false });
+      const rawOwn = query.get("own") ?? "";
+      const services = new Set(
+        rawOwn
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      return jsonResponse(200, {
+        turns: services.has("llm"),
+        calls: services.has("llm") && services.has("tts") && services.has("stt"),
+      });
+    }
+
+    if (pathname === "/api/account/keys/llm/providers" && method === "GET") {
+      return jsonResponse(200, { providers: listUpstreamLlmProviders() });
+    }
+
+    const llmProviderModelsMatch =
+      /^\/api\/account\/keys\/llm\/providers\/([^/]+)\/models$/.exec(pathname);
+    if (llmProviderModelsMatch && method === "GET") {
+      const providerId = safeDecode(llmProviderModelsMatch[1]);
+      return jsonResponse(200, { models: listUpstreamLlmProviderModels(providerId) });
+    }
+
+    if (pathname === "/api/account/keys/llm/efforts" && method === "GET") {
+      const protocol = query.get("protocol") ?? "chat-completions";
+      const baseUrl = query.get("base_url") ?? "";
+      const model = query.get("model") ?? "";
+      return jsonResponse(200, describeLocalEffortHint(protocol, baseUrl, model));
     }
 
     if (pathname === "/api/account/keys/llm/check" && method === "POST") {
       return this.handleLlmCheck(init);
+    }
+
+    if (pathname === "/api/account/keys/memory-llm/check" && method === "POST") {
+      return jsonResponse(422, {
+        detail: "纯本地模式暂不支持独立记忆模型，记忆与对话标题将复用对话模型。",
+      });
     }
 
     if (pathname === "/api/account/keys/llm/models" && method === "POST") {
@@ -589,6 +905,12 @@ export class LocalRouter {
 
     if (pathname === "/api/account/keys/stt/check" && method === "POST") {
       return this.handleSttCheck(init);
+    }
+
+    if (pathname === "/api/account/keys/image/check" && method === "POST") {
+      return jsonResponse(422, {
+        detail: "纯本地模式暂不支持生图服务，生图请连接自托管服务器。",
+      });
     }
 
     // 2. Stats & calendar holidays
@@ -619,9 +941,19 @@ export class LocalRouter {
     // 3. Characters, affinity, achievements & character gifts
     if (pathname === "/api/characters" && method === "GET") {
       const catalog = getPublicCatalog();
-      const characters = listBundledCharacters().map((char) =>
-        toApiCharacter(char, catalog.world),
-      );
+      const mapper = this.assetUrlMapper;
+      const characters = listBundledCharacters().map((char) => {
+        const apiChar = toApiCharacter(char, catalog.world);
+        if (mapper === IDENTITY_ASSET_MAPPER) {
+          return apiChar;
+        }
+        return {
+          ...apiChar,
+          avatar_url: mapper(apiChar.avatar_url),
+          scsp_avatar_url: mapper(apiChar.scsp_avatar_url),
+          background_url: mapper(apiChar.background_url),
+        };
+      });
       return jsonResponse(200, characters);
     }
 
@@ -928,6 +1260,12 @@ export class LocalRouter {
     if (pathname === "/api/letters" && method === "GET") {
       return jsonResponse(200, { letters: [] });
     }
+    if (
+      (pathname === "/api/moments" || pathname === "/api/moments/unseen") &&
+      method === "GET"
+    ) {
+      return jsonResponse(409, { detail: "朋友圈在当前模式未开启" });
+    }
 
     // 10. Everything else unsupported in standalone local mode
     return jsonResponse(404, { detail: UNSUPPORTED_MESSAGE });
@@ -967,14 +1305,39 @@ export class LocalRouter {
       });
     }
 
-    const settings = this.getSettings();
-    if (!settings?.chat?.apiKey?.trim()) {
+    const storedSettings = this.getSettings();
+    const ownKeysRecord =
+      body.own_keys && typeof body.own_keys === "object" && !Array.isArray(body.own_keys)
+        ? (body.own_keys as Record<string, unknown>)
+        : null;
+    const parsedOwnLlm = parseOwnLlmInput(ownKeysRecord?.llm);
+    if (parsedOwnLlm.kind === "invalid") {
+      return jsonResponse(422, { detail: parsedOwnLlm.detail, code: "own_key" });
+    }
+
+    let effectiveSettings: LocalLlmSettings | null = storedSettings;
+    if (parsedOwnLlm.kind === "present") {
+      const parsedMemoryLlm = parseOwnLlmInput(ownKeysRecord?.memory_llm);
+      if (parsedMemoryLlm.kind === "invalid") {
+        return jsonResponse(422, { detail: parsedMemoryLlm.detail, code: "own_key" });
+      }
+      effectiveSettings = {
+        ...(storedSettings ?? {}),
+        chat: parsedOwnLlm.config,
+        background:
+          parsedMemoryLlm.kind === "present"
+            ? parsedMemoryLlm.config
+            : (storedSettings?.background ?? null),
+      };
+    }
+
+    if (!effectiveSettings?.chat?.apiKey?.trim()) {
       return jsonResponse(422, {
         detail: "请先在设置中填写大语言模型 API Key",
         code: "own_key",
       });
     }
-    if (!settings.chat.baseUrl.trim() || !settings.chat.model.trim()) {
+    if (!effectiveSettings.chat.baseUrl.trim() || !effectiveSettings.chat.model.trim()) {
       return jsonResponse(422, {
         detail: "请先在设置中完善模型接口地址与模型名称",
         code: "own_key",
@@ -1013,12 +1376,14 @@ export class LocalRouter {
     const store = this.store;
     const characterId = conversation.character_id;
     const nowFn = this.now;
+    const turnSettings = effectiveSettings;
 
     async function* turnStream(): AsyncGenerator<TurnEvent> {
       try {
         for await (const event of engine.runTurn(conversationId, text, {
           signal: controller.signal,
           timeZone,
+          settingsOverride: turnSettings,
         })) {
           if (controller.signal.aborted) break;
           if (event.type === "done" && !store.isClosed) {
@@ -1230,13 +1595,33 @@ export class LocalRouter {
           ? body.providerId
           : "custom";
 
+    const protocol = normalizeProtocol(body.protocol);
+    const rawEffort = body.reasoning_effort ?? body.reasoningEffort;
+    let reasoningEffort: ReasoningEffort | null = null;
+    if (rawEffort !== undefined && rawEffort !== null && rawEffort !== "") {
+      const normalized = normalizeReasoningEffort(rawEffort);
+      if (!normalized) {
+        return jsonResponse(422, { detail: `不支持的思考强度：${String(rawEffort)}` });
+      }
+      if (protocol === "anthropic" && normalized === "minimal") {
+        return jsonResponse(422, { detail: "Anthropic 接口没有「极低」（minimal）这一档" });
+      }
+      reasoningEffort = normalized;
+    }
+
+    const extraChecked = parseExtraBodyValue(body.extra_body ?? body.extraBody);
+    if (!extraChecked.ok) {
+      return jsonResponse(422, { detail: extraChecked.detail });
+    }
+
     const config: LlmEndpointConfig = {
       providerId,
-      protocol: normalizeProtocol(body.protocol),
+      protocol,
       baseUrl,
       apiKey,
       model,
-      reasoningEffort: normalizeReasoningEffort(body.reasoning_effort ?? body.reasoningEffort),
+      reasoningEffort,
+      ...(extraChecked.value ? { extraBody: extraChecked.value } : {}),
     };
 
     try {

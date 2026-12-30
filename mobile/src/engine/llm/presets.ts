@@ -114,6 +114,16 @@ export function findProviderPreset(id: string): LlmProviderPreset | undefined {
   return LLM_PROVIDER_PRESETS.find((preset) => preset.id === id);
 }
 
+export function findProviderPresetByBaseUrl(baseUrl: string): LlmProviderPreset | undefined {
+  const normalized = baseUrl.trim().replace(/\/+$/, "").toLowerCase();
+  if (!normalized) return undefined;
+  return LLM_PROVIDER_PRESETS.find(
+    (preset) =>
+      preset.baseUrl.length > 0 &&
+      preset.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === normalized,
+  );
+}
+
 export type BaseUrlCheckResult =
   | { ok: true; url: string }
   | { ok: false; reason: string };

@@ -87,6 +87,31 @@ function mapHttpStatusToError(status: number, rawBody: string): LlmClientError {
   );
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Deep-merges an optional `extra_body` JSON object into a request payload without mutating
+ * either input, matching upstream `backend/src/eidolon/llm/__init__.py:merge_extra_body`.
+ */
+export function mergeExtraBody(
+  body: Record<string, unknown>,
+  extra: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  if (!extra) return body;
+  const merged: Record<string, unknown> = { ...body };
+  for (const [key, value] of Object.entries(extra)) {
+    const existing = merged[key];
+    if (isPlainObject(value) && isPlainObject(existing)) {
+      merged[key] = mergeExtraBody(existing, value);
+    } else {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
 function buildChatUrl(baseUrl: string): string {
   const checked = normalizeLlmBaseUrl(baseUrl);
   if (!checked.ok) {
@@ -97,14 +122,31 @@ function buildChatUrl(baseUrl: string): string {
     : `${checked.url}/chat/completions`;
 }
 
+function buildResponsesUrl(baseUrl: string): string {
+  const checked = normalizeLlmBaseUrl(baseUrl);
+  if (!checked.ok) {
+    throw new LlmClientError(checked.reason, 422, "own_key");
+  }
+  if (checked.url.endsWith("/responses")) {
+    return checked.url;
+  }
+  const root = checked.url.endsWith("/chat/completions")
+    ? checked.url.slice(0, -"/chat/completions".length)
+    : checked.url;
+  return `${root}/responses`;
+}
+
 function buildModelsUrl(baseUrl: string): string {
   const checked = normalizeLlmBaseUrl(baseUrl);
   if (!checked.ok) {
     throw new LlmClientError(checked.reason, 422, "own_key");
   }
-  const root = checked.url.endsWith("/chat/completions")
-    ? checked.url.slice(0, -"/chat/completions".length)
-    : checked.url;
+  let root = checked.url;
+  if (root.endsWith("/chat/completions")) {
+    root = root.slice(0, -"/chat/completions".length);
+  } else if (root.endsWith("/responses")) {
+    root = root.slice(0, -"/responses".length);
+  }
   return root.endsWith("/models") ? root : `${root}/models`;
 }
 
@@ -222,9 +264,10 @@ export async function* streamOpenAiChat(
   };
 
   const sendRequest = async (includeStreamOptions: boolean): Promise<Response> => {
-    const body = includeStreamOptions
+    const rawBody = includeStreamOptions
       ? { ...basePayload, stream_options: { include_usage: true } }
       : basePayload;
+    const body = mergeExtraBody(rawBody, config.extraBody);
     try {
       return await fetchFn(url, {
         method: "POST",
@@ -345,6 +388,280 @@ export async function* streamOpenAiChat(
 
     if (!streamEnded && buffer.trim()) {
       const { events } = parseOpenAiSseFrame(extractSseData(buffer.trimEnd()));
+      for (const ev of events) yield ev;
+    }
+  } finally {
+    try {
+      await reader.cancel?.();
+    } catch {
+      // Ignore cancel failures on already-closed or aborted streams.
+    }
+    try {
+      reader.releaseLock?.();
+    } catch {
+      // Ignore releaseLock failures.
+    }
+  }
+}
+
+function parseResponsesUsage(raw: unknown): LlmUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const u = raw as {
+    input_tokens?: unknown;
+    output_tokens?: unknown;
+    input_tokens_details?: { cached_tokens?: unknown };
+  };
+  const inputTokens = typeof u.input_tokens === "number" ? u.input_tokens : 0;
+  const outputTokens = typeof u.output_tokens === "number" ? u.output_tokens : 0;
+  const cached =
+    typeof u.input_tokens_details?.cached_tokens === "number"
+      ? u.input_tokens_details.cached_tokens
+      : undefined;
+  if (inputTokens === 0 && outputTokens === 0 && cached === undefined) {
+    return undefined;
+  }
+  return cached !== undefined
+    ? { inputTokens, outputTokens, cachedInputTokens: cached }
+    : { inputTokens, outputTokens };
+}
+
+function parseResponsesSseFrame(data: string): {
+  done: boolean;
+  events: LlmStreamEvent[];
+} {
+  if (!data) return { done: false, events: [] };
+  if (data === "[DONE]") return { done: true, events: [] };
+
+  let parsed: {
+    type?: unknown;
+    delta?: unknown;
+    message?: unknown;
+    error?: { message?: unknown; type?: unknown } | string;
+    response?: {
+      error?: { message?: unknown; type?: unknown } | string;
+      usage?: unknown;
+    };
+  };
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return { done: false, events: [] };
+  }
+
+  const kind = typeof parsed.type === "string" ? parsed.type : "";
+  if (kind === "error") {
+    const errObj = parsed.error;
+    const msg =
+      typeof parsed.message === "string" && parsed.message.trim()
+        ? parsed.message.trim()
+        : typeof errObj === "string"
+          ? errObj
+          : typeof errObj?.message === "string"
+            ? errObj.message
+            : "模型流式返回错误";
+    if (/rate limit/i.test(msg)) {
+      throw new LlmClientError("API 触发限流，请稍后再试", 429, "rate_limit");
+    }
+    throw new LlmClientError(msg, 502, "upstream");
+  }
+
+  if (kind === "response.failed") {
+    const errObj = parsed.response?.error;
+    const msg =
+      typeof errObj === "string"
+        ? errObj
+        : typeof errObj?.message === "string"
+          ? errObj.message
+          : "模型生成失败";
+    throw new LlmClientError(msg, 502, "upstream");
+  }
+
+  const events: LlmStreamEvent[] = [];
+  if (kind === "response.output_text.delta" && typeof parsed.delta === "string" && parsed.delta.length > 0) {
+    events.push({ type: "text", text: parsed.delta });
+  }
+  if (kind === "response.completed" || kind === "response.incomplete") {
+    const usage = parseResponsesUsage(parsed.response?.usage);
+    if (usage) events.push({ type: "usage", usage });
+    return { done: true, events };
+  }
+  return { done: false, events };
+}
+
+/**
+ * Streams completions from an OpenAI Responses API (`/responses`) endpoint, matching
+ * `backend/src/eidolon/llm/responses.py`.
+ */
+export async function* streamOpenAiResponses(
+  config: LlmEndpointConfig,
+  opts: LlmStreamOptions,
+): AsyncGenerator<LlmStreamEvent> {
+  const apiKey = config.apiKey.trim();
+  if (!apiKey) {
+    throw new LlmClientError("请先在设置中填写大语言模型 API Key", 422, "own_key");
+  }
+  const model = config.model.trim();
+  if (!model) {
+    throw new LlmClientError("请先在设置中选择或填写模型名称", 422, "own_key");
+  }
+
+  const url = buildResponsesUrl(config.baseUrl);
+  const fetchFn = await resolveFetch(opts.fetchImpl);
+
+  let firstNonSystem = opts.messages.findIndex((m) => m.role !== "system");
+  if (firstNonSystem < 0) firstNonSystem = opts.messages.length;
+  const openingSystem = opts.messages.slice(0, firstNonSystem);
+  const restMessages = opts.messages.slice(firstNonSystem);
+
+  const basePayload: Record<string, unknown> = {
+    model,
+    stream: true,
+    store: false,
+    input: restMessages.map((m) => ({ role: m.role, content: m.content })),
+  };
+  const instructions = openingSystem
+    .map((m) => m.content)
+    .filter((c) => c.length > 0)
+    .join("\n\n");
+  if (instructions) {
+    basePayload.instructions = instructions;
+  }
+  if (opts.maxTokens !== undefined) {
+    basePayload.max_output_tokens = Math.max(16, opts.maxTokens);
+  }
+  if (opts.temperature !== undefined) {
+    basePayload.temperature = opts.temperature;
+  }
+  if (config.reasoningEffort) {
+    basePayload.reasoning = { effort: config.reasoningEffort };
+  }
+
+  const payload = mergeExtraBody(basePayload, config.extraBody);
+
+  let res: Response;
+  try {
+    res = await fetchFn(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "text/event-stream",
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      credentials: "omit",
+      cache: "no-store",
+      signal: opts.signal,
+    });
+  } catch (err) {
+    if (isAbortError(err, opts.signal)) throw err;
+    throw new LlmClientError(
+      "无法连接到大语言模型服务，请检查网络或接口地址",
+      502,
+      "network",
+    );
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw mapHttpStatusToError(res.status, errText);
+  }
+
+  const contentType = res.headers?.get("content-type") ?? "";
+  const body = res.body as unknown as ReadableByteStream | null | undefined;
+  if (contentType.includes("application/json") || !body || typeof body.getReader !== "function") {
+    const raw = await res.text().catch(() => "");
+    let parsed: {
+      output_text?: unknown;
+      output?: Array<{ content?: Array<{ type?: unknown; text?: unknown }> }>;
+      usage?: unknown;
+      error?: { message?: unknown } | string;
+    };
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (parsed.error) {
+      const msg =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : typeof parsed.error.message === "string" && parsed.error.message.trim()
+            ? parsed.error.message.trim()
+            : "大语言模型服务返回错误";
+      throw new LlmClientError(msg, 502, "upstream");
+    }
+    if (typeof parsed.output_text === "string" && parsed.output_text.length > 0) {
+      yield { type: "text", text: parsed.output_text };
+    } else if (Array.isArray(parsed.output)) {
+      for (const item of parsed.output) {
+        for (const block of item.content ?? []) {
+          if (block.type === "output_text" && typeof block.text === "string" && block.text.length > 0) {
+            yield { type: "text", text: block.text };
+          }
+        }
+      }
+    }
+    const usage = parseResponsesUsage(parsed.usage);
+    if (usage) yield { type: "usage", usage };
+    return;
+  }
+
+  const reader = body.getReader();
+  const decoder = new IncrementalUtf8Decoder();
+  let buffer = "";
+  let streamEnded = false;
+
+  try {
+    for (;;) {
+      let readResult: { value?: Uint8Array; done: boolean };
+      try {
+        readResult = await reader.read();
+      } catch (err) {
+        if (isAbortError(err, opts.signal)) throw err;
+        throw new LlmClientError("模型响应流意外中断，请重试", 502, "network");
+      }
+
+      const { value, done } = readResult;
+      if (done) {
+        buffer += decoder.decode(new Uint8Array(0), true);
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        buffer += decoder.decode(value, false);
+      }
+
+      buffer = buffer.replace(/\r\n/g, "\n");
+      let sep: number;
+      while ((sep = buffer.indexOf("\n\n")) >= 0) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const { done: isDone, events } = parseResponsesSseFrame(extractSseData(frame));
+        for (const ev of events) yield ev;
+        if (isDone) {
+          streamEnded = true;
+          break;
+        }
+      }
+      if (streamEnded) break;
+    }
+
+    if (!streamEnded) {
+      buffer = buffer.replace(/\r\n/g, "\n");
+      let sep: number;
+      while ((sep = buffer.indexOf("\n\n")) >= 0) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const { done: isDone, events } = parseResponsesSseFrame(extractSseData(frame));
+        for (const ev of events) yield ev;
+        if (isDone) {
+          streamEnded = true;
+          break;
+        }
+      }
+    }
+
+    if (!streamEnded && buffer.trim()) {
+      const { events } = parseResponsesSseFrame(extractSseData(buffer.trimEnd()));
       for (const ev of events) yield ev;
     }
   } finally {

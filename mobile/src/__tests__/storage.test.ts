@@ -51,6 +51,7 @@ vi.mock("react-native-mmkv", () => ({
   ),
 }));
 
+import { localOwnKeys } from "@/lib/localOwnKeys";
 import type { LocalLlmSettings } from "@mobile/engine/llm/types";
 import {
   bootstrapMobileStorage,
@@ -66,6 +67,8 @@ import {
   saveLocalLlmSettings,
   setAppMode,
   StorageNotReadyError,
+  syncWebOwnKeysToNativeStorage,
+  syncWebOwnKeysToVault,
   type StorageBackend,
 } from "@mobile/runtime/storage";
 
@@ -395,5 +398,171 @@ describe("bootstrapMobileStorage & dual-mode lifecycle", () => {
     globalThis.localStorage.setItem("eidolon.flag", "from-local");
     setAppMode("remote");
     expect(globalThis.localStorage.getItem("eidolon.flag")).toBe("from-remote");
+  });
+
+  it("losslessly syncs WebView LocalOwnKeys (llm, tts, stt) to encrypted Vault and clears removed keys without losing unrelated native settings", async () => {
+    await bootstrapMobileStorage();
+
+    // Pre-seed native-only settings that WebView does not own.
+    saveLocalLlmSettings({
+      chat: {
+        providerId: "deepseek",
+        protocol: "openai",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "sk-old-chat",
+        model: "deepseek-chat",
+      },
+      assetSourceUrl: "https://cdn.example.com/assets",
+      voiceOverrides: { mano: "voice-mano-orig" },
+    });
+
+    // 1. Sync full WebView ownKeys: responses LLM + Fish Audio TTS (+ voice_ids) + Bailian STT with region.
+    await syncWebOwnKeysToNativeStorage({
+      llm: {
+        protocol: "responses",
+        base_url: "https://api.openai.com/v1",
+        api_key: "sk-openai-web",
+        model: "gpt-5-mini",
+        reasoning_effort: "medium",
+        call_reasoning_effort: "low",
+        extra_body: { service_tier: "flex" },
+      },
+      tts: {
+        api_key: "fish-web-key-999",
+        model: "s3-pro",
+        voice_ids: { hiori: "voice-hiori-web" },
+      },
+      stt: {
+        api_key: "sk-bailian-key-888",
+        provider: "bailian",
+        region: "singapore",
+      },
+    });
+
+    // Native `getLocalLlmSettings()` immediately reflects new LLM + preserved unrelated fields + merged voice_ids.
+    expect(hasLocalLlmKey()).toBe(true);
+    expect(getLocalLlmSettings()).toEqual({
+      chat: {
+        providerId: "openai",
+        protocol: "responses",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-openai-web",
+        model: "gpt-5-mini",
+        reasoningEffort: "medium",
+        extraBody: { service_tier: "flex" },
+      },
+      assetSourceUrl: "https://cdn.example.com/assets",
+      voiceOverrides: {
+        mano: "voice-mano-orig",
+        hiori: "voice-hiori-web",
+      },
+    });
+
+    // Upstream `localOwnKeys("local")` (read by `localCall.ts` and `readAloud.native.ts`) immediately sees all keys.
+    expect(localOwnKeys(LOCAL_USER_ID)).toEqual({
+      llm: {
+        protocol: "responses",
+        base_url: "https://api.openai.com/v1",
+        api_key: "sk-openai-web",
+        model: "gpt-5-mini",
+        reasoning_effort: "medium",
+        call_reasoning_effort: "low",
+        extra_body: { service_tier: "flex" },
+      },
+      tts: {
+        api_key: "fish-web-key-999",
+        model: "s3-pro",
+      },
+      stt: {
+        api_key: "sk-bailian-key-888",
+        provider: "bailian",
+        region: "singapore",
+      },
+    });
+
+    // Plain MMKV store must never leak any synced secret.
+    const plainValues = Array.from(mockState.mmkvStores.get("eidolon-prefs")?.values() ?? []);
+    expect(
+      plainValues.some(
+        (v) =>
+          v.includes("sk-openai-web") ||
+          v.includes("fish-web-key-999") ||
+          v.includes("sk-bailian-key-888"),
+      ),
+    ).toBe(false);
+
+    // 2. Removing tts & switching stt to soniox clears tts and strips bailian region while keeping llm & native prefs.
+    await syncWebOwnKeysToNativeStorage({
+      llm: {
+        protocol: "anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        api_key: "sk-ant-web",
+        model: "claude-sonnet-4-5",
+      },
+      stt: {
+        api_key: "soniox-key-777",
+        provider: "soniox",
+      },
+    });
+
+    expect(localOwnKeys(LOCAL_USER_ID)).toEqual({
+      llm: {
+        protocol: "anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        api_key: "sk-ant-web",
+        model: "claude-sonnet-4-5",
+      },
+      stt: {
+        api_key: "soniox-key-777",
+        provider: "soniox",
+      },
+    });
+    expect(getLocalLlmSettings()).toEqual({
+      chat: {
+        providerId: "anthropic",
+        protocol: "anthropic",
+        baseUrl: "https://api.anthropic.com/v1",
+        apiKey: "sk-ant-web",
+        model: "claude-sonnet-4-5",
+      },
+      assetSourceUrl: "https://cdn.example.com/assets",
+      voiceOverrides: {
+        mano: "voice-mano-orig",
+        hiori: "voice-hiori-web",
+      },
+    });
+
+    // 3. Clearing all ownKeys clears LLM/STT while preserving assetSourceUrl & voiceOverrides in native Vault.
+    await syncWebOwnKeysToNativeStorage({});
+    expect(hasLocalLlmKey()).toBe(false);
+    expect(getLocalLlmSettings()).toBeNull();
+    expect(localOwnKeys(LOCAL_USER_ID)).toEqual({});
+
+    // Re-adding an LLM key later still preserves previously saved assetSourceUrl & voiceOverrides.
+    await syncWebOwnKeysToNativeStorage({
+      llm: {
+        protocol: "chat-completions",
+        base_url: "https://api.deepseek.com/v1",
+        api_key: "sk-ds-restored",
+        model: "deepseek-chat",
+      },
+    });
+    expect(getLocalLlmSettings()).toEqual({
+      chat: {
+        providerId: "deepseek",
+        protocol: "openai",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "sk-ds-restored",
+        model: "deepseek-chat",
+      },
+      assetSourceUrl: "https://cdn.example.com/assets",
+      voiceOverrides: {
+        mano: "voice-mano-orig",
+        hiori: "voice-hiori-web",
+      },
+    });
+
+    // Throws StorageNotReadyError when vault is null.
+    expect(() => syncWebOwnKeysToVault(null, {})).toThrow(StorageNotReadyError);
   });
 });

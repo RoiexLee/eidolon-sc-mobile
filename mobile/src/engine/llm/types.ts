@@ -1,8 +1,15 @@
 // Shared types for local direct LLM streaming clients and provider presets.
 
-export type LlmProtocol = "openai" | "anthropic";
+export type LlmProtocol = "openai" | "responses" | "anthropic";
 
-export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type ReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export interface LlmModelOption {
   id: string;
@@ -28,6 +35,7 @@ export interface LlmEndpointConfig {
   apiKey: string;
   model: string;
   reasoningEffort?: ReasoningEffort | null;
+  extraBody?: Record<string, unknown> | null;
 }
 
 export interface LocalLlmSettings {

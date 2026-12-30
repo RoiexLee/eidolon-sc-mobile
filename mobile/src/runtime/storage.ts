@@ -18,7 +18,23 @@ import * as Crypto from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
 import { createMMKV, type MMKV } from "react-native-mmkv";
 
-import type { LlmEndpointConfig, LocalLlmSettings } from "@mobile/engine/llm/types";
+import {
+  BAILIAN_REGIONS,
+  FISH_AUDIO_MODELS,
+  IMAGE_FORMATS,
+  LLM_PROTOCOLS,
+  STT_PROVIDERS,
+  type LocalOwnKeys,
+  type LocalTtsKey,
+} from "@/lib/localOwnKeys";
+import { REASONING_EFFORTS } from "@/lib/reasoningEffort";
+import { findProviderPresetByBaseUrl } from "@mobile/engine/llm/presets";
+import type {
+  LlmEndpointConfig,
+  LlmProtocol,
+  LocalLlmSettings,
+  ReasoningEffort,
+} from "@mobile/engine/llm/types";
 import { originNamespace } from "./serverOrigin";
 
 export type AppMode = "local" | "remote";
@@ -114,21 +130,36 @@ function tryVerifyVault(vault: MMKV): boolean {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isOneOf<T extends string>(value: unknown, known: readonly T[]): value is T {
+  return typeof value === "string" && (known as readonly string[]).includes(value);
+}
+
 function isValidEndpoint(value: unknown): value is LlmEndpointConfig {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const v = value as Record<string, unknown>;
+  if (!isPlainRecord(value)) return false;
   return (
-    typeof v.providerId === "string" &&
-    (v.protocol === "openai" || v.protocol === "anthropic") &&
-    typeof v.baseUrl === "string" &&
-    typeof v.apiKey === "string" &&
-    typeof v.model === "string"
+    typeof value.providerId === "string" &&
+    (value.protocol === "openai" ||
+      value.protocol === "responses" ||
+      value.protocol === "anthropic") &&
+    typeof value.baseUrl === "string" &&
+    typeof value.apiKey === "string" &&
+    typeof value.model === "string"
   );
 }
 
 function toUpstreamModel(endpoint: LlmEndpointConfig): Record<string, unknown> {
+  const protocol =
+    endpoint.protocol === "anthropic"
+      ? "anthropic"
+      : endpoint.protocol === "responses"
+        ? "responses"
+        : "chat-completions";
   const out: Record<string, unknown> = {
-    protocol: endpoint.protocol === "anthropic" ? "anthropic" : "chat-completions",
+    protocol,
     base_url: endpoint.baseUrl,
     api_key: endpoint.apiKey,
     model: endpoint.model,
@@ -136,7 +167,267 @@ function toUpstreamModel(endpoint: LlmEndpointConfig): Record<string, unknown> {
   if (endpoint.reasoningEffort) {
     out.reasoning_effort = endpoint.reasoningEffort;
   }
+  if (endpoint.extraBody && isPlainRecord(endpoint.extraBody)) {
+    out.extra_body = endpoint.extraBody;
+  }
   return out;
+}
+
+function toMobileProtocol(protocol: unknown): LlmProtocol {
+  if (protocol === "anthropic") return "anthropic";
+  if (protocol === "responses") return "responses";
+  return "openai";
+}
+
+function normalizeExtraBodyRecord(value: unknown): Record<string, unknown> | undefined {
+  return isPlainRecord(value) ? { ...value } : undefined;
+}
+
+export type SyncableWebOwnKeys = Omit<LocalOwnKeys, "tts"> & {
+  tts?: LocalTtsKey & { voice_ids?: Record<string, string> };
+};
+
+function sanitizeVoiceOverrides(value: unknown): Record<string, string> | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v === "string" && v.trim()) {
+      clean[k] = v.trim();
+    }
+  }
+  return Object.keys(clean).length > 0 ? clean : undefined;
+}
+
+function readJsonRecord(vault: StorageBackend, key: string): Record<string, unknown> | null {
+  const raw = vault.getString(key);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildMobileEndpointFromWebModel(
+  raw: unknown,
+  prevEndpoint: LlmEndpointConfig | null | undefined,
+): LlmEndpointConfig | null {
+  if (!isPlainRecord(raw)) return null;
+  const apiKey = typeof raw.api_key === "string" ? raw.api_key.trim() : "";
+  const baseUrl = typeof raw.base_url === "string" ? raw.base_url.trim() : "";
+  const model = typeof raw.model === "string" ? raw.model.trim() : "";
+  if (!apiKey || !baseUrl || !model) return null;
+
+  const preset = findProviderPresetByBaseUrl(baseUrl);
+  const normalizedBase = baseUrl.replace(/\/+$/, "").toLowerCase();
+  const prevBase = prevEndpoint?.baseUrl?.trim().replace(/\/+$/, "").toLowerCase();
+  const providerId =
+    preset?.id ?? (prevBase === normalizedBase && prevEndpoint?.providerId ? prevEndpoint.providerId : "custom");
+
+  const endpoint: LlmEndpointConfig = {
+    providerId,
+    protocol: toMobileProtocol(raw.protocol),
+    baseUrl,
+    apiKey,
+    model,
+  };
+  if (isOneOf(raw.reasoning_effort, REASONING_EFFORTS)) {
+    endpoint.reasoningEffort = raw.reasoning_effort as ReasoningEffort;
+  }
+  const extraBody = normalizeExtraBodyRecord(raw.extra_body);
+  if (extraBody) {
+    endpoint.extraBody = extraBody;
+  }
+  return endpoint;
+}
+
+/**
+ * Pure vault synchronization helper (exported for unit tests without native MMKV).
+ * Losslessly merges WebView `LocalOwnKeys` (`llm`, `memory_llm`, `tts` with optional `voice_ids`,
+ * `stt` with provider/region, `image`) into both the encrypted upstream-compatible record
+ * (`eidolon.ownKeys.local`) and native `LocalLlmSettings` (`eidolon.ownKeys.local.mobile`),
+ * preserving unrelated native settings (`assetSourceUrl`, `voiceOverrides`) and clearing any
+ * service whose key was removed in `ownKeys`.
+ */
+export function syncWebOwnKeysToVault(
+  vault: StorageBackend | null,
+  ownKeys: SyncableWebOwnKeys,
+): void {
+  if (!vault) throw new StorageNotReadyError();
+
+  const mobilePhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_LLM_MOBILE_KEY);
+  const compatPhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_OWN_KEYS_COMPAT_KEY);
+
+  // 1. Update upstream-compatible `eidolon.ownKeys.local` (read immediately by `localCall.ts`,
+  //    `readAloud.native.ts`, and `localRouter.ts` via `localOwnKeys("local")`).
+  const prevCompat = readJsonRecord(vault, compatPhysicalKey) ?? {};
+  const nextCompat: Record<string, unknown> = { ...prevCompat };
+
+  const rawLlm = ownKeys.llm;
+  const hasLlm = Boolean(
+    isPlainRecord(rawLlm) &&
+      typeof rawLlm.api_key === "string" &&
+      rawLlm.api_key.trim() &&
+      typeof rawLlm.base_url === "string" &&
+      rawLlm.base_url.trim() &&
+      typeof rawLlm.model === "string" &&
+      rawLlm.model.trim() &&
+      isOneOf(rawLlm.protocol, LLM_PROTOCOLS),
+  );
+
+  if (hasLlm && rawLlm) {
+    const cleanLlm: Record<string, unknown> = {
+      api_key: rawLlm.api_key.trim(),
+      base_url: rawLlm.base_url.trim(),
+      model: rawLlm.model.trim(),
+      protocol: rawLlm.protocol,
+    };
+    if (isOneOf(rawLlm.reasoning_effort, REASONING_EFFORTS)) {
+      cleanLlm.reasoning_effort = rawLlm.reasoning_effort;
+    }
+    if (isOneOf(rawLlm.call_reasoning_effort, REASONING_EFFORTS)) {
+      cleanLlm.call_reasoning_effort = rawLlm.call_reasoning_effort;
+    }
+    const extraBody = normalizeExtraBodyRecord(rawLlm.extra_body);
+    if (extraBody) {
+      cleanLlm.extra_body = extraBody;
+    }
+    nextCompat.llm = cleanLlm;
+
+    const rawMem = ownKeys.memory_llm;
+    if (
+      isPlainRecord(rawMem) &&
+      typeof rawMem.api_key === "string" &&
+      rawMem.api_key.trim() &&
+      typeof rawMem.base_url === "string" &&
+      rawMem.base_url.trim() &&
+      typeof rawMem.model === "string" &&
+      rawMem.model.trim() &&
+      isOneOf(rawMem.protocol, LLM_PROTOCOLS)
+    ) {
+      const cleanMem: Record<string, unknown> = {
+        api_key: rawMem.api_key.trim(),
+        base_url: rawMem.base_url.trim(),
+        model: rawMem.model.trim(),
+        protocol: rawMem.protocol,
+      };
+      if (isOneOf(rawMem.reasoning_effort, REASONING_EFFORTS)) {
+        cleanMem.reasoning_effort = rawMem.reasoning_effort;
+      }
+      const memExtra = normalizeExtraBodyRecord(rawMem.extra_body);
+      if (memExtra) {
+        cleanMem.extra_body = memExtra;
+      }
+      nextCompat.memory_llm = cleanMem;
+    } else {
+      delete nextCompat.memory_llm;
+    }
+  } else {
+    delete nextCompat.llm;
+    delete nextCompat.memory_llm;
+  }
+
+  const rawTts = ownKeys.tts;
+  if (isPlainRecord(rawTts) && typeof rawTts.api_key === "string" && rawTts.api_key.trim()) {
+    const cleanTts: Record<string, unknown> = { api_key: rawTts.api_key.trim() };
+    if (isOneOf(rawTts.model, FISH_AUDIO_MODELS)) {
+      cleanTts.model = rawTts.model;
+    }
+    nextCompat.tts = cleanTts;
+  } else {
+    delete nextCompat.tts;
+  }
+
+  const rawStt = ownKeys.stt;
+  if (
+    isPlainRecord(rawStt) &&
+    typeof rawStt.api_key === "string" &&
+    rawStt.api_key.trim() &&
+    isOneOf(rawStt.provider, STT_PROVIDERS)
+  ) {
+    const cleanStt: Record<string, unknown> = {
+      api_key: rawStt.api_key.trim(),
+      provider: rawStt.provider,
+    };
+    if (rawStt.provider === "bailian" && isOneOf(rawStt.region, BAILIAN_REGIONS)) {
+      cleanStt.region = rawStt.region;
+    }
+    nextCompat.stt = cleanStt;
+  } else {
+    delete nextCompat.stt;
+  }
+
+  const rawImage = ownKeys.image;
+  if (
+    isPlainRecord(rawImage) &&
+    isOneOf(rawImage.api_format, IMAGE_FORMATS) &&
+    typeof rawImage.base_url === "string" &&
+    rawImage.base_url.trim() &&
+    typeof rawImage.api_key === "string" &&
+    rawImage.api_key.trim() &&
+    typeof rawImage.model === "string" &&
+    rawImage.model.trim()
+  ) {
+    nextCompat.image = {
+      api_format: rawImage.api_format,
+      base_url: rawImage.base_url.trim(),
+      api_key: rawImage.api_key.trim(),
+      model: rawImage.model.trim(),
+    };
+  } else {
+    delete nextCompat.image;
+  }
+
+  if (Object.keys(nextCompat).length > 0) {
+    vault.set(compatPhysicalKey, JSON.stringify(nextCompat));
+  } else {
+    vault.remove(compatPhysicalKey);
+  }
+
+  // 2. Update native `LocalLlmSettings` (`eidolon.ownKeys.local.mobile`) while preserving
+  //    existing unrelated fields (`assetSourceUrl`, `voiceOverrides`, etc.).
+  const prevMobile = readJsonRecord(vault, mobilePhysicalKey) ?? {};
+  const nextMobile: Record<string, unknown> = { ...prevMobile };
+  const prevChat = isValidEndpoint(prevMobile.chat) ? prevMobile.chat : null;
+  const prevBg = isValidEndpoint(prevMobile.background) ? prevMobile.background : null;
+
+  const nextChat = hasLlm ? buildMobileEndpointFromWebModel(rawLlm, prevChat) : null;
+  if (nextChat) {
+    nextMobile.chat = nextChat;
+    const nextBg = buildMobileEndpointFromWebModel(ownKeys.memory_llm, prevBg);
+    if (nextBg) {
+      nextMobile.background = nextBg;
+    } else {
+      delete nextMobile.background;
+    }
+  } else {
+    delete nextMobile.chat;
+    delete nextMobile.background;
+  }
+
+  if (isPlainRecord(rawTts) && isPlainRecord(rawTts.voice_ids)) {
+    const existingOverrides = sanitizeVoiceOverrides(prevMobile.voiceOverrides) ?? {};
+    const mergedOverrides: Record<string, string> = { ...existingOverrides };
+    for (const [charId, voiceId] of Object.entries(rawTts.voice_ids)) {
+      if (typeof voiceId === "string" && voiceId.trim()) {
+        mergedOverrides[charId] = voiceId.trim();
+      } else if (voiceId === "" || voiceId === null) {
+        delete mergedOverrides[charId];
+      }
+    }
+    if (Object.keys(mergedOverrides).length > 0) {
+      nextMobile.voiceOverrides = mergedOverrides;
+    } else {
+      delete nextMobile.voiceOverrides;
+    }
+  }
+
+  if (Object.keys(nextMobile).length > 0) {
+    vault.set(mobilePhysicalKey, JSON.stringify(nextMobile));
+  } else {
+    vault.remove(mobilePhysicalKey);
+  }
 }
 
 export type LocalLlmStore = {
@@ -257,7 +548,7 @@ export function createLocalLlmStore(getVault: () => StorageBackend | null): Loca
       if (prevLlm.call_reasoning_effort !== undefined) {
         nextLlm.call_reasoning_effort = prevLlm.call_reasoning_effort;
       }
-      if (prevLlm.extra_body !== undefined) {
+      if (nextLlm.extra_body === undefined && prevLlm.extra_body !== undefined) {
         nextLlm.extra_body = prevLlm.extra_body;
       }
     }
@@ -276,7 +567,7 @@ export function createLocalLlmStore(getVault: () => StorageBackend | null): Loca
           ? (existingCompat.memory_llm as Record<string, unknown>)
           : null;
       const nextMemoryLlm = toUpstreamModel(toStore.background);
-      if (prevMemoryLlm?.extra_body !== undefined) {
+      if (nextMemoryLlm.extra_body === undefined && prevMemoryLlm?.extra_body !== undefined) {
         nextMemoryLlm.extra_body = prevMemoryLlm.extra_body;
       }
       existingCompat.memory_llm = nextMemoryLlm;
@@ -539,6 +830,15 @@ export function saveLocalLlmSettings(settings: LocalLlmSettings): void {
 
 export function clearLocalLlmSettings(): void {
   moduleLocalLlmStore.clear();
+}
+
+/**
+ * Synchronizes WebView-stored `LocalOwnKeys` (`llm`, `tts`, `stt`, `memory_llm`, `image`) into
+ * the native encrypted Vault so native voice calls (`localCall.ts`), read-aloud
+ * (`readAloud.native.ts`), and local turns immediately pick up the latest credentials.
+ */
+export async function syncWebOwnKeysToNativeStorage(ownKeys: SyncableWebOwnKeys): Promise<void> {
+  syncWebOwnKeysToVault(vaultStore, ownKeys);
 }
 
 export function hasLocalLlmKey(): boolean {

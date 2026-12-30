@@ -56,6 +56,8 @@ export interface RunTurnOptions {
   onSegmentComplete?: (segment: number, voicedJa: string) => void;
   /** Optional call-specific reasoning effort overriding `settings.chat.reasoningEffort`. */
   callReasoningEffort?: ReasoningEffort | FrontendReasoningEffort | null;
+  /** Optional per-turn settings override (e.g. `body.own_keys.llm` from WebView `localStorage`). */
+  settingsOverride?: LocalLlmSettings | null;
 }
 
 function isAbortError(err: unknown, signal?: AbortSignal): boolean {
@@ -172,7 +174,7 @@ export class LocalConversationEngine {
       return;
     }
 
-    const settings = this.getSettings();
+    const settings = opts?.settingsOverride ?? this.getSettings();
     if (!settings?.chat?.apiKey?.trim()) {
       yield { type: "error", message: "请先在设置中填写大语言模型 API Key" };
       return;

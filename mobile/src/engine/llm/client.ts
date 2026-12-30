@@ -1,7 +1,11 @@
 // Unified local LLM client facade dispatching between OpenAI-compatible and Anthropic protocols.
 
 import { listAnthropicModels, streamAnthropicChat } from "@mobile/engine/llm/anthropic";
-import { listOpenAiModels, streamOpenAiChat } from "@mobile/engine/llm/openaiCompat";
+import {
+  listOpenAiModels,
+  streamOpenAiChat,
+  streamOpenAiResponses,
+} from "@mobile/engine/llm/openaiCompat";
 import { normalizeLlmBaseUrl } from "@mobile/engine/llm/presets";
 import {
   LlmClientError,
@@ -34,6 +38,9 @@ export function streamLlmChat(
   validateConfig(config);
   if (config.protocol === "anthropic") {
     return streamAnthropicChat(config, opts);
+  }
+  if (config.protocol === "responses") {
+    return streamOpenAiResponses(config, opts);
   }
   return streamOpenAiChat(config, opts);
 }
@@ -97,7 +104,7 @@ export async function testLlmConnection(
     { ...config, baseUrl, model },
     {
       messages: [{ role: "user", content: "Hi" }],
-      maxTokens: 1,
+      maxTokens: config.protocol === "responses" ? 16 : 1,
       fetchImpl,
       signal: controller.signal,
     },
