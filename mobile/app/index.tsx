@@ -129,6 +129,19 @@ export default function WebViewShellScreen() {
 
       const reqOrigin = originOf(url);
       if (reqOrigin === OFFLINE_ORIGIN) {
+        try {
+          const parsed = new URL(url);
+          if (parsed.pathname === "/api/account/data-package") {
+            hostRef.current?.handleMessage({
+              type: "native.saveDownload",
+              id: `nav_dl_${Date.now().toString(36)}`,
+              path: `${parsed.pathname}${parsed.search}`,
+            });
+            return false;
+          }
+        } catch {
+          // Allow normal offline navigation on parse failure.
+        }
         return true;
       }
       if (devOrigin && reqOrigin === devOrigin) {
