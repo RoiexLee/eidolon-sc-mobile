@@ -54,6 +54,7 @@ interface DevRuntime {
   getSettings: () => LocalLlmSettings | null;
   getOwnKeys: () => LocalOwnKeys;
   updateOwnKeysFromBody: (bodyText: string | undefined) => Promise<void>;
+  replaceOwnKeys: (incoming: Record<string, unknown>) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -310,6 +311,12 @@ function createRuntime(dbPath: string): DevRuntime {
     }
   };
 
+  const replaceOwnKeys = async (incoming: Record<string, unknown>) => {
+    cachedOwnKeys = mergeOwnKeys({}, incoming);
+    cachedSettings = ownKeysToSettings(cachedOwnKeys, envDefaults);
+    await store.setLocalPref(DEV_OWN_KEYS_PREF, JSON.stringify(cachedOwnKeys));
+  };
+
   const engine = new LocalConversationEngine({
     store,
     getSettings,
@@ -343,6 +350,7 @@ function createRuntime(dbPath: string): DevRuntime {
     getSettings,
     getOwnKeys,
     updateOwnKeysFromBody,
+    replaceOwnKeys,
     async close() {
       for (const ctrl of Array.from(activeAborts)) {
         ctrl.abort();
@@ -524,6 +532,25 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     res.on("close", onClientClose);
 
     try {
+      if (pathname === "/api/local/own-keys" && method === "PUT") {
+        const raw = await readRequestBody(req);
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          const candidate = JSON.parse(raw.toString("utf8")) as unknown;
+          if (isRecord(candidate)) parsed = candidate;
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          sendJsonError(res, 422, "请求体格式无效");
+          return;
+        }
+        const incoming = isRecord(parsed.own_keys) ? parsed.own_keys : parsed;
+        await runtime.replaceOwnKeys(incoming);
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
       if (pathname === "/api/local/dev-tts" && method === "POST") {
         await handleDevTts(req, res, controller.signal);
         return;

@@ -1,5 +1,7 @@
-// Synchronizes browser-stored `eidolon.ownKeys.<userId>` changes to the React Native host
-// so native LocalRouter / LocalCall / ReadAloud always hold up-to-date user keys.
+// Synchronizes browser-stored `eidolon.ownKeys.<userId>` changes to either the React Native host
+// (inside WebView) or Vite's local dev engine (`PUT /api/local/own-keys` in browser preview) so
+// LocalRouter (`/api/service-status`, letters TTS, moments image gen), LocalCall, and ReadAloud
+// always hold up-to-date user keys.
 
 import { localOwnKeys, subscribeOwnKeys } from "@/lib/localOwnKeys";
 
@@ -10,6 +12,12 @@ const PROBE_KEY = `${STORAGE_PREFIX}probe`;
 
 let installed = false;
 const lastSentByUser = new Map<string, string>();
+let pendingBrowserSync: Promise<void> | null = null;
+
+/** Awaits any in-flight browser preview `PUT /api/local/own-keys` sync (no-op in native WebView). */
+export function waitForPendingOwnKeysSync(): Promise<void> {
+  return pendingBrowserSync ?? Promise.resolve();
+}
 
 function extractUserId(key: string): string | null {
   if (!key.startsWith(STORAGE_PREFIX) || key === PROBE_KEY) return null;
@@ -18,17 +26,43 @@ function extractUserId(key: string): string | null {
 }
 
 function sendOwnKeysForUser(userId: string): void {
-  if (!isNativeWebView()) return;
   const ownKeys = localOwnKeys(userId);
   const serialized = JSON.stringify(ownKeys);
   if (lastSentByUser.get(userId) === serialized) return;
   lastSentByUser.set(userId, serialized);
-  postToNative({ type: "ownKeys.sync", userId, ownKeys });
+
+  if (isNativeWebView()) {
+    postToNative({ type: "ownKeys.sync", userId, ownKeys });
+    return;
+  }
+
+  // Desktop browser preview: sync `local` user's own keys to Vite dev middleware so
+  // `/api/service-status`, read-aloud, letters, and image flows see tts/stt/image/memory_llm.
+  if (userId === "local" && typeof fetch === "function") {
+    const syncTask = fetch("/api/local/own-keys", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ own_keys: ownKeys }),
+    })
+      .then(() => {})
+      .catch(() => {
+        // Allow retry on next sync if the dev server was restarting.
+        if (lastSentByUser.get(userId) === serialized) {
+          lastSentByUser.delete(userId);
+        }
+      })
+      .finally(() => {
+        if (pendingBrowserSync === syncTask) {
+          pendingBrowserSync = null;
+        }
+      });
+    pendingBrowserSync = syncTask;
+  }
 }
 
-/** Scans localStorage for all stored `eidolon.ownKeys.*` entries and syncs each to native. */
+/** Scans localStorage for all stored `eidolon.ownKeys.*` entries and syncs each to the active backend. */
 export function syncAllStoredOwnKeys(): void {
-  if (!isNativeWebView() || typeof localStorage === "undefined") return;
+  if (typeof localStorage === "undefined") return;
   try {
     const seen = new Set<string>();
     for (let i = 0; i < localStorage.length; i += 1) {
@@ -36,6 +70,9 @@ export function syncAllStoredOwnKeys(): void {
       if (!key) continue;
       const userId = extractUserId(key);
       if (userId) seen.add(userId);
+    }
+    if (!isNativeWebView() && !seen.has("local")) {
+      seen.add("local");
     }
     for (const userId of seen) {
       sendOwnKeysForUser(userId);
@@ -47,13 +84,11 @@ export function syncAllStoredOwnKeys(): void {
 
 /**
  * Installs hooks on `Storage.prototype.setItem` / `removeItem` and `subscribeOwnKeys`
- * so any modification to `eidolon.ownKeys.*` immediately posts `ownKeys.sync` to native.
+ * so any modification to `eidolon.ownKeys.*` immediately syncs to native or browser dev backend.
  */
 export function installOwnKeysSync(): void {
   if (installed || typeof window === "undefined") return;
   installed = true;
-
-  if (!isNativeWebView()) return;
 
   try {
     const proto = Storage.prototype;

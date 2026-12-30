@@ -8,6 +8,7 @@
 import { detectTimezone } from "@/lib/timezone";
 
 import { navigateTo } from "../shims/next-navigation";
+import { waitForPendingOwnKeysSync } from "./ownKeysSync";
 import {
   isNativeWebView,
   nextRequestId,
@@ -383,6 +384,9 @@ async function nativeApi(path: string, init: RequestInit): Promise<Response> {
 export async function api(path: string, init: RequestInit = {}): Promise<Response> {
   if (isNativeWebView()) {
     return nativeApi(path, init);
+  }
+  if (pathnameOf(path) === "/api/service-status") {
+    await waitForPendingOwnKeysSync();
   }
   const res = await fetch(path, { ...init, headers: apiHeaders(init.headers) });
   if ((init.method ?? "GET").toUpperCase() === "GET" && res.ok && pathnameOf(path) === "/api/account") {

@@ -6,8 +6,8 @@
 //     -> Vite dev WS proxy (`/__local_stt`) -> Bailian / Soniox realtime STT
 //     -> `POST /api/conversations/:id/turns` (SSE via `readServerSentEvents`)
 //     -> Concurrent prefetch `POST /api/local/dev-tts` -> Ordered AudioBufferSourceNode playback
-//     -> MediaStreamAudioDestinationNode -> `handlers.onCharacterAudio(track)` (reuses `CharacterVoice`
-//        and its phone-line filter chain for free).
+//     -> Direct Web Audio output (`playbackCtx.destination`, with optional 300-3400 Hz phone-line
+//        filter chain matching `CharacterVoice` so browser autoplay never mutes her voice).
 
 import {
   ApiError,
@@ -73,6 +73,47 @@ class LocalPcmCaptureProcessor extends AudioWorkletProcessor {
 }
 registerProcessor("local-pcm-capture", LocalPcmCaptureProcessor);
 `;
+
+const PHONE_BAND = { low: 300, high: 3400 } as const;
+
+/** Builds the same 24 dB/oct 300-3400 Hz phone-line filter + compressor chain as `CharacterVoice`. */
+function buildPhoneLineOutput(
+  ctx: AudioContext,
+  destination: AudioNode,
+): { input: AudioNode; nodes: AudioNode[] } {
+  const edges: [BiquadFilterType, number][] = [
+    ["highpass", PHONE_BAND.low],
+    ["highpass", PHONE_BAND.low],
+    ["lowpass", PHONE_BAND.high],
+    ["lowpass", PHONE_BAND.high],
+  ];
+  const nodes: AudioNode[] = [];
+  let prev: AudioNode | null = null;
+  let first: AudioNode | null = null;
+
+  for (const [type, frequency] of edges) {
+    const filter = ctx.createBiquadFilter();
+    filter.type = type;
+    filter.frequency.value = frequency;
+    filter.Q.value = Math.SQRT1_2;
+    nodes.push(filter);
+    if (!first) first = filter;
+    if (prev) prev.connect(filter);
+    prev = filter;
+  }
+
+  const compressor = ctx.createDynamicsCompressor();
+  compressor.threshold.value = -24;
+  compressor.knee.value = 12;
+  compressor.ratio.value = 3;
+  compressor.attack.value = 0.005;
+  compressor.release.value = 0.2;
+  nodes.push(compressor);
+  prev!.connect(compressor);
+  compressor.connect(destination);
+
+  return { input: first!, nodes };
+}
 
 function createBrowserAudioContext(): AudioContext {
   const win = globalThis as unknown as {
@@ -235,7 +276,8 @@ export async function startBrowserLocalCall(
   let captureSource: MediaStreamAudioSourceNode | null = null;
   let captureProcessor: AudioNode | null = null;
   let captureSilentGain: GainNode | null = null;
-  let mediaDest: MediaStreamAudioDestinationNode | null = null;
+  let outputGain: GainNode | null = null;
+  let outputFilterNodes: AudioNode[] = [];
   let ttsQueue: OrderedBrowserTtsQueue<AudioBuffer> | null = null;
   const chunker = new PcmChunker(STT_CHUNK_BYTES);
 
@@ -315,14 +357,23 @@ export async function startBrowserLocalCall(
       }
     }
 
-    if (mediaDest) {
-      try {
-        mediaDest.stream.getTracks().forEach((track) => track.stop());
-        mediaDest.disconnect();
-      } catch {
-        // Ignore destination teardown error.
+    if (outputFilterNodes.length > 0) {
+      for (const node of outputFilterNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // Ignore filter disconnect errors.
+        }
       }
-      mediaDest = null;
+      outputFilterNodes = [];
+    }
+    if (outputGain) {
+      try {
+        outputGain.disconnect();
+      } catch {
+        // Ignore output gain disconnect error.
+      }
+      outputGain = null;
     }
     if (playbackCtx) {
       const ctx = playbackCtx;
@@ -601,19 +652,25 @@ export async function startBrowserLocalCall(
       }
     };
 
-    // 6. Initialize playback AudioContext + MediaStreamDestination -> `CharacterVoice`.
+    // 6. Initialize direct playback AudioContext graph (bypassing MediaStreamDestination -> <audio>
+    //    autoplay traps in desktop browsers, while preserving optional phone-line texture).
     playbackCtx ??= createBrowserAudioContext();
     if (playbackCtx.state === "suspended") {
       await playbackCtx.resume().catch(() => {});
     }
-    mediaDest = playbackCtx.createMediaStreamDestination();
-    const outputTrack = mediaDest.stream.getAudioTracks()[0];
-    if (outputTrack) {
-      handlers.onCharacterAudio(outputTrack);
+    const activePlaybackCtx = playbackCtx;
+    outputGain = activePlaybackCtx.createGain();
+    outputGain.gain.value = textOnly ? 0 : 1;
+    outputGain.connect(activePlaybackCtx.destination);
+
+    let playbackTarget: AudioNode = outputGain;
+    if (preferences.phoneTexture) {
+      const phone = buildPhoneLineOutput(activePlaybackCtx, outputGain);
+      outputFilterNodes = phone.nodes;
+      playbackTarget = phone.input;
     }
 
-    const activePlaybackCtx = playbackCtx;
-    const activeMediaDest = mediaDest;
+    const activePlaybackTarget = playbackTarget;
     const ttsSampleRate = sampleRateForCallQuality(preferences.quality);
 
     ttsQueue = new OrderedBrowserTtsQueue<AudioBuffer>({
@@ -653,7 +710,7 @@ export async function startBrowserLocalCall(
         }
         const source = activePlaybackCtx.createBufferSource();
         source.buffer = buffer;
-        source.connect(activeMediaDest);
+        source.connect(activePlaybackTarget);
 
         let done = false;
         let resolveEnded: (() => void) | null = null;
@@ -703,6 +760,21 @@ export async function startBrowserLocalCall(
         if (!hungUp && !closed) {
           handlers.onEvent({ type: "segment-playing", reply, segment });
         }
+      },
+      onSegmentError: (err) => {
+        if (hungUp || closed) return;
+        if (err instanceof ApiError && err.code === "own_key") {
+          handlers.onEvent({
+            type: "error",
+            message: err.message,
+            code: "own_key",
+          });
+          return;
+        }
+        handlers.onEvent({
+          type: "error",
+          message: err.message || "语音合成失败，请检查 Fish Audio 模型或网络状态",
+        });
       },
     });
 
@@ -810,6 +882,9 @@ export async function startBrowserLocalCall(
     },
     setTextOnly: (nextTextOnly: boolean) => {
       textOnly = nextTextOnly;
+      if (outputGain) {
+        outputGain.gain.value = nextTextOnly ? 0 : 1;
+      }
       const hasTts = Boolean((localOwnKeys(userId).tts ?? initialTtsKey)?.api_key?.trim());
       if (!nextTextOnly && !hasTts) {
         handlers.onEvent({
