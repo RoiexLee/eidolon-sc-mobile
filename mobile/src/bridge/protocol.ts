@@ -1,0 +1,188 @@
+// Shared message protocol between the embedded upstream WebView shell and the React Native host.
+// Both `mobile/web-shell` and `mobile/src/bridge/host.ts` import from this single source of truth.
+
+import type { CallEvent } from "@/lib/api";
+import type { CallPreferences } from "@/lib/callPreferences";
+import type { LocalOwnKeys } from "@/lib/localOwnKeys";
+import type { ReadAloudState, Said } from "@/lib/readAloud";
+
+export type RuntimeModeKind = "local" | "remote";
+
+export interface RuntimeModeSnapshot {
+  mode: RuntimeModeKind;
+  serverUrl: string | null;
+}
+
+/** Messages sent from the WebView (upstream React UI) to the React Native host. */
+export type WebToNativeMessage =
+  | {
+      type: "api.request";
+      id: string;
+      path: string;
+      method: string;
+      headers: Record<string, string>;
+      body?: string | null;
+      stream?: boolean;
+      binary?: boolean;
+    }
+  | {
+      type: "api.abort";
+      id: string;
+    }
+  | {
+      type: "call.start";
+      id: string;
+      conversationId: string;
+      preferences: CallPreferences;
+      userId: string;
+      ownKeys?: LocalOwnKeys | null;
+    }
+  | {
+      type: "call.sendText";
+      text: string;
+    }
+  | {
+      type: "call.setTextOnly";
+      textOnly: boolean;
+    }
+  | {
+      type: "call.setMicEnabled";
+      enabled: boolean;
+    }
+  | {
+      type: "call.hangUp";
+      id: string;
+    }
+  | {
+      type: "call.leave";
+      id: string;
+    }
+  | {
+      type: "readAloud.read";
+      said: Said;
+      userId: string;
+    }
+  | {
+      type: "readAloud.toggle";
+      key: string;
+    }
+  | {
+      type: "readAloud.stop";
+    }
+  | {
+      type: "readAloud.forget";
+      conversationId: string;
+    }
+  | {
+      type: "ownKeys.sync";
+      userId: string;
+      ownKeys: LocalOwnKeys;
+    }
+  | {
+      type: "runtime.getMode";
+      id: string;
+    }
+  | {
+      type: "runtime.setMode";
+      id: string;
+      mode: RuntimeModeKind;
+      serverUrl?: string | null;
+    }
+  | {
+      type: "asset.read";
+      id: string;
+      bundleUrl: string;
+    }
+  | {
+      type: "native.openUrl";
+      url: string;
+    }
+  | {
+      type: "native.shareImage";
+      filename: string;
+      base64: string;
+    };
+
+/** Messages sent from the React Native host back to the WebView. */
+export type NativeToWebMessage =
+  | {
+      type: "api.response";
+      id: string;
+      status: number;
+      headers: Record<string, string>;
+      bodyText?: string;
+      bodyBase64?: string;
+    }
+  | {
+      type: "api.sse.open";
+      id: string;
+      status: number;
+      headers: Record<string, string>;
+    }
+  | {
+      type: "api.sse.event";
+      id: string;
+      event: unknown;
+    }
+  | {
+      type: "api.sse.end";
+      id: string;
+    }
+  | {
+      type: "api.error";
+      id: string;
+      message: string;
+    }
+  | {
+      type: "call.started";
+      id: string;
+      maxSeconds: number | null;
+      exempt: boolean;
+      mic: { id: string; label: string };
+    }
+  | {
+      type: "call.startError";
+      id: string;
+      message: string;
+      status?: number;
+      code?: string;
+      retryAt?: string | null;
+      isMicUnavailable?: boolean;
+    }
+  | {
+      type: "call.micOpen";
+    }
+  | {
+      type: "call.event";
+      event: CallEvent;
+    }
+  | {
+      type: "call.hearing";
+      text: string;
+    }
+  | {
+      type: "call.dropped";
+    }
+  | {
+      type: "call.done";
+      id: string;
+    }
+  | {
+      type: "readAloud.state";
+      key: string;
+      state: ReadAloudState | null;
+      position: number;
+    }
+  | {
+      type: "runtime.mode";
+      id: string;
+      mode: RuntimeModeKind;
+      serverUrl: string | null;
+    }
+  | {
+      type: "asset.data";
+      id: string;
+      dataUri: string | null;
+    };
+
+export const NATIVE_BRIDGE_CALLBACK = "__EIDOLON_ON_NATIVE_MESSAGE__";

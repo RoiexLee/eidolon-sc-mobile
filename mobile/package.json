@@ -5,6 +5,7 @@
   "main": "expo-router/entry",
   "scripts": {
     "build:assets": "node scripts/bundle-public-assets.mjs",
+    "build:web": "npm --prefix web-shell run build && node scripts/embed-web-shell.mjs",
     "start": "expo start --dev-client",
     "android": "expo run:android",
     "ios": "expo run:ios",

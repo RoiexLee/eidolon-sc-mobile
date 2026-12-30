@@ -43,6 +43,15 @@ jobs:
         with:
           node-version: 24
 
+      - name: Install frontend dependencies (for web-shell build)
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
       - name: Install mobile dependencies
         run: |
           if [ -f package-lock.json ]; then
@@ -53,6 +62,14 @@ jobs:
 
       - name: Bundle public character and world assets
         run: npm run build:assets
+
+      - name: Install web-shell dependencies & build embedded web shell
+        run: |
+          npm --prefix web-shell ci
+          npm run build:web
+
+      - name: Web shell TypeScript typecheck
+        run: npm --prefix web-shell run typecheck
 
       - name: TypeScript typecheck
         run: npm run typecheck

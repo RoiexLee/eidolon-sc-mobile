@@ -13,6 +13,7 @@
  *   - all `"sources"` arrays inside `characters/world.json`
  */
 
+import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -200,6 +201,43 @@ function main() {
     }
   }
 
+  // Extra static public assets for offline WebView (reset card & call tones).
+  // `gifts/` is already bundled above from `characters/gifts.toml`; `bar/` stays in `web-shell/public/bar/`.
+  copyRepoAsset(
+    path.join(repoRoot, "frontend", "public", "reset-card", "reset-card.webp"),
+    "reset-card/reset-card.webp",
+  );
+  copyRepoAsset(
+    path.join(repoRoot, "frontend", "public", "sounds", "ringback.mp3"),
+    "sounds/ringback.mp3",
+  );
+  copyRepoAsset(
+    path.join(repoRoot, "frontend", "public", "sounds", "hang-up.mp3"),
+    "sounds/hang-up.mp3",
+  );
+
+  // `connect.mp3`: prefer git-tracked static copy -> web-shell public copy -> ffmpeg fallback.
+  const staticConnectMp3 = path.join(mobileRoot, "assets", "static", "sounds", "connect.mp3");
+  const webShellConnectMp3 = path.join(mobileRoot, "web-shell", "public", "sounds", "connect.mp3");
+  const connectOgg = path.join(repoRoot, "frontend", "public", "sounds", "connect.ogg");
+  if (existsSync(staticConnectMp3) && statSync(staticConnectMp3).size > 0) {
+    copyRepoAsset(staticConnectMp3, "sounds/connect.mp3");
+  } else if (existsSync(webShellConnectMp3) && statSync(webShellConnectMp3).size > 0) {
+    copyRepoAsset(webShellConnectMp3, "sounds/connect.mp3");
+  } else if (existsSync(connectOgg)) {
+    const dest = path.join(bundledAssetsDir, "sounds", "connect.mp3");
+    mkdirSync(path.dirname(dest), { recursive: true });
+    const preferredFfmpeg = "D:\\soft\\ffmpeg-9.0-full_build\\bin\\ffmpeg.exe";
+    const ffmpegBin = existsSync(preferredFfmpeg) ? preferredFfmpeg : "ffmpeg";
+    execFileSync(
+      ffmpegBin,
+      ["-y", "-loglevel", "error", "-i", connectOgg, "-codec:a", "libmp3lame", "-qscale:a", "3", dest],
+      { stdio: "inherit" },
+    );
+    totalImageBytes += statSync(dest).size;
+    assetEntries.set("bundle://sounds/connect.mp3", "../../assets/bundled/sounds/connect.mp3");
+  }
+
   const catalog = {
     generated_at: new Date().toISOString(),
     characters,
@@ -222,6 +260,8 @@ function main() {
       ([uri, rel]) => `  ${JSON.stringify(uri)}: require(${JSON.stringify(rel)}) as number,`,
     ),
     "};",
+    "",
+    "export const BUNDLED_ASSET_MODULES: Record<string, number> = PUBLIC_ASSET_MAP;",
     "",
   ];
   writeFileSync(path.join(generatedDir, "publicAssetMap.ts"), mapLines.join("\n"), "utf8");

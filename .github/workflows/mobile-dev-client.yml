@@ -50,6 +50,15 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Install frontend dependencies (for web-shell build)
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
       - name: Install mobile dependencies & temporary expo-dev-client
         working-directory: mobile
         env:
@@ -61,6 +70,12 @@ jobs:
       - name: Bundle public assets
         working-directory: mobile
         run: npm run build:assets
+
+      - name: Install web-shell dependencies & build embedded web shell
+        working-directory: mobile
+        run: |
+          npm --prefix web-shell ci
+          npm run build:web
 
       - name: Expo prebuild (Android)
         working-directory: mobile
@@ -109,6 +124,15 @@ jobs:
         with:
           node-version: 24
 
+      - name: Install frontend dependencies (for web-shell build)
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
       - name: Install mobile dependencies & temporary expo-dev-client
         working-directory: mobile
         env:
@@ -120,6 +144,12 @@ jobs:
       - name: Bundle public assets
         working-directory: mobile
         run: npm run build:assets
+
+      - name: Install web-shell dependencies & build embedded web shell
+        working-directory: mobile
+        run: |
+          npm --prefix web-shell ci
+          npm run build:web
 
       - name: Expo prebuild (iOS)
         working-directory: mobile

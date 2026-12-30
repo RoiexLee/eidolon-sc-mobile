@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["DOM", "DOM.Iterable", "ESNext"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "baseUrl": ".",
+    "typeRoots": ["./node_modules/@types", "../../frontend/node_modules/@types"],
+    "paths": {
+      "next/link": ["./src/shims/next-link.tsx"],
+      "next/navigation": ["./src/shims/next-navigation.tsx"],
+      "next/font/google": ["./src/shims/next-font.ts"],
+      "@/lib/apiTransport": ["./src/bridge/apiTransport.webview.ts"],
+      "@/lib/call": ["./src/bridge/call.webview.ts"],
+      "@/lib/readAloud": ["./src/bridge/readAloud.webview.ts"],
+      "@/*": ["../../frontend/src/*"],
+      "@mobile/*": ["../src/*"],
+      "react": ["../../frontend/node_modules/@types/react"],
+      "react/*": ["../../frontend/node_modules/@types/react/*"],
+      "react-dom": ["../../frontend/node_modules/@types/react-dom"],
+      "react-dom/*": ["../../frontend/node_modules/@types/react-dom/*"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"],
+  "exclude": ["node_modules", "dist", "public"]
+}

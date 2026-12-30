@@ -84,6 +84,15 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
+      - name: Install frontend dependencies (for web-shell build)
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
       - name: Install mobile dependencies
         working-directory: mobile
         run: |
@@ -96,6 +105,12 @@ jobs:
       - name: Bundle public character and world assets
         working-directory: mobile
         run: npm run build:assets
+
+      - name: Install web-shell dependencies & build embedded web shell
+        working-directory: mobile
+        run: |
+          npm --prefix web-shell ci
+          npm run build:web
 
       - name: Typecheck and unit tests
         working-directory: mobile
@@ -243,6 +258,15 @@ jobs:
           echo "marketing_version=${MARKETING_VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
+      - name: Install frontend dependencies (for web-shell build)
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
       - name: Install mobile dependencies
         working-directory: mobile
         run: |
@@ -255,6 +279,12 @@ jobs:
       - name: Bundle public character and world assets
         working-directory: mobile
         run: npm run build:assets
+
+      - name: Install web-shell dependencies & build embedded web shell
+        working-directory: mobile
+        run: |
+          npm --prefix web-shell ci
+          npm run build:web
 
       - name: Typecheck and unit tests
         working-directory: mobile

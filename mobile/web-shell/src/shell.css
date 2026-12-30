@@ -1,0 +1,61 @@
+@import "../../../frontend/src/app/globals.css";
+@import "../../../frontend/src/app/(app)/(nav)/play/bar/bar.css";
+
+@source "../../../frontend/src";
+@source "./";
+
+:root {
+  /* System CJK font stacks replacing next/font/google remote downloads in offline WebView & local preview. */
+  --font-zh: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC",
+    "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-ja: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans CJK JP", "Meiryo", var(--font-zh);
+  --font-klee: "Klee One", "Hiragino Maru Gothic ProN", "Yu Mincho", "Songti SC", "Kaiti SC", serif;
+
+  /* Native safe-area insets injected by React Native host (defaults to 0px in desktop browser preview). */
+  --eidolon-safe-top: 0px;
+  --eidolon-safe-bottom: 0px;
+  --eidolon-safe-left: 0px;
+  --eidolon-safe-right: 0px;
+
+  --safe-area-top: max(var(--eidolon-safe-top, 0px), env(safe-area-inset-top, 0px));
+  --safe-area-bottom: max(var(--eidolon-safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  --safe-area-left: max(var(--eidolon-safe-left, 0px), env(safe-area-inset-left, 0px));
+  --safe-area-right: max(var(--eidolon-safe-right, 0px), env(safe-area-inset-right, 0px));
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Page headers & conversation top bars absorb top safe area so backgrounds/wallpapers bleed under the status bar. */
+header.shrink-0 {
+  padding-top: var(--safe-area-top);
+}
+
+header.shrink-0.pt-3 {
+  padding-top: calc(0.75rem + var(--safe-area-top));
+}
+
+/* Fullscreen voice call layer header & dock respect notch and bottom home indicator. */
+section.fixed > header {
+  padding-top: calc(1rem + var(--safe-area-top));
+}
+
+section.fixed > footer {
+  padding-bottom: calc(2rem + var(--safe-area-bottom));
+}
+
+/* Mobile bottom NavDock absorbs native bottom safe area (iPhone home bar / Android gesture bar). */
+nav[aria-label].border-t {
+  padding-bottom: var(--safe-area-bottom);
+}
+
+/* Standalone full-viewport pages outside NavShell (e.g. /login, /consent, /about) absorb bottom safe area in footer. */
+.h-dvh > footer.shrink-0.border-t {
+  padding-bottom: var(--safe-area-bottom);
+}

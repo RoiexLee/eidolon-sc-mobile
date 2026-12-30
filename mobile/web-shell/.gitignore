@@ -1,0 +1,7 @@
+node_modules/
+dist/
+public/
+.dev-local.sqlite
+.dev-local.sqlite-wal
+.dev-local.sqlite-shm
+*.tsbuildinfo

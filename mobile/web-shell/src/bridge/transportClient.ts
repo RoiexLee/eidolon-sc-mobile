@@ -1,0 +1,214 @@
+// Bidirectional bridge client aligned 1:1 with `mobile/src/bridge/protocol.ts`.
+// Automatically detects React Native WebView vs desktop browser preview mode.
+
+import {
+  NATIVE_BRIDGE_CALLBACK,
+  type NativeToWebMessage,
+  type RuntimeModeKind,
+  type RuntimeModeSnapshot,
+  type WebToNativeMessage,
+} from "@mobile/bridge/protocol";
+
+export type { NativeToWebMessage, RuntimeModeKind, RuntimeModeSnapshot, WebToNativeMessage };
+
+interface ReactNativeWebViewHandle {
+  postMessage(message: string): void;
+}
+
+type NativeMessageListener = (msg: NativeToWebMessage) => void;
+
+const listeners = new Set<NativeMessageListener>();
+const assetCache = new Map<string, string | null>();
+const inflightAssets = new Map<string, Promise<string | null>>();
+
+let reqSeq = 0;
+let bridgeInstalled = false;
+let currentUserId = "local";
+
+function getRNWebView(): ReactNativeWebViewHandle | null {
+  if (typeof window === "undefined") return null;
+  const candidate = (window as unknown as { ReactNativeWebView?: ReactNativeWebViewHandle }).ReactNativeWebView;
+  return candidate && typeof candidate.postMessage === "function" ? candidate : null;
+}
+
+/** Whether the shell is currently hosted inside React Native WebView. */
+export function isNativeWebView(): boolean {
+  return getRNWebView() !== null;
+}
+
+export function nextRequestId(prefix = "req"): string {
+  reqSeq += 1;
+  return `${prefix}_${Date.now().toString(36)}_${reqSeq}`;
+}
+
+export function getCurrentUserId(): string {
+  return currentUserId;
+}
+
+export function setCurrentUserId(userId: string): void {
+  if (userId && userId.trim()) {
+    currentUserId = userId.trim();
+  }
+}
+
+function dispatchNativeMessage(raw: unknown): void {
+  let msg: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+  }
+  if (!msg || typeof msg !== "object" || typeof (msg as { type?: unknown }).type !== "string") {
+    return;
+  }
+  const typed = msg as NativeToWebMessage;
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(typed);
+    } catch {
+      // Isolate individual subscriber errors so other listeners still receive messages.
+    }
+  }
+}
+
+/** Registers the global callback invoked by React Native's `injectJavaScript`. Safe to call multiple times. */
+export function ensureBridgeInstalled(): void {
+  if (bridgeInstalled || typeof window === "undefined") return;
+  bridgeInstalled = true;
+  (window as unknown as Record<string, unknown>)[NATIVE_BRIDGE_CALLBACK] = (msg: unknown) => {
+    dispatchNativeMessage(msg);
+  };
+}
+
+/** Sends a structured message to the React Native host. Returns false when not inside WebView. */
+export function postToNative(msg: WebToNativeMessage): boolean {
+  ensureBridgeInstalled();
+  const webview = getRNWebView();
+  if (!webview) return false;
+  webview.postMessage(JSON.stringify(msg));
+  return true;
+}
+
+/** Subscribes to all incoming messages from the React Native host. */
+export function onNativeMessage(listener: NativeMessageListener): () => void {
+  ensureBridgeInstalled();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** Subscribes to incoming messages matching a specific `type`. */
+export function onNativeMessageType<T extends NativeToWebMessage["type"]>(
+  type: T,
+  listener: (msg: Extract<NativeToWebMessage, { type: T }>) => void,
+): () => void {
+  return onNativeMessage((msg) => {
+    if (msg.type === type) {
+      listener(msg as Extract<NativeToWebMessage, { type: T }>);
+    }
+  });
+}
+
+/** Queries the current runtime mode (local vs remote) from the native host. */
+export function getRuntimeMode(): Promise<RuntimeModeSnapshot> {
+  if (!isNativeWebView()) {
+    return Promise.resolve({ mode: "local", serverUrl: null });
+  }
+  const id = nextRequestId("mode");
+  return new Promise<RuntimeModeSnapshot>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      off();
+      reject(new Error("获取运行模式超时"));
+    }, 8000);
+    const off = onNativeMessage((msg) => {
+      if (msg.type === "runtime.mode" && msg.id === id) {
+        clearTimeout(timer);
+        off();
+        resolve({ mode: msg.mode, serverUrl: msg.serverUrl });
+      } else if (msg.type === "api.error" && msg.id === id) {
+        clearTimeout(timer);
+        off();
+        reject(new Error(msg.message));
+      }
+    });
+    postToNative({ type: "runtime.getMode", id });
+  });
+}
+
+/** Updates the runtime mode (local vs remote server URL) on the native host. */
+export function setRuntimeMode(
+  mode: RuntimeModeKind,
+  serverUrl?: string | null,
+): Promise<RuntimeModeSnapshot> {
+  if (!isNativeWebView()) {
+    return Promise.resolve({ mode, serverUrl: serverUrl ?? null });
+  }
+  const id = nextRequestId("setmode");
+  return new Promise<RuntimeModeSnapshot>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      off();
+      reject(new Error("切换运行模式超时"));
+    }, 10000);
+    const off = onNativeMessage((msg) => {
+      if (msg.type === "runtime.mode" && msg.id === id) {
+        clearTimeout(timer);
+        off();
+        resolve({ mode: msg.mode, serverUrl: msg.serverUrl });
+      } else if (msg.type === "api.error" && msg.id === id) {
+        clearTimeout(timer);
+        off();
+        reject(new Error(msg.message));
+      }
+    });
+    postToNative({ type: "runtime.setMode", id, mode, serverUrl: serverUrl ?? null });
+  });
+}
+
+/** Resolves a `bundle://...` asset into a data URI via the native host, with in-memory memoization. */
+export function readBundledAsset(bundleUrl: string): Promise<string | null> {
+  if (!isNativeWebView()) {
+    if (bundleUrl.startsWith("bundle://")) {
+      return Promise.resolve(`/bundled/${bundleUrl.slice("bundle://".length)}`);
+    }
+    return Promise.resolve(bundleUrl);
+  }
+  if (assetCache.has(bundleUrl)) {
+    return Promise.resolve(assetCache.get(bundleUrl) ?? null);
+  }
+  const pending = inflightAssets.get(bundleUrl);
+  if (pending) return pending;
+
+  const id = nextRequestId("asset");
+  const promise = new Promise<string | null>((resolve) => {
+    const timer = setTimeout(() => {
+      off();
+      inflightAssets.delete(bundleUrl);
+      resolve(null);
+    }, 10000);
+    const off = onNativeMessageType("asset.data", (msg) => {
+      if (msg.id !== id) return;
+      clearTimeout(timer);
+      off();
+      inflightAssets.delete(bundleUrl);
+      assetCache.set(bundleUrl, msg.dataUri);
+      resolve(msg.dataUri);
+    });
+    postToNative({ type: "asset.read", id, bundleUrl });
+  });
+
+  inflightAssets.set(bundleUrl, promise);
+  return promise;
+}
+
+/** Opens an external URL in the native browser when running inside WebView. */
+export function openNativeUrl(url: string): boolean {
+  return postToNative({ type: "native.openUrl", url });
+}
+
+/** Shares a base64-encoded image through the native share sheet. */
+export function shareNativeImage(filename: string, base64: string): boolean {
+  return postToNative({ type: "native.shareImage", filename, base64 });
+}
