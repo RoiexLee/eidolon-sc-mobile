@@ -1,20 +1,70 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+type MockMmkvInstance = {
+  getString(key: string): string | undefined;
+  set(key: string, value: string): void;
+  remove(key: string): boolean;
+  getAllKeys(): string[];
+  clearAll(): void;
+};
+
+const mockState = vi.hoisted(() => {
+  const mmkvStores = new Map<string, Map<string, string>>();
+  const keychain = new Map<string, string>();
+  const getOrCreateStore = (id: string): MockMmkvInstance => {
+    let map = mmkvStores.get(id);
+    if (!map) {
+      map = new Map<string, string>();
+      mmkvStores.set(id, map);
+    }
+    return {
+      getString: (key: string) => map!.get(key),
+      set: (key: string, value: string) => {
+        map!.set(key, value);
+      },
+      remove: (key: string) => map!.delete(key),
+      getAllKeys: () => Array.from(map!.keys()),
+      clearAll: () => {
+        map!.clear();
+      },
+    };
+  };
+  return { mmkvStores, keychain, getOrCreateStore };
+});
 
 vi.mock("expo-crypto", () => ({
   getRandomBytes: (size: number) => new Uint8Array(size).fill(0xab),
 }));
 vi.mock("expo-secure-store", () => ({
   AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: 1,
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => {}),
-  deleteItemAsync: vi.fn(async () => {}),
+  getItemAsync: vi.fn(async (key: string) => mockState.keychain.get(key) ?? null),
+  setItemAsync: vi.fn(async (key: string, value: string) => {
+    mockState.keychain.set(key, value);
+  }),
+  deleteItemAsync: vi.fn(async (key: string) => {
+    mockState.keychain.delete(key);
+  }),
 }));
 vi.mock("react-native-mmkv", () => ({
-  createMMKV: vi.fn(),
+  createMMKV: vi.fn((opts: { id: string; encryptionKey?: string }) =>
+    mockState.getOrCreateStore(opts.id),
+  ),
 }));
 
+import type { LocalLlmSettings } from "@mobile/engine/llm/types";
 import {
+  bootstrapMobileStorage,
+  clearLocalLlmSettings,
+  createLocalLlmStore,
   createScopedLocalStorage,
+  getAppMode,
+  getBootState,
+  getLocalLlmSettings,
+  hasLocalLlmKey,
+  LOCAL_SCOPE_ID,
+  LOCAL_USER_ID,
+  saveLocalLlmSettings,
+  setAppMode,
   StorageNotReadyError,
   type StorageBackend,
 } from "@mobile/runtime/storage";
@@ -83,6 +133,38 @@ describe("createScopedLocalStorage", () => {
     expect(storage.length).toBe(2);
     expect(storage.getItem("eidolon.callPreferences")).toBe('{"quality":"high"}');
     expect(storage.getItem("eidolon.ownKeys.u1")).toBe('{"tts":{"api_key":"secret-a"}}');
+  });
+
+  it("isolates LOCAL_SCOPE_ID cleanly from any Remote server origin", () => {
+    const plain = createMemoryBackend();
+    const vault = createMemoryBackend();
+    let scope = LOCAL_SCOPE_ID;
+
+    const storage = createScopedLocalStorage(() => scope, () => plain, () => vault);
+
+    storage.setItem("eidolon.appearance.local", '{"scspAvatars":true}');
+    storage.setItem("eidolon.ownKeys.local", '{"llm":{"api_key":"sk-local"}}');
+    expect(storage.length).toBe(2);
+    expect(plain.getAllKeys()[0]).toBe("local\x00eidolon.appearance.local");
+    expect(vault.getAllKeys()[0]).toBe("local\x00eidolon.ownKeys.local");
+
+    scope = "https://eidolon.example.com";
+    expect(storage.length).toBe(0);
+    expect(storage.getItem("eidolon.appearance.local")).toBeNull();
+    expect(storage.getItem("eidolon.ownKeys.local")).toBeNull();
+
+    storage.setItem("eidolon.appearance.local", '{"scspAvatars":false}');
+    storage.setItem("eidolon.ownKeys.local", '{"llm":{"api_key":"sk-remote"}}');
+    expect(storage.length).toBe(2);
+
+    // Clearing remote scope leaves local scope untouched.
+    storage.clear();
+    expect(storage.length).toBe(0);
+
+    scope = LOCAL_SCOPE_ID;
+    expect(storage.length).toBe(2);
+    expect(storage.getItem("eidolon.appearance.local")).toBe('{"scspAvatars":true}');
+    expect(storage.getItem("eidolon.ownKeys.local")).toBe('{"llm":{"api_key":"sk-local"}}');
   });
 
   it("routes eidolon.ownKeys.* strictly to the encrypted vault backend and everything else to plain", () => {
@@ -155,5 +237,163 @@ describe("createScopedLocalStorage", () => {
     // Server B's draft must still be untouched.
     origin = "https://server-b.example.com";
     expect(storage.getItem("eidolon.scheduleDrafts.u1.2026-03-02")).not.toBeNull();
+  });
+});
+
+describe("createLocalLlmStore (Vault isolation & upstream sync)", () => {
+  it("stores LocalLlmSettings strictly inside the Vault and syncs upstream eidolon.ownKeys.local", () => {
+    const plain = createMemoryBackend();
+    const vault = createMemoryBackend();
+    const localStorageShim = createScopedLocalStorage(
+      () => LOCAL_SCOPE_ID,
+      () => plain,
+      () => vault,
+    );
+    const llmStore = createLocalLlmStore(() => vault);
+
+    expect(llmStore.get()).toBeNull();
+    expect(llmStore.hasKey()).toBe(false);
+
+    // Pre-seed a sibling TTS key inside upstream ownKeys to ensure it is preserved.
+    localStorageShim.setItem(`eidolon.ownKeys.${LOCAL_USER_ID}`, JSON.stringify({
+      tts: { api_key: "fish-key-123" },
+    }));
+
+    const sample: LocalLlmSettings = {
+      chat: {
+        providerId: "deepseek",
+        protocol: "openai",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "sk-deepseek-secret",
+        model: "deepseek-chat",
+        reasoningEffort: "medium",
+      },
+      background: {
+        providerId: "anthropic",
+        protocol: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        apiKey: "sk-ant-bg",
+        model: "claude-haiku-4-5",
+      },
+      assetSourceUrl: "https://assets.example.com",
+    };
+
+    llmStore.save(sample);
+
+    // Nothing ever hits plain MMKV.
+    expect(plain.getAllKeys()).toHaveLength(0);
+    expect(llmStore.hasKey()).toBe(true);
+    expect(llmStore.get()).toEqual(sample);
+
+    // Upstream compatible key exists in Vault via scoped localStorage.
+    const compatRaw = localStorageShim.getItem(`eidolon.ownKeys.${LOCAL_USER_ID}`);
+    expect(compatRaw).not.toBeNull();
+    const compat = JSON.parse(compatRaw!);
+    expect(compat).toEqual({
+      tts: { api_key: "fish-key-123" },
+      llm: {
+        protocol: "chat-completions",
+        base_url: "https://api.deepseek.com/v1",
+        api_key: "sk-deepseek-secret",
+        model: "deepseek-chat",
+        reasoning_effort: "medium",
+      },
+      memory_llm: {
+        protocol: "anthropic",
+        base_url: "https://api.anthropic.com",
+        api_key: "sk-ant-bg",
+        model: "claude-haiku-4-5",
+      },
+    });
+
+    // Clearing removes mobile key and llm/memory_llm while keeping sibling tts key intact.
+    llmStore.clear();
+    expect(llmStore.get()).toBeNull();
+    expect(llmStore.hasKey()).toBe(false);
+    const afterClear = JSON.parse(localStorageShim.getItem(`eidolon.ownKeys.${LOCAL_USER_ID}`)!);
+    expect(afterClear).toEqual({ tts: { api_key: "fish-key-123" } });
+  });
+
+  it("throws StorageNotReadyError when saving or clearing before Vault is ready", () => {
+    const unready = createLocalLlmStore(() => null);
+    expect(unready.get()).toBeNull();
+    expect(unready.hasKey()).toBe(false);
+    expect(() =>
+      unready.save({
+        chat: {
+          providerId: "openai",
+          protocol: "openai",
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: "sk-test",
+          model: "gpt-4o",
+        },
+      }),
+    ).toThrow(StorageNotReadyError);
+    expect(() => unready.clear()).toThrow(StorageNotReadyError);
+  });
+});
+
+describe("bootstrapMobileStorage & dual-mode lifecycle", () => {
+  beforeEach(() => {
+    mockState.mmkvStores.clear();
+    mockState.keychain.clear();
+  });
+
+  it("defaults fresh installs to local mode and persists LocalLlmSettings in encrypted vault only", async () => {
+    const state = await bootstrapMobileStorage();
+    expect(state.ready).toBe(true);
+    expect(state.appMode).toBe("local");
+    expect(state.hasLocalLlmKey).toBe(false);
+    expect(getAppMode()).toBe("local");
+    expect(hasLocalLlmKey()).toBe(false);
+
+    // Local mode localStorage works without any activeOrigin configured.
+    globalThis.localStorage.setItem("eidolon.pref", "local-val");
+    expect(globalThis.localStorage.getItem("eidolon.pref")).toBe("local-val");
+
+    saveLocalLlmSettings({
+      chat: {
+        providerId: "openai",
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-live-secret",
+        model: "gpt-4.1",
+      },
+    });
+    expect(hasLocalLlmKey()).toBe(true);
+    expect(getBootState().hasLocalLlmKey).toBe(true);
+    expect(getLocalLlmSettings()?.chat.apiKey).toBe("sk-live-secret");
+
+    // Plain MMKV store must never contain the API key.
+    const plainValues = Array.from(mockState.mmkvStores.get("eidolon-prefs")?.values() ?? []);
+    expect(plainValues.some((v) => v.includes("sk-live-secret"))).toBe(false);
+
+    clearLocalLlmSettings();
+    expect(hasLocalLlmKey()).toBe(false);
+  });
+
+  it("auto-migrates v0.1 users with an existing activeOrigin to remote mode and supports mode switching", async () => {
+    // Simulate a v0.1 install: install_id + active_origin present, no app_mode stored yet.
+    const prefs = mockState.getOrCreateStore("eidolon-prefs");
+    prefs.set("__eidolon_install_id__", "legacy-install-1");
+    prefs.set("__eidolon_active_origin__", "https://selfhosted.example.com");
+
+    const state = await bootstrapMobileStorage();
+    expect(state.appMode).toBe("remote");
+    expect(state.activeOrigin).toBe("https://selfhosted.example.com");
+    expect(prefs.getString("__eidolon_app_mode__")).toBe("remote");
+
+    globalThis.localStorage.setItem("eidolon.flag", "from-remote");
+    expect(globalThis.localStorage.getItem("eidolon.flag")).toBe("from-remote");
+
+    // Switching to local mode isolates localStorage immediately and persists the preference.
+    setAppMode("local");
+    expect(getAppMode()).toBe("local");
+    expect(prefs.getString("__eidolon_app_mode__")).toBe("local");
+    expect(globalThis.localStorage.getItem("eidolon.flag")).toBeNull();
+
+    globalThis.localStorage.setItem("eidolon.flag", "from-local");
+    setAppMode("remote");
+    expect(globalThis.localStorage.getItem("eidolon.flag")).toBe("from-remote");
   });
 });

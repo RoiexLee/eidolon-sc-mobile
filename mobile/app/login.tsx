@@ -5,6 +5,7 @@ import {
   probeServer,
   startMobileOAuth,
 } from "@mobile/adapters/mobileApi";
+import { switchAppModeWithReset } from "@mobile/runtime/engineContainer";
 import { getActiveServerOrigin, setActiveBearerToken } from "@mobile/runtime/storage";
 import { useRouter } from "expo-router";
 import { ChevronDown, ChevronUp, RefreshCw, Server } from "lucide-react-native";
@@ -147,6 +148,17 @@ export default function LoginScreen() {
       setSubmitting(null);
     }
   }, [devName, finishSignIn, origin, submitting]);
+
+  const handleUseLocalMode = useCallback(async () => {
+    if (submitting) return;
+    setSubmitting("local");
+    try {
+      await switchAppModeWithReset("local");
+      router.replace("/");
+    } finally {
+      setSubmitting(null);
+    }
+  }, [router, submitting]);
 
   if (!origin) {
     return null;
@@ -320,6 +332,19 @@ export default function LoginScreen() {
             </View>
           ) : null}
 
+          <Pressable
+            disabled={submitting !== null}
+            onPress={() => void handleUseLocalMode()}
+            style={({ pressed }) => [
+              styles.localEscapeBtn,
+              { borderColor: border, opacity: submitting !== null ? 0.5 : pressed ? 0.75 : 1 },
+            ]}
+          >
+            <Text style={[styles.localEscapeText, { color: mutedFg }]}>
+              改用纯本地独立模式（无需服务器，内置 29 位角色）
+            </Text>
+          </Pressable>
+
           <Text style={[styles.disclaimer, { color: mutedFg }]}>
             非官方粉丝作品，与版权方无关；角色由 AI 扮演。
           </Text>
@@ -439,6 +464,19 @@ const styles = StyleSheet.create({
   errorText: {
     fontSize: 13,
     lineHeight: 19,
+  },
+  localEscapeBtn: {
+    marginTop: 8,
+    minHeight: 44,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  localEscapeText: {
+    fontSize: 13,
+    textAlign: "center",
   },
   disclaimer: {
     marginTop: "auto",

@@ -9,27 +9,37 @@
 //    in Keychain/Keystore. If SideStore re-signing with a different Apple ID or backup restore
 //    causes key/file mismatch, the corrupted vault is deleted and recreated with a user notice
 //    instead of entering a permanent startup crash loop.
-// 4. Every logical key is namespaced by `originNamespace(serverOrigin) + "\0" + logicalKey`;
-//    `length` and `key(i)` return sorted, unprefixed keys for the active server only, keeping
-//    `schedule.ts` reverse-index cleanup deterministic and isolated across servers.
+// 4. Every logical key is namespaced by `scopePrefix(scope) + "\0" + logicalKey` (either `"local"`
+//    for standalone Local mode or `originNamespace(serverOrigin)` for Remote mode); `length` and
+//    `key(i)` return sorted, unprefixed keys for the active scope only, keeping `schedule.ts`
+//    reverse-index cleanup deterministic and isolated across modes and servers.
 
 import * as Crypto from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
 import { createMMKV, type MMKV } from "react-native-mmkv";
 
+import type { LlmEndpointConfig, LocalLlmSettings } from "@mobile/engine/llm/types";
 import { originNamespace } from "./serverOrigin";
+
+export type AppMode = "local" | "remote";
+
+export const LOCAL_USER_ID = "local";
+export const LOCAL_SCOPE_ID = "__eidolon_local__";
 
 const KEYCHAIN_OPTIONS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
 };
 
 const INSTALL_ID_KEY = "__eidolon_install_id__";
+const APP_MODE_KEY = "__eidolon_app_mode__";
 const ACTIVE_ORIGIN_KEY = "__eidolon_active_origin__";
 const SAVED_ORIGINS_KEY = "__eidolon_saved_origins__";
 const VAULT_MASTER_KEY_ITEM = "eidolon_mmkv_vault_key_v1";
 const VAULT_SENTINEL_KEY = "__eidolon_vault_ok__";
 const VAULT_SENTINEL_VAL = "1";
 const OWN_KEYS_PREFIX = "eidolon.ownKeys.";
+const LOCAL_LLM_MOBILE_KEY = `${OWN_KEYS_PREFIX}${LOCAL_USER_ID}.mobile`;
+const LOCAL_OWN_KEYS_COMPAT_KEY = `${OWN_KEYS_PREFIX}${LOCAL_USER_ID}`;
 const SEP = "\x00";
 
 export class StorageNotReadyError extends Error {
@@ -48,6 +58,8 @@ export type StorageBackend = {
 
 export type BootState = {
   ready: boolean;
+  appMode: AppMode;
+  hasLocalLlmKey: boolean;
   activeOrigin: string | null;
   savedOrigins: string[];
   activeToken: string | null;
@@ -56,6 +68,7 @@ export type BootState = {
 
 let plainStore: StorageBackend | null = null;
 let vaultStore: StorageBackend | null = null;
+let appMode: AppMode = "local";
 let activeOrigin: string | null = null;
 let activeToken: string | null = null;
 let vaultWasReset = false;
@@ -68,8 +81,13 @@ function isOwnKey(logicalKey: string): boolean {
   return logicalKey.startsWith(OWN_KEYS_PREFIX);
 }
 
-function scopedKey(origin: string, logicalKey: string): string {
-  return `${originNamespace(origin)}${SEP}${logicalKey}`;
+/** Stable namespace tag for a scope. `"local"` never collides with 16-hex-char `originNamespace`. */
+function scopePrefix(scope: string): string {
+  return scope === LOCAL_SCOPE_ID ? "local" : originNamespace(scope);
+}
+
+function scopedKey(scope: string, logicalKey: string): string {
+  return `${scopePrefix(scope)}${SEP}${logicalKey}`;
 }
 
 function generateHexKey(bytes = 16): string {
@@ -96,6 +114,159 @@ function tryVerifyVault(vault: MMKV): boolean {
   }
 }
 
+function isValidEndpoint(value: unknown): value is LlmEndpointConfig {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.providerId === "string" &&
+    (v.protocol === "openai" || v.protocol === "anthropic") &&
+    typeof v.baseUrl === "string" &&
+    typeof v.apiKey === "string" &&
+    typeof v.model === "string"
+  );
+}
+
+function toUpstreamModel(endpoint: LlmEndpointConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    protocol: endpoint.protocol === "anthropic" ? "anthropic" : "chat-completions",
+    base_url: endpoint.baseUrl,
+    api_key: endpoint.apiKey,
+    model: endpoint.model,
+  };
+  if (endpoint.reasoningEffort) {
+    out.reasoning_effort = endpoint.reasoningEffort;
+  }
+  return out;
+}
+
+export type LocalLlmStore = {
+  get(): LocalLlmSettings | null;
+  save(settings: LocalLlmSettings): void;
+  clear(): void;
+  hasKey(): boolean;
+};
+
+/**
+ * Pure vault-backed Local LLM config store (exported for unit tests without native MMKV).
+ * Stores both the full mobile config (`eidolon.ownKeys.local.mobile`) and an upstream-compatible
+ * projection (`eidolon.ownKeys.local`) strictly inside the encrypted Vault backend.
+ */
+export function createLocalLlmStore(getVault: () => StorageBackend | null): LocalLlmStore {
+  const mobilePhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_LLM_MOBILE_KEY);
+  const compatPhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_OWN_KEYS_COMPAT_KEY);
+
+  function get(): LocalLlmSettings | null {
+    const vault = getVault();
+    if (!vault) return null;
+    const raw = vault.getString(mobilePhysicalKey);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+      const rec = parsed as Record<string, unknown>;
+      if (!isValidEndpoint(rec.chat)) return null;
+
+      const result: LocalLlmSettings = { chat: rec.chat };
+      if (rec.background && isValidEndpoint(rec.background)) {
+        result.background = rec.background;
+      } else if (rec.background === null) {
+        result.background = null;
+      }
+      if (typeof rec.assetSourceUrl === "string" || rec.assetSourceUrl === null) {
+        result.assetSourceUrl = rec.assetSourceUrl;
+      }
+      if (
+        typeof rec.voiceOverrides === "object" &&
+        rec.voiceOverrides !== null &&
+        !Array.isArray(rec.voiceOverrides)
+      ) {
+        const cleanOverrides: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rec.voiceOverrides as Record<string, unknown>)) {
+          if (typeof v === "string") cleanOverrides[k] = v;
+        }
+        result.voiceOverrides = cleanOverrides;
+      }
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
+  function save(settings: LocalLlmSettings): void {
+    const vault = getVault();
+    if (!vault) throw new StorageNotReadyError();
+    vault.set(mobilePhysicalKey, JSON.stringify(settings));
+
+    // Sync upstream-compatible `eidolon.ownKeys.local` entry in the same encrypted Vault,
+    // preserving any sibling keys (e.g. `tts`, `stt`, `image`).
+    let existingCompat: Record<string, unknown> = {};
+    const prevRaw = vault.getString(compatPhysicalKey);
+    if (prevRaw) {
+      try {
+        const parsed = JSON.parse(prevRaw) as unknown;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          existingCompat = { ...(parsed as Record<string, unknown>) };
+        }
+      } catch {
+        existingCompat = {};
+      }
+    }
+    existingCompat.llm = toUpstreamModel(settings.chat);
+    if (
+      settings.background &&
+      settings.background.apiKey.trim() &&
+      settings.background.baseUrl.trim() &&
+      settings.background.model.trim()
+    ) {
+      existingCompat.memory_llm = toUpstreamModel(settings.background);
+    } else {
+      delete existingCompat.memory_llm;
+    }
+    vault.set(compatPhysicalKey, JSON.stringify(existingCompat));
+  }
+
+  function clear(): void {
+    const vault = getVault();
+    if (!vault) throw new StorageNotReadyError();
+    vault.remove(mobilePhysicalKey);
+
+    const prevRaw = vault.getString(compatPhysicalKey);
+    if (prevRaw) {
+      try {
+        const parsed = JSON.parse(prevRaw) as unknown;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          const next = { ...(parsed as Record<string, unknown>) };
+          delete next.llm;
+          delete next.memory_llm;
+          if (Object.keys(next).length > 0) {
+            vault.set(compatPhysicalKey, JSON.stringify(next));
+          } else {
+            vault.remove(compatPhysicalKey);
+          }
+          return;
+        }
+      } catch {
+        // Fall through to full remove.
+      }
+      vault.remove(compatPhysicalKey);
+    }
+  }
+
+  function hasKey(): boolean {
+    const settings = get();
+    return Boolean(
+      settings &&
+        settings.chat.apiKey.trim().length > 0 &&
+        settings.chat.baseUrl.trim().length > 0 &&
+        settings.chat.model.trim().length > 0,
+    );
+  }
+
+  return { get, save, clear, hasKey };
+}
+
+const moduleLocalLlmStore = createLocalLlmStore(() => vaultStore);
+
 /**
  * Pure localStorage shim builder (exported separately so unit tests can exercise it with
  * in-memory backends without touching native MMKV).
@@ -115,7 +286,7 @@ export function createScopedLocalStorage(
 
   function sortedLogicalKeys(): string[] {
     const { origin, plain, vault } = requireReady();
-    const prefix = `${originNamespace(origin)}${SEP}`;
+    const prefix = `${scopePrefix(origin)}${SEP}`;
     const seen = new Set<string>();
     for (const store of [plain, vault]) {
       for (const full of store.getAllKeys()) {
@@ -152,7 +323,7 @@ export function createScopedLocalStorage(
     },
     clear(): void {
       const { origin, plain, vault } = requireReady();
-      const prefix = `${originNamespace(origin)}${SEP}`;
+      const prefix = `${scopePrefix(origin)}${SEP}`;
       for (const store of [plain, vault]) {
         for (const full of store.getAllKeys()) {
           if (full.startsWith(prefix)) store.remove(full);
@@ -220,6 +391,18 @@ export async function bootstrapMobileStorage(): Promise<BootState> {
   vaultStore = wrapMMKV(vault);
   activeOrigin = plain.getString(ACTIVE_ORIGIN_KEY) ?? null;
 
+  // Determine runtime mode: explicit preference > v0.1 remote upgrade > fresh local standalone.
+  const savedMode = plain.getString(APP_MODE_KEY);
+  if (savedMode === "local" || savedMode === "remote") {
+    appMode = savedMode;
+  } else if (activeOrigin) {
+    appMode = "remote";
+    plain.set(APP_MODE_KEY, "remote");
+  } else {
+    appMode = "local";
+    plain.set(APP_MODE_KEY, "local");
+  }
+
   if (activeOrigin) {
     activeToken = await SecureStore.getItemAsync(tokenItemKey(activeOrigin), KEYCHAIN_OPTIONS);
   } else {
@@ -227,7 +410,7 @@ export async function bootstrapMobileStorage(): Promise<BootState> {
   }
 
   (globalThis as unknown as { localStorage: Storage }).localStorage = createScopedLocalStorage(
-    () => activeOrigin,
+    () => (appMode === "local" ? LOCAL_SCOPE_ID : activeOrigin),
     () => plainStore,
     () => vaultStore,
   );
@@ -248,11 +431,39 @@ export function getBootState(): BootState {
   }
   return {
     ready: Boolean(plainStore && vaultStore),
+    appMode,
+    hasLocalLlmKey: moduleLocalLlmStore.hasKey(),
     activeOrigin,
     savedOrigins,
     activeToken,
     vaultWasReset,
   };
+}
+
+export function getAppMode(): AppMode {
+  return appMode;
+}
+
+export function setAppMode(mode: AppMode): void {
+  if (!plainStore) throw new StorageNotReadyError();
+  appMode = mode;
+  plainStore.set(APP_MODE_KEY, mode);
+}
+
+export function getLocalLlmSettings(): LocalLlmSettings | null {
+  return moduleLocalLlmStore.get();
+}
+
+export function saveLocalLlmSettings(settings: LocalLlmSettings): void {
+  moduleLocalLlmStore.save(settings);
+}
+
+export function clearLocalLlmSettings(): void {
+  moduleLocalLlmStore.clear();
+}
+
+export function hasLocalLlmKey(): boolean {
+  return moduleLocalLlmStore.hasKey();
 }
 
 export function getActiveServerOrigin(): string | null {

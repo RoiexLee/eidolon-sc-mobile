@@ -4,8 +4,14 @@ import { registerAuthNavigator } from "@mobile/adapters/apiTransport.native";
 import { registerAndroidCallForegroundService } from "@mobile/adapters/call.native";
 import { registerContextResetHandler } from "@mobile/adapters/mobileApi";
 import {
+  bumpRuntimeEpoch,
+  getRuntimeEpoch,
+  subscribeRuntimeEpoch,
+} from "@mobile/runtime/engineContainer";
+import {
   acknowledgeVaultResetNotice,
   bootstrapMobileStorage,
+  getAppMode,
   setActiveBearerToken,
 } from "@mobile/runtime/storage";
 import { Stack, usePathname, useRouter } from "expo-router";
@@ -28,6 +34,7 @@ export default function RootLayout() {
   const [ready, setReady] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
   const [showVaultNotice, setShowVaultNotice] = useState(false);
+  const [runtimeEpoch, setRuntimeEpoch] = useState<number>(() => getRuntimeEpoch());
 
   const runBoot = useCallback(async () => {
     setBootError(null);
@@ -47,8 +54,13 @@ export default function RootLayout() {
   }, [runBoot]);
 
   useEffect(() => {
+    return subscribeRuntimeEpoch(setRuntimeEpoch);
+  }, []);
+
+  useEffect(() => {
     registerAndroidCallForegroundService();
     const unregisterAuth = registerAuthNavigator((status) => {
+      if (getAppMode() !== "remote") return;
       const current = pathnameRef.current;
       if (status === 401) {
         void setActiveBearerToken(null).catch(() => {});
@@ -64,6 +76,7 @@ export default function RootLayout() {
       }
     });
     const unregisterReset = registerContextResetHandler(() => {
+      bumpRuntimeEpoch();
       router.replace("/");
     });
     return () => {
@@ -138,12 +151,14 @@ export default function RootLayout() {
         ) : null}
 
         <Stack
+          key={runtimeEpoch}
           screenOptions={{
             headerShown: false,
             contentStyle: { backgroundColor: bg },
           }}
         >
           <Stack.Screen name="index" />
+          <Stack.Screen name="onboarding" />
           <Stack.Screen name="server" />
           <Stack.Screen name="login" />
           <Stack.Screen name="consent" />

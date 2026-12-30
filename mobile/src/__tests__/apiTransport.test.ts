@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hoisted = vi.hoisted(() => ({
   expoFetch: vi.fn(),
+  handleLocalApiRequest: vi.fn(),
+  mode: "remote" as "local" | "remote",
   origin: "https://eidolon.example.com" as string | null,
   token: "test-bearer-token" as string | null,
 }));
@@ -11,8 +13,13 @@ vi.mock("expo/fetch", () => ({
 }));
 
 vi.mock("@mobile/runtime/storage", () => ({
+  getAppMode: () => hoisted.mode,
   getActiveServerOrigin: () => hoisted.origin,
   getActiveBearerToken: () => hoisted.token,
+}));
+
+vi.mock("@mobile/runtime/engineContainer", () => ({
+  handleLocalApiRequest: hoisted.handleLocalApiRequest,
 }));
 
 import {
@@ -24,6 +31,7 @@ import {
   redirectFor,
   registerAuthNavigator,
 } from "@mobile/adapters/apiTransport.native";
+import { LOCAL_SSE_STREAM, type LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
 
 const encoder = new TextEncoder();
 
@@ -49,6 +57,8 @@ describe("apiTransport.native", () => {
 
   beforeEach(() => {
     hoisted.expoFetch.mockReset();
+    hoisted.handleLocalApiRequest.mockReset();
+    hoisted.mode = "remote";
     hoisted.origin = "https://eidolon.example.com";
     hoisted.token = "test-bearer-token";
   });
@@ -78,7 +88,7 @@ describe("apiTransport.native", () => {
     expect(withoutToken.get("authorization")).toBeNull();
   });
 
-  it("notifies registered auth navigator on 401 and 428 responses", () => {
+  it("notifies registered auth navigator on 401 and 428 responses in remote mode only", () => {
     const nav = vi.fn();
     unregisterNav = registerAuthNavigator(nav);
 
@@ -88,6 +98,13 @@ describe("apiTransport.native", () => {
     followRedirect(new Response(null, { status: 500 }));
 
     expect(nav.mock.calls).toEqual([[401], [428]]);
+
+    // Local mode must never invoke authNavigator on 401 / 428.
+    nav.mockClear();
+    hoisted.mode = "local";
+    followRedirect(new Response(null, { status: 401 }));
+    followRedirect(new Response(null, { status: 428 }));
+    expect(nav).not.toHaveBeenCalled();
   });
 
   it("resolves active server origin, enforces omit/no-store, and adds SSE headers for /turns and /bar/visits", async () => {
@@ -119,6 +136,110 @@ describe("apiTransport.native", () => {
     expect(accHeaders.get("accept-encoding")).toBeNull();
   });
 
+  it("routes relative /api/* paths directly to LocalRouter in local mode without activeOrigin or authNavigator", async () => {
+    hoisted.mode = "local";
+    hoisted.origin = null;
+    const nav = vi.fn();
+    unregisterNav = registerAuthNavigator(nav);
+
+    const localRes: LocalTransportResponse = {
+      ok: false,
+      status: 401,
+      statusText: "Unauthorized",
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({ detail: "API Key 无效", code: "own_key" }),
+      text: async () => '{"detail":"API Key 无效","code":"own_key"}',
+      arrayBuffer: async () => new ArrayBuffer(0),
+    };
+    hoisted.handleLocalApiRequest.mockResolvedValue(localRes);
+
+    const res = await api("/api/characters", { method: "GET" });
+    expect(res).toBe(localRes);
+    expect(hoisted.handleLocalApiRequest).toHaveBeenCalledWith("/api/characters", { method: "GET" });
+    expect(hoisted.expoFetch).not.toHaveBeenCalled();
+    expect(nav).not.toHaveBeenCalled();
+  });
+
+  it("streams in-process LOCAL_SSE_STREAM events and calls abort() + iterator.return() on early break", async () => {
+    const abort = vi.fn();
+    const iteratorReturn = vi.fn(async () => ({ value: undefined, done: true as const }));
+
+    let idx = 0;
+    const items = [
+      { type: "user", text: "你好" },
+      { type: "delta", segment: 0, lang: "ja", text: "こんにちは" },
+      { type: "done", text: "end" },
+    ];
+
+    const stream: AsyncIterable<(typeof items)[number]> = {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            if (idx < items.length) {
+              return { value: items[idx++], done: false };
+            }
+            return { value: undefined, done: true };
+          },
+          return: iteratorReturn,
+        };
+      },
+    };
+
+    const localSseRes: LocalTransportResponse = {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      headers: new Headers({ "content-type": "text/event-stream" }),
+      json: async () => ({}),
+      text: async () => "",
+      arrayBuffer: async () => new ArrayBuffer(0),
+      [LOCAL_SSE_STREAM]: { stream, abort },
+    };
+
+    const onFailure = vi.fn(async () => {});
+    const received: unknown[] = [];
+
+    for await (const ev of readServerSentEvents(localSseRes as unknown as Response, onFailure)) {
+      received.push(ev);
+      if (received.length === 1) break;
+    }
+
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(received).toEqual([{ type: "user", text: "你好" }]);
+    expect(iteratorReturn).toHaveBeenCalledTimes(1);
+    expect(abort).toHaveBeenCalledTimes(1);
+  });
+
+  it("delegates non-ok LOCAL_SSE_STREAM response to onFailure without iterating", async () => {
+    const abort = vi.fn();
+    const iterSpy = vi.fn();
+    const localErrRes: LocalTransportResponse = {
+      ok: false,
+      status: 401,
+      statusText: "Unauthorized",
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({ detail: "密钥错误", code: "own_key" }),
+      text: async () => "",
+      arrayBuffer: async () => new ArrayBuffer(0),
+      [LOCAL_SSE_STREAM]: {
+        stream: {
+          [Symbol.asyncIterator]: iterSpy,
+        },
+        abort,
+      },
+    };
+
+    const onFailure = vi.fn(async () => {});
+    const received: unknown[] = [];
+    for await (const ev of readServerSentEvents(localErrRes as unknown as Response, onFailure)) {
+      received.push(ev);
+    }
+    expect(received).toEqual([]);
+    expect(onFailure).toHaveBeenCalledWith(localErrRes);
+    expect(iterSpy).not.toHaveBeenCalled();
+    expect(abort).not.toHaveBeenCalled();
+  });
+
   it("parses multi-chunk UTF-8 Chinese/Japanese/emoji SSE frames split mid-codepoint", async () => {
     const payload = [
       `data: ${JSON.stringify({ type: "delta", segment: 0, lang: "ja", text: "おはよう🌸" })}\n\n`,
@@ -147,6 +268,45 @@ describe("apiTransport.native", () => {
       { type: "delta", segment: 0, lang: "zh", text: "早上好，制作人！" },
       { type: "done", text: "完成🎉" },
     ]);
+  });
+
+  it("cancels and releases reader on early break from a Remote SSE stream", async () => {
+    const cancel = vi.fn(async () => {});
+    const releaseLock = vi.fn();
+    let reads = 0;
+    const fakeRes = {
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            reads += 1;
+            if (reads === 1) {
+              return {
+                value: encoder.encode(
+                  `data: ${JSON.stringify({ n: 1 })}\n\ndata: ${JSON.stringify({ n: 2 })}\n\n`,
+                ),
+                done: false,
+              };
+            }
+            return { value: undefined, done: true };
+          },
+          cancel,
+          releaseLock,
+        }),
+      },
+    } as unknown as Response;
+
+    const onFailure = vi.fn(async () => {});
+    const received: unknown[] = [];
+    for await (const ev of readServerSentEvents(fakeRes, onFailure)) {
+      received.push(ev);
+      break;
+    }
+
+    expect(received).toEqual([{ n: 1 }]);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
   });
 
   it("delegates non-2xx responses and null bodies to onFailure without yielding", async () => {

@@ -1,0 +1,141 @@
+// Lazy runtime container for the on-device Local engine (SQLite store + conversation engine + router)
+// and runtime epoch lifecycle coordination across Local <-> Remote mode switches.
+
+import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
+import { openExpoSqlite } from "@mobile/engine/db/expoSqliteAdapter";
+import { LocalStore } from "@mobile/engine/db/store";
+import { LocalRouter } from "@mobile/engine/router/localRouter";
+import type { LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
+import { getLocalLlmSettings, setAppMode, type AppMode } from "@mobile/runtime/storage";
+
+let store: LocalStore | null = null;
+let engine: LocalConversationEngine | null = null;
+let router: LocalRouter | null = null;
+let pendingDispose: Promise<void> | null = null;
+const activeAborts = new Set<AbortController>();
+
+let runtimeEpoch = 0;
+const epochListeners = new Set<(epoch: number) => void>();
+
+function registerAbort(controller: AbortController): () => void {
+  activeAborts.add(controller);
+  return () => {
+    activeAborts.delete(controller);
+  };
+}
+
+function ensureRouter(): LocalRouter {
+  if (router) return router;
+
+  const db = openExpoSqlite("eidolon_user.db");
+  try {
+    const nextStore = new LocalStore(db);
+    const nextEngine = new LocalConversationEngine({
+      store: nextStore,
+      getSettings: getLocalLlmSettings,
+      registerAbort,
+    });
+    const nextRouter = new LocalRouter({
+      store: nextStore,
+      engine: nextEngine,
+      getSettings: getLocalLlmSettings,
+      registerAbort,
+    });
+
+    store = nextStore;
+    engine = nextEngine;
+    router = nextRouter;
+    return nextRouter;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore cleanup errors after failed DB migration/init.
+    }
+    throw err;
+  }
+}
+
+/** Dispatches an in-process `/api/*` request to the lazy-initialized LocalRouter. */
+export async function handleLocalApiRequest(
+  path: string,
+  init?: RequestInit,
+): Promise<LocalTransportResponse> {
+  if (pendingDispose) {
+    await pendingDispose;
+  }
+  return ensureRouter().handle(path, init);
+}
+
+/** Aborts all in-flight local LLM/title streams, drains pending background work, and closes SQLite cleanly. */
+export async function disposeLocalEngine(): Promise<void> {
+  if (pendingDispose) {
+    await pendingDispose;
+    return;
+  }
+
+  const runDispose = async () => {
+    const controllers = Array.from(activeAborts);
+    activeAborts.clear();
+    for (const controller of controllers) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors on already-settled controllers.
+      }
+    }
+
+    const currentEngine = engine;
+    const currentStore = store;
+    engine = null;
+    store = null;
+    router = null;
+
+    if (currentEngine) {
+      await currentEngine.waitForPendingTitles().catch(() => {});
+    }
+
+    if (currentStore) {
+      await currentStore.close().catch(() => {});
+    }
+  };
+
+  pendingDispose = runDispose();
+  try {
+    await pendingDispose;
+  } finally {
+    pendingDispose = null;
+  }
+}
+
+export function getRuntimeEpoch(): number {
+  return runtimeEpoch;
+}
+
+export function subscribeRuntimeEpoch(listener: (epoch: number) => void): () => void {
+  epochListeners.add(listener);
+  return () => {
+    epochListeners.delete(listener);
+  };
+}
+
+export function bumpRuntimeEpoch(): void {
+  runtimeEpoch += 1;
+  for (const listener of Array.from(epochListeners)) {
+    try {
+      listener(runtimeEpoch);
+    } catch {
+      // Isolate individual listener errors during reset broadcast.
+    }
+  }
+}
+
+/**
+ * Switches between Local and Remote modes cleanly: tears down any active local engine/streams,
+ * persists the new mode, and bumps the runtime epoch so the navigation tree remounts fresh.
+ */
+export async function switchAppModeWithReset(nextMode: AppMode): Promise<void> {
+  await disposeLocalEngine();
+  setAppMode(nextMode);
+  bumpRuntimeEpoch();
+}

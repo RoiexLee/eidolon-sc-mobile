@@ -3,9 +3,11 @@ import {
   probeServer,
   reloadAppForContextSwitch,
 } from "@mobile/adapters/mobileApi";
+import { switchAppModeWithReset } from "@mobile/runtime/engineContainer";
 import { validateServerOrigin } from "@mobile/runtime/serverOrigin";
 import {
   getActiveServerOrigin,
+  getAppMode,
   getBootState,
   setActiveServerOrigin,
 } from "@mobile/runtime/storage";
@@ -44,7 +46,7 @@ export default function ServerScreen() {
   const border = isDark ? "#262626" : "#e5e5e5";
   const danger = "#c8283c";
 
-  const canGoBack = router.canGoBack() && Boolean(currentOrigin);
+  const canGoBack = router.canGoBack();
 
   const handleConnect = useCallback(
     async (rawInput?: string) => {
@@ -77,14 +79,22 @@ export default function ServerScreen() {
         ];
         setProbeSummary(`已检测到登录方式：${methods.join("、")}`);
 
+        const prevMode = getAppMode();
         const prevOrigin = getActiveServerOrigin();
         await setActiveServerOrigin(check.origin);
 
         if (prevOrigin && prevOrigin !== check.origin) {
           await clearPrivateMediaCache().catch(() => {});
-          await reloadAppForContextSwitch().catch(() => {});
         }
-        router.replace("/login");
+
+        if (prevMode !== "remote") {
+          await switchAppModeWithReset("remote");
+          router.replace("/login");
+        } else if (prevOrigin && prevOrigin !== check.origin) {
+          await reloadAppForContextSwitch().catch(() => {});
+        } else {
+          router.replace("/login");
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : "无法连接到该服务器，请检查地址与网络");
       } finally {
@@ -182,7 +192,7 @@ export default function ServerScreen() {
               <Text style={[styles.sectionLabel, { color: mutedFg }]}>最近使用过的服务器</Text>
               <View style={[styles.historyList, { borderColor: border }]}>
                 {boot.savedOrigins.map((origin, idx) => {
-                  const isActive = origin === currentOrigin;
+                  const isActive = origin === currentOrigin && getAppMode() === "remote";
                   return (
                     <Pressable
                       key={origin}
@@ -212,6 +222,29 @@ export default function ServerScreen() {
               </View>
             </View>
           ) : null}
+
+          <Pressable
+            disabled={busy}
+            onPress={() => {
+              void (async () => {
+                setBusy(true);
+                try {
+                  await switchAppModeWithReset("local");
+                  router.replace("/");
+                } finally {
+                  setBusy(false);
+                }
+              })();
+            }}
+            style={({ pressed }) => [
+              styles.localEscapeBtn,
+              { borderColor: border, opacity: busy ? 0.5 : pressed ? 0.75 : 1 },
+            ]}
+          >
+            <Text style={[styles.localEscapeText, { color: mutedFg }]}>
+              改用纯本地独立模式（无需服务器，填 API Key 即聊）
+            </Text>
+          </Pressable>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -337,5 +370,17 @@ const styles = StyleSheet.create({
   },
   activeBadgeText: {
     fontSize: 12,
+  },
+  localEscapeBtn: {
+    minHeight: 44,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  localEscapeText: {
+    fontSize: 13,
+    textAlign: "center",
   },
 });

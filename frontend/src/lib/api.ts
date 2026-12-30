@@ -239,7 +239,7 @@ export type TurnEvent =
       rewarded?: Rewarded | null;
       unwell?: ConversationEvent | null;
     }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; code?: string };
 
 export type Gender = "male" | "female";
 
@@ -1035,11 +1035,17 @@ export async function getCallSetup(conversationId: string, own: readonly OwnServ
  * delivery cues as it reads them (`read_aloud_model`, GLOSSARY.md「朗读」); and yields the reply's
  * server-sent events as they arrive.
  */
-export async function* sendTurn(conversationId: string, text: string, userId: string): AsyncGenerator<TurnEvent> {
+export async function* sendTurn(
+  conversationId: string,
+  text: string,
+  userId: string,
+  signal?: AbortSignal,
+): AsyncGenerator<TurnEvent> {
   const res = await api(`/api/conversations/${conversationId}/turns`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text, own_keys: turnOwnKeys(userId), read_aloud_model: readAloudModel(userId) }),
+    signal,
   });
   yield* serverSentEvents<TurnEvent>(res);
 }

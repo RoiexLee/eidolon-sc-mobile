@@ -9,7 +9,7 @@ import { matchesSearch } from "@/lib/characterSearch";
 import { eventText } from "@/lib/conversationEvents";
 import { dayOf, previewOf, type Preview } from "@/lib/conversationList";
 import { imageColorScale } from "@/lib/imageColor";
-import { getActiveBearerToken, getActiveServerOrigin } from "@mobile/runtime/storage";
+import { mediaCachePolicy, resolveMediaSource } from "@mobile/runtime/mediaSource";
 import { Image } from "expo-image";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Camera, Search, X } from "lucide-react-native";
@@ -40,32 +40,6 @@ function safeScale(hex: string) {
   } catch {
     return imageColorScale("#1c2a4a");
   }
-}
-
-function resolveMediaSource(
-  url: string | null | undefined,
-): { uri: string; headers?: Record<string, string> } | undefined {
-  if (!url) return undefined;
-  const origin = getActiveServerOrigin();
-  const token = getActiveBearerToken();
-  if (/^https?:\/\//i.test(url)) {
-    try {
-      const parsed = new URL(url);
-      if (origin && parsed.origin === origin && parsed.pathname.startsWith("/api/") && token) {
-        return { uri: url, headers: { Authorization: `Bearer ${token}` } };
-      }
-    } catch {
-      return undefined;
-    }
-    return { uri: url };
-  }
-  if (!origin) return undefined;
-  const path = url.startsWith("/") ? url : `/${url}`;
-  const uri = `${origin}${path}`;
-  if (path.startsWith("/api/") && token) {
-    return { uri, headers: { Authorization: `Bearer ${token}` } };
-  }
-  return { uri };
 }
 
 function formatListTime(iso: string, now: Date): string {
@@ -202,7 +176,7 @@ export default function ConversationsScreen() {
                 source={avatarSource}
                 style={styles.avatarImg}
                 contentFit="cover"
-                cachePolicy={avatarSource.headers ? "none" : "memory-disk"}
+                cachePolicy={mediaCachePolicy(avatarSource)}
               />
             ) : (
               <Text style={[styles.avatarFallback, { color: fg }]}>

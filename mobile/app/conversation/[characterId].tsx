@@ -1,6 +1,7 @@
 import {
   ApiError,
   createConversation,
+  deleteConversation,
   getAccount,
   listCharacters,
   listConversations,
@@ -9,6 +10,7 @@ import {
   type Account,
   type CallEvent,
   type Character,
+  type ListedConversation,
   type Look,
   type Segment,
 } from "@/lib/api";
@@ -28,7 +30,8 @@ import {
   type Call,
   type CallHandlers,
 } from "@mobile/adapters/call.native";
-import { getActiveBearerToken, getActiveServerOrigin } from "@mobile/runtime/storage";
+import { mediaCachePolicy, resolveMediaSource } from "@mobile/runtime/mediaSource";
+import { getAppMode } from "@mobile/runtime/storage";
 import { Image } from "expo-image";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
@@ -37,13 +40,16 @@ import {
   ChevronDown,
   ChevronRight,
   Gift,
+  History,
   Keyboard,
   MessageCircleOff,
   Mic,
   MicOff,
   Phone,
   PhoneOff,
+  Plus,
   Send,
+  Trash2,
   Volume1,
   Volume2,
   X,
@@ -51,6 +57,7 @@ import {
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   KeyboardAvoidingView,
   Modal,
@@ -74,30 +81,15 @@ function safeScale(hex: string) {
   }
 }
 
-function resolveMediaSource(
-  url: string | null | undefined,
-): { uri: string; headers?: Record<string, string> } | undefined {
-  if (!url) return undefined;
-  const origin = getActiveServerOrigin();
-  const token = getActiveBearerToken();
-  if (/^https?:\/\//i.test(url)) {
-    try {
-      const parsed = new URL(url);
-      if (origin && parsed.origin === origin && parsed.pathname.startsWith("/api/") && token) {
-        return { uri: url, headers: { Authorization: `Bearer ${token}` } };
-      }
-    } catch {
-      return undefined;
-    }
-    return { uri: url };
-  }
-  if (!origin) return undefined;
-  const path = url.startsWith("/") ? url : `/${url}`;
-  const uri = `${origin}${path}`;
-  if (path.startsWith("/api/") && token) {
-    return { uri, headers: { Authorization: `Bearer ${token}` } };
-  }
-  return { uri };
+function formatConversationDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${yyyy}/${mm}/${dd} ${hh}:${min}`;
 }
 
 function formatBubbleTime(iso: string): string {
@@ -127,7 +119,14 @@ export default function ConversationScreen() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [lookingUp, setLookingUp] = useState<Look[] | null>(null);
-  const [turnError, setTurnError] = useState<string | null>(null);
+  const [turnError, setTurnError] = useState<{ message: string; isOwnKey: boolean } | null>(null);
+
+  // Conversation switcher / history modal state
+  const [conversations, setConversations] = useState<ListedConversation[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   // Voice call state
   const [callPhase, setCallPhase] = useState<CallPhase>("idle");
@@ -155,6 +154,9 @@ export default function ConversationScreen() {
   const callSegmentsRef = useRef<Segment[]>([]);
   const activeSegmentIdxRef = useRef<number>(0);
   const currentLineRef = useRef<Segment | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const turnAbortRef = useRef<AbortController | null>(null);
 
   const bg = isDark ? "#0a0a0a" : "#ffffff";
   const fg = isDark ? "#fafafa" : "#0a0a0a";
@@ -172,6 +174,7 @@ export default function ConversationScreen() {
   );
 
   const openOrCreateConversation = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     if (!characterId) {
       setLoadError("缺少角色参数");
       setLoading(false);
@@ -185,6 +188,7 @@ export default function ConversationScreen() {
         listCharacters(),
         listConversations(characterId),
       ]);
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       const found = chars.find((c) => c.id === characterId) ?? null;
       if (!found) {
         setLoadError("未找到该角色");
@@ -192,20 +196,34 @@ export default function ConversationScreen() {
       }
       setAccount(acc);
       setCharacter(found);
+      setConversations(convs);
 
       let activeConvId = convs[0]?.id ?? null;
       if (!activeConvId) {
         const created = await createConversation(characterId);
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         activeConvId = created.id;
+        setConversations([
+          {
+            ...created,
+            title: null,
+            last_message: null,
+            ended: false,
+          },
+        ]);
       }
       setConversationId(activeConvId);
 
       const messages = await listMessages(activeConvId);
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       dispatchLog({ type: "loaded", messages });
     } catch (e) {
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setLoadError(e instanceof Error ? e.message : "无法打开对话");
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [characterId]);
 
@@ -221,9 +239,14 @@ export default function ConversationScreen() {
     return () => clearInterval(timer);
   }, [callPhase]);
 
-  // Ensure call leaves cleanly when screen unmounts
+  // Ensure in-flight text turns and active calls tear down cleanly when screen unmounts
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      turnAbortRef.current?.abort();
+      turnAbortRef.current = null;
       attemptIdRef.current += 1;
       const active = callRef.current;
       callRef.current = null;
@@ -259,6 +282,10 @@ export default function ConversationScreen() {
     const text = draft.trim();
     if (!text || !conversationId || !account || sending || isConversationEnded) return;
 
+    const controller = new AbortController();
+    turnAbortRef.current?.abort();
+    turnAbortRef.current = controller;
+
     setDraft("");
     setTurnError(null);
     setLookingUp(null);
@@ -268,8 +295,10 @@ export default function ConversationScreen() {
 
     let done = false;
     let failureMsg: string | null = null;
+    let isOwnKeyError = false;
     try {
-      for await (const event of sendTurn(conversationId, text, account.id)) {
+      for await (const event of sendTurn(conversationId, text, account.id, controller.signal)) {
+        if (controller.signal.aborted || !mountedRef.current) break;
         if (event.type === "looking-up") {
           setLookingUp(event.what);
           continue;
@@ -299,27 +328,153 @@ export default function ConversationScreen() {
           setLookingUp(null);
           dispatchLog(event);
           failureMsg = event.message;
+          if (event.code === "own_key") {
+            isOwnKeyError = true;
+          }
         }
       }
-      if (!done && !failureMsg) {
+      if (!controller.signal.aborted && !done && !failureMsg) {
         failureMsg = "回复中断了，请再试一次";
       }
     } catch (e) {
-      if (e instanceof ApiError) {
+      if (controller.signal.aborted) {
+        // User navigated away or cancelled the in-flight turn; do not surface as an error.
+      } else if (e instanceof ApiError) {
         failureMsg = e.message;
+        isOwnKeyError = e.code === "own_key";
       } else {
         failureMsg = e instanceof Error ? e.message : "发送失败，请重试";
       }
     } finally {
-      if (failureMsg) {
-        dispatchLog({ type: "interrupted" });
-        setDraft(text);
-        setTurnError(failureMsg);
+      if (turnAbortRef.current === controller) {
+        turnAbortRef.current = null;
       }
-      setLookingUp(null);
-      setSending(false);
+      if (mountedRef.current) {
+        if (failureMsg && !controller.signal.aborted) {
+          dispatchLog({ type: "interrupted" });
+          setDraft(text);
+          setTurnError({ message: failureMsg, isOwnKey: isOwnKeyError });
+        }
+        setLookingUp(null);
+        setSending(false);
+      }
     }
   }, [account, conversationId, draft, isConversationEnded, scrollToBottom, sending]);
+
+  const refreshConversationList = useCallback(async () => {
+    if (!characterId) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const list = await listConversations(characterId);
+      setConversations(list);
+    } catch (e) {
+      setHistoryError(e instanceof Error ? e.message : "加载对话列表失败");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [characterId]);
+
+  const handleOpenHistory = useCallback(() => {
+    setHistoryOpen(true);
+    void refreshConversationList();
+  }, [refreshConversationList]);
+
+  const handleSelectConversation = useCallback(
+    async (convId: string) => {
+      if (historyBusy || sending) return;
+      if (convId === conversationId) {
+        setHistoryOpen(false);
+        return;
+      }
+      setHistoryBusy(true);
+      setHistoryError(null);
+      try {
+        const messages = await listMessages(convId);
+        setConversationId(convId);
+        setTurnError(null);
+        setLookingUp(null);
+        dispatchLog({ type: "loaded", messages });
+        setHistoryOpen(false);
+      } catch (e) {
+        setHistoryError(e instanceof Error ? e.message : "切换对话失败");
+      } finally {
+        setHistoryBusy(false);
+      }
+    },
+    [conversationId, historyBusy, sending],
+  );
+
+  const handleCreateNewConversation = useCallback(async () => {
+    if (!characterId || historyBusy || sending) return;
+    setHistoryBusy(true);
+    setHistoryError(null);
+    try {
+      const created = await createConversation(characterId);
+      setConversationId(created.id);
+      setTurnError(null);
+      setLookingUp(null);
+      dispatchLog({ type: "loaded", messages: [] });
+      const updated = await listConversations(characterId).catch(() => [
+        {
+          ...created,
+          title: null,
+          last_message: null,
+          ended: false,
+        },
+        ...conversations,
+      ]);
+      setConversations(updated);
+      setHistoryOpen(false);
+    } catch (e) {
+      setHistoryError(e instanceof Error ? e.message : "新建对话失败");
+    } finally {
+      setHistoryBusy(false);
+    }
+  }, [characterId, conversations, historyBusy, sending]);
+
+  const confirmDeleteConversation = useCallback(
+    (conv: ListedConversation) => {
+      const title = conv.title?.trim() || "未命名对话";
+      Alert.alert("删除历史对话", `确定删除「${title}」吗？删除后无法恢复。`, [
+        { text: "取消", style: "cancel" },
+        {
+          text: "删除",
+          style: "destructive",
+          onPress: () => {
+            void (async () => {
+              if (!characterId || historyBusy) return;
+              setHistoryBusy(true);
+              setHistoryError(null);
+              try {
+                await deleteConversation(conv.id);
+                const nextList = await listConversations(characterId);
+                setConversations(nextList);
+                if (conv.id === conversationId) {
+                  let fallbackId = nextList[0]?.id ?? null;
+                  if (!fallbackId) {
+                    const created = await createConversation(characterId);
+                    fallbackId = created.id;
+                    setConversations([
+                      { ...created, title: null, last_message: null, ended: false },
+                    ]);
+                  }
+                  setConversationId(fallbackId);
+                  const messages = await listMessages(fallbackId);
+                  dispatchLog({ type: "loaded", messages });
+                }
+              } catch (e) {
+                setHistoryError(e instanceof Error ? e.message : "删除历史对话失败");
+              } finally {
+                setHistoryBusy(false);
+              }
+            })();
+          },
+        },
+      ]);
+    },
+    [characterId, conversationId, historyBusy],
+  );
 
   const updateCurrentLine = useCallback((next: Segment | null, pushPrevious: boolean) => {
     if (pushPrevious && currentLineRef.current && (currentLineRef.current.ja || currentLineRef.current.zh)) {
@@ -446,6 +601,18 @@ export default function ConversationScreen() {
   );
 
   const handleStartCall = useCallback(async () => {
+    if (getAppMode() === "local") {
+      Alert.alert(
+        "实时语音通话暂未开放",
+        "纯本地实时语音通话将在 v0.2-C 推出。如需现在体验实时语音通话，可在设置中连接自托管服务器。",
+        [
+          { text: "知道了", style: "cancel" },
+          { text: "前往设置", onPress: () => router.push("/(tabs)/settings") },
+        ],
+      );
+      return;
+    }
+
     if (!conversationId || !account || sending || isConversationEnded) return;
     if (callPhase === "dialing" || callPhase === "connected") {
       setCallExpanded(true);
@@ -516,6 +683,7 @@ export default function ConversationScreen() {
     finishCallWithEnd,
     handleCallEvent,
     isConversationEnded,
+    router,
     sending,
   ]);
 
@@ -675,7 +843,7 @@ export default function ConversationScreen() {
                     source={avatarSource}
                     style={styles.bubbleAvatarImg}
                     contentFit="cover"
-                    cachePolicy={avatarSource.headers ? "none" : "memory-disk"}
+                    cachePolicy={mediaCachePolicy(avatarSource)}
                   />
                 ) : (
                   <Text style={[styles.bubbleAvatarFallback, { color: fg }]}>
@@ -809,14 +977,32 @@ export default function ConversationScreen() {
           </Text>
 
           <Pressable
+            onPress={handleOpenHistory}
+            disabled={sending}
+            accessibilityRole="button"
+            accessibilityLabel="对话列表与新建对话"
+            style={({ pressed }) => [
+              styles.iconBtn,
+              { opacity: sending ? 0.35 : pressed ? 0.6 : 1 },
+            ]}
+          >
+            <History size={21} color={fg} />
+          </Pressable>
+
+          <Pressable
             onPress={() => void handleStartCall()}
-            disabled={sending || isConversationEnded}
+            disabled={getAppMode() === "remote" && (sending || isConversationEnded)}
             accessibilityRole="button"
             accessibilityLabel={liveCall ? "回到通话" : `给${character.name}打电话`}
             style={({ pressed }) => [
               styles.iconBtn,
               {
-                opacity: sending || isConversationEnded ? 0.35 : pressed ? 0.6 : 1,
+                opacity:
+                  getAppMode() === "remote" && (sending || isConversationEnded)
+                    ? 0.35
+                    : pressed
+                      ? 0.6
+                      : 1,
               },
             ]}
           >
@@ -871,8 +1057,26 @@ export default function ConversationScreen() {
               { backgroundColor: bg, borderTopColor: border },
             ]}
           >
-            <Text style={[styles.turnErrorText, { color: hangUpRed }]}>{turnError}</Text>
-            <Pressable onPress={() => setTurnError(null)} hitSlop={8}>
+            <Text style={[styles.turnErrorText, { color: hangUpRed }]}>{turnError.message}</Text>
+            {turnError.isOwnKey ? (
+              <Pressable
+                onPress={() => router.push("/(tabs)/settings")}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.checkKeyBtn,
+                  { borderColor: border, backgroundColor: pressed ? muted : bg },
+                ]}
+              >
+                <Text style={[styles.checkKeyText, { color: fg }]}>检查密钥</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              onPress={() => setTurnError(null)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="关闭错误提示"
+              style={styles.closeErrorBtn}
+            >
               <X size={16} color={mutedFg} />
             </Pressable>
           </View>
@@ -955,7 +1159,7 @@ export default function ConversationScreen() {
               source={bgSource}
               style={StyleSheet.absoluteFill}
               contentFit="cover"
-              cachePolicy={bgSource.headers ? "none" : "memory-disk"}
+              cachePolicy={mediaCachePolicy(bgSource)}
             />
           ) : avatarSource ? (
             <Image
@@ -963,7 +1167,7 @@ export default function ConversationScreen() {
               style={StyleSheet.absoluteFill}
               contentFit="cover"
               blurRadius={32}
-              cachePolicy={avatarSource.headers ? "none" : "memory-disk"}
+              cachePolicy={mediaCachePolicy(avatarSource)}
             />
           ) : null}
 
@@ -1025,7 +1229,7 @@ export default function ConversationScreen() {
                       source={avatarSource}
                       style={styles.callAvatarImg}
                       contentFit="cover"
-                      cachePolicy={avatarSource.headers ? "none" : "memory-disk"}
+                      cachePolicy={mediaCachePolicy(avatarSource)}
                     />
                   ) : (
                     <Text style={styles.callAvatarFallback}>
@@ -1233,6 +1437,142 @@ export default function ConversationScreen() {
                 </View>
               )}
             </KeyboardAvoidingView>
+          </SafeAreaView>
+        </View>
+      </Modal>
+
+      {/* Conversation list & new conversation modal */}
+      <Modal
+        visible={historyOpen}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setHistoryOpen(false)}
+      >
+        <View style={styles.historyBackdrop}>
+          <Pressable
+            style={styles.historyBackdropDismiss}
+            onPress={() => setHistoryOpen(false)}
+          />
+          <SafeAreaView
+            edges={["bottom"]}
+            style={[styles.historySheet, { backgroundColor: bg, borderTopColor: border }]}
+          >
+            <View style={[styles.historyHeader, { borderBottomColor: border }]}>
+              <Text style={[styles.historyTitle, { color: fg }]}>
+                {character.name} 的对话
+              </Text>
+              <Pressable
+                onPress={() => setHistoryOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="关闭对话列表"
+                style={styles.iconBtn}
+              >
+                <X size={20} color={fg} />
+              </Pressable>
+            </View>
+
+            <View style={styles.historyToolbar}>
+              <Pressable
+                disabled={historyBusy || sending}
+                onPress={() => void handleCreateNewConversation()}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.newConvBtn,
+                  {
+                    backgroundColor: fg,
+                    opacity: historyBusy || sending ? 0.5 : pressed ? 0.85 : 1,
+                  },
+                ]}
+              >
+                {historyBusy ? (
+                  <ActivityIndicator size="small" color={bg} />
+                ) : (
+                  <>
+                    <Plus size={16} color={bg} />
+                    <Text style={[styles.newConvBtnText, { color: bg }]}>开启新对话</Text>
+                  </>
+                )}
+              </Pressable>
+            </View>
+
+            {historyError ? (
+              <Text style={[styles.historyErrorText, { color: hangUpRed }]}>{historyError}</Text>
+            ) : null}
+
+            {historyLoading && conversations.length === 0 ? (
+              <View style={styles.historyCenter}>
+                <ActivityIndicator size="small" color={fg} />
+              </View>
+            ) : (
+              <FlatList
+                data={conversations}
+                keyExtractor={(item) => item.id}
+                contentContainerStyle={styles.historyListContent}
+                ListEmptyComponent={
+                  <View style={styles.historyCenter}>
+                    <Text style={[styles.historyEmptyText, { color: mutedFg }]}>
+                      暂无历史对话
+                    </Text>
+                  </View>
+                }
+                renderItem={({ item, index }) => {
+                  const isCurrent = item.id === conversationId;
+                  const canDelete = index > 0;
+                  const displayTitle = item.title?.trim() || "未命名对话";
+                  const dateLabel = formatConversationDate(item.created_at);
+                  return (
+                    <View
+                      style={[
+                        styles.historyRow,
+                        {
+                          backgroundColor: isCurrent ? muted : bg,
+                          borderColor: border,
+                        },
+                      ]}
+                    >
+                      <Pressable
+                        disabled={historyBusy}
+                        onPress={() => void handleSelectConversation(item.id)}
+                        style={styles.historyRowMain}
+                      >
+                        <View style={styles.historyRowTop}>
+                          <Text
+                            style={[styles.historyRowTitle, { color: fg }]}
+                            numberOfLines={1}
+                          >
+                            {displayTitle}
+                          </Text>
+                          {isCurrent ? (
+                            <View style={[styles.currentBadge, { borderColor: border, backgroundColor: bg }]}>
+                              <Text style={[styles.currentBadgeText, { color: fg }]}>当前</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text style={[styles.historyRowMeta, { color: mutedFg }]} numberOfLines={1}>
+                          {dateLabel}
+                          {item.ended ? " · 已结束" : ""}
+                        </Text>
+                      </Pressable>
+
+                      {canDelete ? (
+                        <Pressable
+                          disabled={historyBusy}
+                          onPress={() => confirmDeleteConversation(item)}
+                          accessibilityRole="button"
+                          accessibilityLabel={`删除历史对话 ${displayTitle}`}
+                          style={({ pressed }) => [
+                            styles.historyDeleteBtn,
+                            { opacity: historyBusy ? 0.4 : pressed ? 0.6 : 1 },
+                          ]}
+                        >
+                          <Trash2 size={17} color={hangUpRed} />
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  );
+                }}
+              />
+            )}
           </SafeAreaView>
         </View>
       </Modal>
@@ -1476,6 +1816,131 @@ const styles = StyleSheet.create({
   turnErrorText: {
     flex: 1,
     fontSize: 13,
+  },
+  checkKeyBtn: {
+    minHeight: 36,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  checkKeyText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  closeErrorBtn: {
+    width: 32,
+    height: 32,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  historyBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.45)",
+    justifyContent: "flex-end",
+  },
+  historyBackdropDismiss: {
+    flex: 1,
+  },
+  historySheet: {
+    maxHeight: "76%",
+    borderTopLeftRadius: 18,
+    borderTopRightRadius: 18,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  historyHeader: {
+    height: 54,
+    paddingLeft: 18,
+    paddingRight: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  historyTitle: {
+    fontSize: 16,
+    fontWeight: "600",
+  },
+  historyToolbar: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 8,
+  },
+  newConvBtn: {
+    height: 44,
+    borderRadius: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  newConvBtnText: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  historyErrorText: {
+    paddingHorizontal: 16,
+    paddingBottom: 8,
+    fontSize: 12,
+  },
+  historyListContent: {
+    paddingHorizontal: 16,
+    paddingTop: 4,
+    paddingBottom: 20,
+    gap: 8,
+  },
+  historyCenter: {
+    paddingVertical: 32,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  historyEmptyText: {
+    fontSize: 13,
+  },
+  historyRow: {
+    minHeight: 58,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingLeft: 14,
+    paddingRight: 6,
+  },
+  historyRowMain: {
+    flex: 1,
+    paddingVertical: 10,
+    gap: 4,
+  },
+  historyRowTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  historyRowTitle: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: "500",
+  },
+  currentBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  currentBadgeText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  historyRowMeta: {
+    fontSize: 11,
+    fontVariant: ["tabular-nums"],
+  },
+  historyDeleteBtn: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
   },
   composerWrap: {
     borderTopWidth: StyleSheet.hairlineWidth,
