@@ -360,6 +360,25 @@ export class LocalStore {
         this.db.run("DELETE FROM achievement_stages");
         this.db.run("DELETE FROM cycle_records");
         this.db.run("DELETE FROM local_call_log");
+        this.db.run("DELETE FROM schedule_placements");
+        this.db.run("DELETE FROM schedule_weeks");
+        this.db.run("DELETE FROM reach_outs");
+        this.db.run("DELETE FROM reach_out_schedules");
+        this.db.run("DELETE FROM memory_vectors");
+        this.db.run("DELETE FROM memories");
+        this.db.run("DELETE FROM affinity_hurts");
+        const ftsTable = this.db.get<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'",
+        );
+        if (ftsTable) {
+          try {
+            this.db.transaction(() => {
+              this.db.run("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')");
+            });
+          } catch {
+            // Safely ignore if FTS5 is unavailable or table is inaccessible.
+          }
+        }
         this.db.run("DELETE FROM local_preferences");
         this.db.run(
           "INSERT INTO local_preferences (key, value) VALUES ('cycles_enabled', '1')",

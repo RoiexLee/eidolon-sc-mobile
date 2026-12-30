@@ -5,6 +5,9 @@ import type { CallEvent } from "@/lib/api";
 import type { CallPreferences } from "@/lib/callPreferences";
 import type { LocalOwnKeys } from "@/lib/localOwnKeys";
 import type { ReadAloudState, Said } from "@/lib/readAloud";
+import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
+
+export type { LocalEnhancementKeys };
 
 export type RuntimeModeKind = "local" | "remote";
 
@@ -77,6 +80,10 @@ export type WebToNativeMessage =
       type: "ownKeys.sync";
       userId: string;
       ownKeys: LocalOwnKeys;
+    }
+  | {
+      type: "enhancementKeys.sync";
+      keys: LocalEnhancementKeys;
     }
   | {
       type: "runtime.getMode";

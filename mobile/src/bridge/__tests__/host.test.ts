@@ -29,6 +29,7 @@ vi.mock("@mobile/runtime/storage", () => ({
   getAppMode: vi.fn(() => "local"),
   getActiveServerOrigin: vi.fn(() => null),
   setActiveServerOrigin: vi.fn(),
+  setLocalEnhancementKeys: vi.fn(),
   syncWebOwnKeysToNativeStorage: vi.fn(),
 }));
 vi.mock("@mobile/bridge/assetResolver", () => ({
@@ -665,5 +666,38 @@ describe("NativeBridgeHost", () => {
 
     host.dispose();
     expect(disposeReadAloud).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards enhancementKeys.sync messages to setLocalEnhancementKeys", async () => {
+    const sent: NativeToWebMessage[] = [];
+    const setEnhancementKeys = vi.fn();
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      setLocalEnhancementKeys: setEnhancementKeys,
+    });
+
+    const payload = {
+      judge: {
+        provider: "cloudflare" as const,
+        apiKey: "cf-token",
+        accountId: "acc-1",
+        model: "@cf/meta/llama-3.1-8b-instruct",
+      },
+      embedding: {
+        provider: "gemini" as const,
+        apiKey: "gm-token",
+        model: "gemini-embedding-2",
+        dimensions: 1536,
+      },
+    };
+
+    host.handleMessage({ type: "enhancementKeys.sync", keys: payload });
+    await flushMicrotasks();
+
+    expect(setEnhancementKeys).toHaveBeenCalledTimes(1);
+    expect(setEnhancementKeys).toHaveBeenCalledWith(payload);
+
+    host.dispose();
   });
 });

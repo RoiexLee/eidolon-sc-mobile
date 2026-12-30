@@ -52,20 +52,26 @@ vi.mock("react-native-mmkv", () => ({
 }));
 
 import { localOwnKeys } from "@/lib/localOwnKeys";
+import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import type { LocalLlmSettings } from "@mobile/engine/llm/types";
 import {
   bootstrapMobileStorage,
+  clearLocalEnhancementKeys,
   clearLocalLlmSettings,
+  createLocalEnhancementKeysStore,
   createLocalLlmStore,
   createScopedLocalStorage,
   getAppMode,
   getBootState,
+  getLocalEnhancementKeys,
   getLocalLlmSettings,
   hasLocalLlmKey,
+  LOCAL_ENHANCEMENT_KEYS_VAULT_KEY,
   LOCAL_SCOPE_ID,
   LOCAL_USER_ID,
   saveLocalLlmSettings,
   setAppMode,
+  setLocalEnhancementKeys,
   StorageNotReadyError,
   syncWebOwnKeysToNativeStorage,
   syncWebOwnKeysToVault,
@@ -564,5 +570,88 @@ describe("bootstrapMobileStorage & dual-mode lifecycle", () => {
 
     // Throws StorageNotReadyError when vault is null.
     expect(() => syncWebOwnKeysToVault(null, {})).toThrow(StorageNotReadyError);
+  });
+
+  it("persists LocalEnhancementKeys in dedicated encrypted Vault key isolated from ownKeys and localStorage clears", async () => {
+    await bootstrapMobileStorage();
+
+    // Empty before configuration
+    expect(getLocalEnhancementKeys()).toEqual({});
+
+    const sampleKeys: LocalEnhancementKeys = {
+      judge: {
+        provider: "bailian",
+        apiKey: "sk-judge-secret",
+        workspaceId: "ws-123",
+        region: "singapore",
+        model: "qwen3-max",
+      },
+      embedding: {
+        provider: "siliconflow",
+        apiKey: "sk-embed-secret",
+        model: "Qwen/Qwen3-Embedding-0.6B",
+        dimensions: 1024,
+      },
+      rerank: {
+        provider: "siliconflow",
+        reuseEmbeddingKey: true,
+        model: "Qwen/Qwen3-Reranker-0.6B",
+      },
+    };
+
+    setLocalEnhancementKeys(sampleKeys);
+    expect(getLocalEnhancementKeys()).toEqual(sampleKeys);
+
+    // Stored strictly in encrypted Vault under dedicated key, never in plain MMKV
+    const vaultMap = mockState.mmkvStores.get("eidolon-own-keys");
+    expect(vaultMap?.has(LOCAL_ENHANCEMENT_KEYS_VAULT_KEY)).toBe(true);
+    const plainValues = Array.from(mockState.mmkvStores.get("eidolon-prefs")?.values() ?? []);
+    expect(
+      plainValues.some((v) => v.includes("sk-judge-secret") || v.includes("sk-embed-secret")),
+    ).toBe(false);
+
+    // Save ownKeys, then clear ownKeys & clear localStorage -> enhancement keys remain untouched
+    saveLocalLlmSettings({
+      chat: {
+        providerId: "deepseek",
+        protocol: "openai",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "sk-chat-only",
+        model: "deepseek-chat",
+      },
+    });
+    clearLocalLlmSettings();
+    await syncWebOwnKeysToNativeStorage({});
+    globalThis.localStorage.clear();
+    expect(getLocalEnhancementKeys()).toEqual(sampleKeys);
+
+    // Conversely, clearing enhancement keys must not disturb ownKeys
+    saveLocalLlmSettings({
+      chat: {
+        providerId: "deepseek",
+        protocol: "openai",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "sk-chat-kept",
+        model: "deepseek-chat",
+      },
+    });
+    clearLocalEnhancementKeys();
+    expect(getLocalEnhancementKeys()).toEqual({});
+    expect(getLocalLlmSettings()?.chat.apiKey).toBe("sk-chat-kept");
+
+    // Setting an empty object removes the key cleanly
+    setLocalEnhancementKeys({
+      judge: { provider: "gemini", apiKey: "sk-gem", model: "gemini-2.5-flash" },
+    });
+    expect(getLocalEnhancementKeys().judge?.provider).toBe("gemini");
+    setLocalEnhancementKeys({});
+    expect(getLocalEnhancementKeys()).toEqual({});
+    expect(vaultMap?.has(LOCAL_ENHANCEMENT_KEYS_VAULT_KEY)).toBe(false);
+
+    // Pure store throws StorageNotReadyError when vault is null
+    const unready = createLocalEnhancementKeysStore(() => null);
+    expect(unready.get()).toEqual({});
+    expect(() => unready.set(sampleKeys)).toThrow(StorageNotReadyError);
+    expect(() => unready.clear()).toThrow(StorageNotReadyError);
   });
 });

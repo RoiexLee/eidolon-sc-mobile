@@ -2,7 +2,8 @@
 
 import type { SqlDatabase } from "./types";
 
-export const APP_SCHEMA_VERSION = 2;
+export const APP_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = APP_SCHEMA_VERSION;
 
 export class SchemaVersionTooNewError extends Error {
   readonly currentVersion: number;
@@ -158,6 +159,92 @@ CREATE INDEX IF NOT EXISTS idx_local_call_log_char_created
   ON local_call_log(character_id, created_at);
 `;
 
+const SCHEMA_V3_SQL = `
+CREATE TABLE IF NOT EXISTS schedule_weeks (
+  week_id TEXT PRIMARY KEY,
+  published_at TEXT NOT NULL,
+  jobs_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedule_placements (
+  week_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  day INTEGER NOT NULL,
+  slot INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  rewarded INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (week_id, job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_placements_week
+  ON schedule_placements (week_id, day, slot);
+
+CREATE TABLE IF NOT EXISTS reach_outs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL,
+  character_id TEXT NOT NULL,
+  ja TEXT NOT NULL,
+  zh TEXT NOT NULL,
+  segments_json TEXT NOT NULL,
+  raw_content TEXT,
+  seen INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reach_outs_conv_time
+  ON reach_outs (conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_reach_outs_char_time
+  ON reach_outs (character_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_reach_outs_seen
+  ON reach_outs (conversation_id, seen);
+
+CREATE TABLE IF NOT EXISTS reach_out_schedules (
+  character_id TEXT PRIMARY KEY,
+  contact_at TEXT NOT NULL,
+  due_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_character_id TEXT NOT NULL,
+  conversation_id TEXT,
+  text TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  superseded_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_memories_active
+  ON memories (superseded_by, created_at);
+
+CREATE TABLE IF NOT EXISTS memory_vectors (
+  memory_id INTEGER PRIMARY KEY,
+  model TEXT NOT NULL,
+  embedding BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS affinity_hurts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL,
+  character_id TEXT NOT NULL,
+  hurt REAL NOT NULL,
+  out_of_line INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_affinity_hurts_conv
+  ON affinity_hurts (conversation_id, id DESC);
+`;
+
+function migrateToV3(db: SqlDatabase): void {
+  db.transaction(() => {
+    db.exec(SCHEMA_V3_SQL);
+    try {
+      db.transaction(() => {
+        db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(tokens, content='')");
+      });
+    } catch {
+      // 环境无 FTS5 时静默忽略，检索层自动降级
+    }
+    db.exec("PRAGMA user_version = 3;");
+  });
+}
+
 function ensureMessageAffinityColumn(db: SqlDatabase): void {
   const cols = db.all<{ name: string }>("PRAGMA table_info(messages)");
   if (!cols.some((c) => c.name === "affinity_json")) {
@@ -195,5 +282,11 @@ export function migrateUserDatabase(db: SqlDatabase): void {
       );
       db.exec("PRAGMA user_version = 2;");
     });
+    currentVersion = 2;
+  }
+
+  if (currentVersion < 3) {
+    migrateToV3(db);
+    currentVersion = 3;
   }
 }

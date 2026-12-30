@@ -469,41 +469,58 @@ export async function startLocalCall(
           if (!store.isClosed) {
             try {
               const turnNow = new Date();
-              const outcome = await store.enqueueWrite(() =>
-                store.getDatabase().transaction(() => {
-                  const db = store.getDatabase();
-                  const { change, status } = applyTurnAffinityInTx(
-                    db,
-                    character.id,
-                    turnNow,
-                  );
-                  if (change) {
-                    db.run(`UPDATE messages SET affinity_json = ? WHERE id = ?`, [
-                      JSON.stringify(change),
-                      event.message.id,
-                    ]);
-                  }
-                  const rewarded = recordAchievementProgressInTx(db, {
-                    characterId: character.id,
-                    now: turnNow,
-                    turns: 1,
-                    tier: status.tier,
-                  });
-                  return { change, status, rewarded };
-                }),
-              );
-              doneEvent = {
-                ...event,
-                message: {
-                  ...event.message,
-                  affinity: outcome.change,
-                },
-                affinity: {
-                  tier: outcome.status.tier,
-                  cooldown_until: outcome.status.cooldown_until,
-                },
-                rewarded: outcome.rewarded,
-              };
+              if (event.affinity !== null) {
+                const rewarded = await store.enqueueWrite(() =>
+                  store.getDatabase().transaction(() =>
+                    recordAchievementProgressInTx(store.getDatabase(), {
+                      characterId: character.id,
+                      now: turnNow,
+                      turns: 1,
+                      tier: event.affinity!.tier,
+                    }),
+                  ),
+                );
+                doneEvent = {
+                  ...event,
+                  rewarded,
+                };
+              } else {
+                const outcome = await store.enqueueWrite(() =>
+                  store.getDatabase().transaction(() => {
+                    const db = store.getDatabase();
+                    const { change, status } = applyTurnAffinityInTx(
+                      db,
+                      character.id,
+                      turnNow,
+                    );
+                    if (change) {
+                      db.run(`UPDATE messages SET affinity_json = ? WHERE id = ?`, [
+                        JSON.stringify(change),
+                        event.message.id,
+                      ]);
+                    }
+                    const rewarded = recordAchievementProgressInTx(db, {
+                      characterId: character.id,
+                      now: turnNow,
+                      turns: 1,
+                      tier: status.tier,
+                    });
+                    return { change, status, rewarded };
+                  }),
+                );
+                doneEvent = {
+                  ...event,
+                  message: {
+                    ...event.message,
+                    affinity: outcome.change,
+                  },
+                  affinity: {
+                    tier: outcome.status.tier,
+                    cooldown_until: outcome.status.cooldown_until,
+                  },
+                  rewarded: outcome.rewarded,
+                };
+              }
             } catch {
               // Gameplay progression must never break delivery of a completed call turn.
             }

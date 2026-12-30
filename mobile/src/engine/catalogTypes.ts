@@ -112,10 +112,24 @@ export interface BundledGift {
   image_uri: string | null;
 }
 
+export type BundledJobCategory = "practice" | "appearance" | "business" | "private";
+export type BundledJobSlot = "morning" | "afternoon" | "evening";
+
+export interface BundledJob {
+  id: string;
+  name: string;
+  note: string;
+  category: BundledJobCategory;
+  length: 1 | 2 | 3;
+  slots: BundledJobSlot[] | null;
+  places: string[] | null;
+}
+
 export interface PublicCatalog {
   generated_at: string;
   characters: BundledCharacter[];
   world: BundledWorld;
   readings: ReadingEntry[];
   gifts?: BundledGift[];
+  jobs: BundledJob[];
 }

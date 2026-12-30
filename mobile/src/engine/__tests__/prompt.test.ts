@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProducerProfile } from "@/lib/api";
+import { getBundledJob, listBundledJobs } from "../catalog";
 import type { BundledCharacter, BundledWorld, PublicCatalog } from "../catalogTypes";
 import { buildSystemPrompt } from "../prompt/builder";
 import {
@@ -104,6 +105,7 @@ describe("catalog", () => {
       characters: [stubChar],
       world: stubWorld,
       readings: [],
+      jobs: [],
     };
 
     setPublicCatalogForTest(stubCatalog);
@@ -113,6 +115,33 @@ describe("catalog", () => {
     expect(mapped.unit_reading).toBeNull();
     expect(mapped.unit_order).toBeNull();
     expect(mapped.greeting).toBeNull();
+  });
+
+  it("exposes validated bundled jobs via listBundledJobs and getBundledJob", () => {
+    const jobs = listBundledJobs();
+    expect(jobs.length).toBeGreaterThanOrEqual(40);
+
+    const morningRun = getBundledJob("morning-run");
+    expect(morningRun).toEqual({
+      id: "morning-run",
+      name: "晨跑",
+      note: "沿着河边慢跑一圈，顺便练呼吸。",
+      category: "practice",
+      length: 1,
+      slots: ["morning"],
+      places: ["park"],
+    });
+
+    const camp = getBundledJob("training-camp");
+    expect(camp).toMatchObject({
+      id: "training-camp",
+      category: "practice",
+      length: 3,
+      slots: null,
+      places: null,
+    });
+
+    expect(getBundledJob("nonexistent-job")).toBeUndefined();
   });
 });
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ConversationEvent, Message, ProducerProfile } from "@/lib/api";
 import {
   APP_SCHEMA_VERSION,
+  CURRENT_SCHEMA_VERSION,
   migrateUserDatabase,
   SchemaVersionTooNewError,
 } from "../db/migrations";
@@ -97,9 +98,12 @@ describe("openNodeSqlite & migrations", () => {
     }
   });
 
-  it("migrates fresh database to v1 idempotently and rejects schemas newer than APP_SCHEMA_VERSION", () => {
+  it("migrates fresh database to latest schema idempotently and rejects newer versions", () => {
     const db = openNodeSqlite(":memory:");
     try {
+      expect(CURRENT_SCHEMA_VERSION).toBe(3);
+      expect(APP_SCHEMA_VERSION).toBe(3);
+
       migrateUserDatabase(db);
       const versionRow = db.get<{ user_version: number }>("PRAGMA user_version");
       expect(versionRow?.user_version).toBe(APP_SCHEMA_VERSION);
@@ -109,12 +113,19 @@ describe("openNodeSqlite & migrations", () => {
 
       const tables = db
         .all<{ name: string }>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+          `SELECT name FROM sqlite_master
+           WHERE type = 'table'
+             AND name NOT LIKE 'sqlite_%'
+             AND name NOT LIKE 'memories_fts_%'
+           ORDER BY name`,
         )
         .map((r) => r.name);
-      expect(tables).toEqual([
+
+      const nonFtsTables = tables.filter((name) => name !== "memories_fts");
+      expect(nonFtsTables).toEqual([
         "achievement_progress",
         "achievement_stages",
+        "affinity_hurts",
         "character_affinity",
         "conversation_events",
         "conversations",
@@ -126,13 +137,235 @@ describe("openNodeSqlite & migrations", () => {
         "local_call_log",
         "local_preferences",
         "local_usage_ledger",
+        "memories",
+        "memory_vectors",
         "messages",
         "producer_profiles",
+        "reach_out_schedules",
+        "reach_outs",
+        "schedule_placements",
+        "schedule_weeks",
       ]);
 
       // Reject newer schema version
       db.exec(`PRAGMA user_version = ${APP_SCHEMA_VERSION + 1};`);
       expect(() => migrateUserDatabase(db)).toThrow(SchemaVersionTooNewError);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("upgrades an existing v2 database losslessly to v3 and creates all new tables & indexes", () => {
+    const db = openNodeSqlite(":memory:");
+    try {
+      // Simulate an existing v2 user database with data across v1 and v2 tables.
+      db.exec(`
+        CREATE TABLE producer_profiles (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          form_of_address TEXT,
+          gender TEXT,
+          timezone TEXT,
+          birthday_month INTEGER,
+          birthday_day INTEGER,
+          city_json TEXT,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE conversations (
+          id TEXT PRIMARY KEY,
+          character_id TEXT NOT NULL,
+          title TEXT,
+          ended INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          role TEXT NOT NULL CHECK (role IN ('user', 'character')),
+          text TEXT,
+          ja TEXT,
+          zh TEXT,
+          segments_json TEXT NOT NULL DEFAULT '[]',
+          raw_content TEXT,
+          affinity_json TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE conversation_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE local_activity (
+          day TEXT PRIMARY KEY,
+          turns INTEGER NOT NULL DEFAULT 0,
+          characters_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE TABLE local_usage_ledger (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          conversation_id TEXT,
+          character_id TEXT,
+          provider_id TEXT NOT NULL,
+          model TEXT NOT NULL,
+          purpose TEXT NOT NULL,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE local_preferences (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE character_affinity (
+          character_id TEXT PRIMARY KEY,
+          score REAL NOT NULL DEFAULT 0,
+          cooldown_until TEXT,
+          gained_today REAL NOT NULL DEFAULT 0,
+          gained_on TEXT,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE gift_wallet (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          draws INTEGER NOT NULL DEFAULT 3,
+          reset_cards INTEGER NOT NULL DEFAULT 0,
+          last_daily_day TEXT,
+          rewarded_at TEXT
+        );
+        CREATE TABLE gift_inventory (
+          gift_id TEXT PRIMARY KEY,
+          count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE gift_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          character_id TEXT NOT NULL,
+          gift_id TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE achievement_progress (
+          achievement TEXT NOT NULL,
+          character_id TEXT NOT NULL,
+          count REAL NOT NULL DEFAULT 0,
+          last_day TEXT,
+          PRIMARY KEY (achievement, character_id)
+        );
+        CREATE TABLE achievement_stages (
+          achievement TEXT NOT NULL,
+          character_id TEXT NOT NULL,
+          stage INTEGER NOT NULL,
+          unlocked_at TEXT NOT NULL,
+          PRIMARY KEY (achievement, character_id, stage)
+        );
+        CREATE TABLE cycle_records (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          character_id TEXT NOT NULL,
+          first_day TEXT NOT NULL,
+          days INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE local_call_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          character_id TEXT NOT NULL,
+          seconds INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        PRAGMA user_version = 2;
+      `);
+
+      db.run(
+        `INSERT INTO conversations (id, character_id, title, ended, created_at, updated_at)
+         VALUES ('conv-v2', 'mano', '旧对话', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+      );
+      db.run(
+        `INSERT INTO messages (conversation_id, role, text, segments_json, created_at)
+         VALUES ('conv-v2', 'user', '保留这条记录', '[]', '2026-12-01T00:01:00.000Z')`,
+      );
+      db.run(
+        `INSERT INTO character_affinity (character_id, score, updated_at)
+         VALUES ('mano', 42.5, '2026-12-01T00:01:00.000Z')`,
+      );
+      db.run(`INSERT INTO local_preferences (key, value) VALUES ('cycles_enabled', '0')`);
+
+      migrateUserDatabase(db);
+      expect(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(3);
+
+      // Idempotent re-run
+      migrateUserDatabase(db);
+
+      // All v2 rows preserved untouched
+      expect(
+        db.get<{ text: string }>("SELECT text FROM messages WHERE conversation_id = 'conv-v2'")?.text,
+      ).toBe("保留这条记录");
+      expect(
+        db.get<{ score: number }>("SELECT score FROM character_affinity WHERE character_id = 'mano'")
+          ?.score,
+      ).toBe(42.5);
+      expect(
+        db.get<{ value: string }>("SELECT value FROM local_preferences WHERE key = 'cycles_enabled'")
+          ?.value,
+      ).toBe("0");
+
+      // All v3 tables & indexes exist and accept inserts
+      const indexes = db
+        .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .map((r) => r.name);
+      for (const expectedIndex of [
+        "idx_schedule_placements_week",
+        "idx_reach_outs_conv_time",
+        "idx_reach_outs_char_time",
+        "idx_reach_outs_seen",
+        "idx_memories_active",
+        "idx_affinity_hurts_conv",
+      ]) {
+        expect(indexes).toContain(expectedIndex);
+      }
+
+      db.run(
+        `INSERT INTO schedule_weeks (week_id, published_at, jobs_json)
+         VALUES ('2026-12-28', '2026-12-28T00:00:00Z', '[]')`,
+      );
+      db.run(
+        `INSERT INTO schedule_placements (week_id, job_id, day, slot, created_at)
+         VALUES ('2026-12-28', 'vocal-lesson', 0, 0, '2026-12-28T01:00:00Z')`,
+      );
+      db.run(
+        `INSERT INTO reach_outs (conversation_id, character_id, ja, zh, segments_json, created_at)
+         VALUES ('conv-v2', 'mano', 'こんにちは', '你好', '[]', '2026-12-28T02:00:00Z')`,
+      );
+      db.run(
+        `INSERT INTO reach_out_schedules (character_id, contact_at, due_at)
+         VALUES ('mano', '2026-12-28T02:00:00Z', '2026-12-29T02:00:00Z')`,
+      );
+      const memRes = db.run(
+        `INSERT INTO memories (source_character_id, conversation_id, text, created_at)
+         VALUES ('mano', 'conv-v2', '喜欢公园里的鸽子', '2026-12-28T03:00:00Z')`,
+      );
+      db.run(
+        `INSERT INTO memory_vectors (memory_id, model, embedding)
+         VALUES (?, 'Qwen/Qwen3-Embedding-0.6B', ?)`,
+        [memRes.lastInsertRowid, new Uint8Array([1, 2, 3, 4])],
+      );
+      db.run(
+        `INSERT INTO affinity_hurts (conversation_id, character_id, hurt, out_of_line, created_at)
+         VALUES ('conv-v2', 'mano', 2.5, 1, '2026-12-28T04:00:00Z')`,
+      );
+
+      // If FTS5 is available in this SQLite build, verify memories_fts works end-to-end.
+      const hasFts = db.get<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'",
+      );
+      if (hasFts) {
+        db.run("INSERT INTO memories_fts (rowid, tokens) VALUES (?, ?)", [
+          memRes.lastInsertRowid,
+          "喜欢 欢公 公园",
+        ]);
+        const hits = db.all<{ rowid: number }>(
+          "SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?",
+          ["公园"],
+        );
+        expect(hits.map((h) => Number(h.rowid))).toEqual([memRes.lastInsertRowid]);
+      }
     } finally {
       db.close();
     }
@@ -405,6 +638,121 @@ describe("LocalStore", () => {
       );
       expect(activity?.turns).toBe(2);
       expect(JSON.parse(activity?.characters_json ?? "[]")).toEqual(["mano", "hiori"]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("wipes all v1/v2/v3 tables and memories_fts cleanly in resetAllUserData()", async () => {
+    const db = openNodeSqlite(":memory:");
+    const store = new LocalStore(db);
+    try {
+      await store.saveProfile({
+        form_of_address: "制作人",
+        gender: "male",
+        timezone: "Asia/Shanghai",
+        birthday: { month: 5, day: 1 },
+        city: null,
+      });
+      const conv = await store.createConversation("mano");
+      await store.appendUserMessage(conv.id, "你好");
+      await store.recordCallSession("mano", 45);
+      await store.setLocalPref("cycles_enabled", "0");
+
+      db.run(
+        `INSERT INTO character_affinity (character_id, score, updated_at)
+         VALUES ('mano', 15, '2026-12-30T00:00:00Z')`,
+      );
+      db.run(
+        `INSERT INTO schedule_weeks (week_id, published_at, jobs_json)
+         VALUES ('2026-12-28', '2026-12-28T00:00:00Z', '[{"id":"vocal-lesson"}]')`,
+      );
+      db.run(
+        `INSERT INTO schedule_placements (week_id, job_id, day, slot, created_at, rewarded)
+         VALUES ('2026-12-28', 'vocal-lesson', 1, 0, '2026-12-28T01:00:00Z', 1)`,
+      );
+      db.run(
+        `INSERT INTO reach_outs (conversation_id, character_id, ja, zh, segments_json, seen, created_at)
+         VALUES (?, 'mano', 'おはよう', '早安', '[]', 0, '2026-12-30T01:00:00Z')`,
+        [conv.id],
+      );
+      db.run(
+        `INSERT INTO reach_out_schedules (character_id, contact_at, due_at)
+         VALUES ('mano', '2026-12-30T01:00:00Z', '2026-12-31T01:00:00Z')`,
+      );
+      const mem = db.run(
+        `INSERT INTO memories (source_character_id, conversation_id, text, created_at)
+         VALUES ('mano', ?, '制作人喜欢喝黑咖啡', '2026-12-30T02:00:00Z')`,
+        [conv.id],
+      );
+      db.run(
+        `INSERT INTO memory_vectors (memory_id, model, embedding)
+         VALUES (?, 'Qwen/Qwen3-Embedding-0.6B', ?)`,
+        [mem.lastInsertRowid, new Uint8Array([0, 0, 128, 63])],
+      );
+      db.run(
+        `INSERT INTO affinity_hurts (conversation_id, character_id, hurt, out_of_line, created_at)
+         VALUES (?, 'mano', 1.5, 0, '2026-12-30T03:00:00Z')`,
+        [conv.id],
+      );
+
+      const hasFts = Boolean(
+        db.get<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'",
+        ),
+      );
+      if (hasFts) {
+        db.run("INSERT INTO memories_fts (rowid, tokens) VALUES (?, ?)", [
+          mem.lastInsertRowid,
+          "黑咖 咖啡",
+        ]);
+      }
+
+      await store.resetAllUserData();
+
+      const tablesToVerifyEmpty = [
+        "producer_profiles",
+        "conversations",
+        "messages",
+        "conversation_events",
+        "local_activity",
+        "local_usage_ledger",
+        "character_affinity",
+        "gift_wallet",
+        "gift_inventory",
+        "gift_history",
+        "achievement_progress",
+        "achievement_stages",
+        "cycle_records",
+        "local_call_log",
+        "schedule_weeks",
+        "schedule_placements",
+        "reach_outs",
+        "reach_out_schedules",
+        "memories",
+        "memory_vectors",
+        "affinity_hurts",
+      ];
+      for (const table of tablesToVerifyEmpty) {
+        const row = db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM ${table}`);
+        expect(row?.cnt, `expected ${table} to be empty after resetAllUserData`).toBe(0);
+      }
+
+      if (hasFts) {
+        const hits = db.all<{ rowid: number }>(
+          "SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?",
+          ["咖啡"],
+        );
+        expect(hits).toEqual([]);
+      }
+
+      // Default preferences restored
+      expect(store.getLocalPref("cycles_enabled")).toBe("1");
+      expect(store.getLocalPref("first_seen_at")).toBeTruthy();
+
+      // Also succeeds cleanly if memories_fts does not exist (e.g. SQLite built without FTS5)
+      db.exec("DROP TABLE IF EXISTS memories_fts;");
+      await expect(store.resetAllUserData()).resolves.toBeUndefined();
     } finally {
       await store.close();
     }

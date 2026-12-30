@@ -9,7 +9,9 @@ import type {
   Birthday,
   City,
   Gender,
+  LastMessage,
   ProducerProfile,
+  Recorded,
   SignInOptions,
   TurnEvent,
 } from "@/lib/api";
@@ -21,20 +23,69 @@ import {
   localOwnKeys,
   type FishAudioModel,
   type LLMProtocol,
+  type LocalOwnKeys,
 } from "@/lib/localOwnKeys";
 import {
   REASONING_EFFORTS,
   type EffortHint,
   type ReasoningEffort as FrontendReasoningEffort,
 } from "@/lib/reasoningEffort";
+import type { Placement } from "@/lib/schedule";
+import type { StatusService } from "@/lib/serviceStatus";
 import { STATS_RANGES, type StatsRange } from "@/lib/stats";
-import { voicedText } from "@mobile/engine/conversation/deliveryCues";
+import { stripDeliveryCues, voicedText } from "@mobile/engine/conversation/deliveryCues";
 import {
   LocalConversationEngine,
   MAX_INPUT_LENGTH,
 } from "@mobile/engine/conversation/engine";
 import { ReplyStreamParser } from "@mobile/engine/conversation/replyFormat";
 import type { LocalStore } from "@mobile/engine/db/store";
+import {
+  DEFAULT_GEMINI_EMBEDDING_MODEL,
+  DEFAULT_SILICONFLOW_EMBEDDING_BASE_URL,
+  DEFAULT_SILICONFLOW_EMBEDDING_MODEL,
+  EmbeddingError,
+  embeddingModelKey,
+  hasUsableEmbeddingConfig,
+  testEmbeddingConnection,
+} from "@mobile/engine/enhancement/embedding";
+import {
+  CloudflareJudgeRefusedError,
+  DEFAULT_BAILIAN_JUDGE_MODEL,
+  DEFAULT_BAILIAN_JUDGE_REGION,
+  DEFAULT_CLOUDFLARE_JUDGE_MODEL,
+  DEFAULT_GEMINI_JUDGE_MODEL,
+  DEFAULT_JEV_BASE_URL,
+  DEFAULT_JEV_MODEL,
+  JudgeError,
+  JudgeRefusedError,
+  testJudgeConnection,
+} from "@mobile/engine/enhancement/judge";
+import {
+  clearAllMemories,
+  deleteMemory,
+  listMemories,
+  reembedAllMemories,
+} from "@mobile/engine/enhancement/memory";
+import {
+  DEFAULT_RERANK_MODEL,
+  DEFAULT_SILICONFLOW_RERANK_BASE_URL,
+  hasUsableRerankConfig,
+  RerankError,
+  resolveRerankApiKey,
+  testRerankConnection,
+} from "@mobile/engine/enhancement/rerank";
+import {
+  EMBEDDING_PROVIDERS,
+  JUDGE_BAILIAN_REGIONS,
+  JUDGE_OPENAI_PROTOCOLS,
+  JUDGE_PROVIDERS,
+  RERANK_PROVIDERS,
+  type LocalEmbeddingConfig,
+  type LocalEnhancementKeys,
+  type LocalJudgeConfig,
+  type LocalRerankConfig,
+} from "@mobile/engine/enhancement/types";
 import {
   getHerAchievements,
   recordAchievementProgressInTx,
@@ -72,6 +123,7 @@ import {
   findProviderPreset,
   findProviderPresetByBaseUrl,
   LLM_PROVIDER_PRESETS,
+  normalizeLlmBaseUrl,
 } from "@mobile/engine/llm/presets";
 import {
   LlmClientError,
@@ -87,15 +139,37 @@ import {
   toApiCharacter,
 } from "@mobile/engine/prompt/catalog";
 import { japanHolidayName } from "@mobile/engine/prompt/holidays";
+import { effectiveTimeZone } from "@mobile/engine/prompt/producer";
 import {
   nearestCityOpenMeteo,
   searchCitiesOpenMeteo,
 } from "@mobile/engine/prompt/weather";
 import {
+  getLatestReachOutForConversation,
+  getReachOutById,
+  hasUnseenReachOut,
+  isReachOutsEnabled,
+  listReachOutsForConversation,
+  markConversationReachOutsSeen,
+  maybeTriggerLocalReachOut,
+  setReachOutsEnabled,
+  toApiReachOut,
+} from "@mobile/engine/reachOuts/reachOuts";
+import {
   LOCAL_SSE_STREAM,
   type LocalSsePayload,
   type LocalTransportResponse,
 } from "@mobile/engine/router/sseSymbol";
+import {
+  getOpenSchedule,
+  getPastScheduleWeeks,
+  saveWeekPlacements,
+  ScheduleHttpError,
+} from "@mobile/engine/schedule/schedule";
+import {
+  createServiceStatusTracker,
+  type ServiceStatusTracker,
+} from "@mobile/engine/serviceStatus";
 import { checkFishAudioKey, synthesizeFishTts } from "@mobile/engine/voice/fishTts";
 import { checkBailianSttKey, checkSonioxSttKey } from "@mobile/engine/voice/sttClient";
 
@@ -130,6 +204,11 @@ export interface LocalRouterOptions {
   store: LocalStore;
   engine: LocalConversationEngine;
   getSettings: () => LocalLlmSettings | null;
+  statusTracker?: ServiceStatusTracker;
+  getEnhancementKeys?: () => LocalEnhancementKeys | null;
+  setEnhancementKeys?: (keys: LocalEnhancementKeys) => Promise<void> | void;
+  /** Optional provider for local own keys (tts/stt) when `localStorage` is unavailable (Node/dev/tests). */
+  getOwnKeys?: () => LocalOwnKeys | null;
   registerAbort?: (controller: AbortController) => () => void;
   fetchImpl?: typeof fetch;
   webSocketImpl?: typeof WebSocket;
@@ -689,22 +768,39 @@ function normalizeFishModel(raw: unknown): FishAudioModel | null {
   return null;
 }
 
-function readSavedTtsKey(): { apiKey: string; model: FishAudioModel } | null {
+function readSavedOwnKeys(
+  getOwnKeys?: () => LocalOwnKeys | null,
+): LocalOwnKeys | null {
+  if (getOwnKeys) {
+    try {
+      const provided = getOwnKeys();
+      if (provided) return provided;
+    } catch {
+      // Fall through to localStorage lookup.
+    }
+  }
   try {
     if (typeof localStorage === "undefined") return null;
-    const saved = localOwnKeys("local").tts;
-    if (!saved?.api_key?.trim()) return null;
-    return {
-      apiKey: saved.api_key.trim(),
-      model: saved.model ?? DEFAULT_FISH_AUDIO_MODEL,
-    };
+    return localOwnKeys("local");
   } catch {
     return null;
   }
 }
 
+function readSavedTtsKey(
+  getOwnKeys?: () => LocalOwnKeys | null,
+): { apiKey: string; model: FishAudioModel } | null {
+  const saved = readSavedOwnKeys(getOwnKeys)?.tts;
+  if (!saved?.api_key?.trim()) return null;
+  return {
+    apiKey: saved.api_key.trim(),
+    model: saved.model ?? DEFAULT_FISH_AUDIO_MODEL,
+  };
+}
+
 function extractTtsCredentials(
   body: Record<string, unknown>,
+  getOwnKeys?: () => LocalOwnKeys | null,
 ): { apiKey: string; model: FishAudioModel } | null {
   const ownKeys =
     body.own_keys && typeof body.own_keys === "object" && !Array.isArray(body.own_keys)
@@ -720,7 +816,410 @@ function extractTtsCredentials(
     return { apiKey: bodyTts.api_key.trim(), model };
   }
 
-  return readSavedTtsKey();
+  return readSavedTtsKey(getOwnKeys);
+}
+
+function compareIsoTimestamps(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+    return ta - tb;
+  }
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function hasUsableLlmEndpoint(
+  config: LlmEndpointConfig | null | undefined,
+): config is LlmEndpointConfig {
+  return Boolean(
+    config &&
+      config.apiKey.trim().length > 0 &&
+      config.baseUrl.trim().length > 0 &&
+      config.model.trim().length > 0,
+  );
+}
+
+function isOneOf<T extends string>(value: unknown, known: readonly T[]): value is T {
+  return typeof value === "string" && (known as readonly string[]).includes(value);
+}
+
+function trimString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function pickField(rec: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (rec[key] !== undefined && rec[key] !== null) {
+      return rec[key];
+    }
+  }
+  return undefined;
+}
+
+function parseJudgeCheckBody(
+  body: Record<string, unknown>,
+):
+  | { ok: true; config: LocalJudgeConfig; normalizedBaseUrl?: string }
+  | { ok: false; detail: string } {
+  const providerRaw = body.provider;
+  if (!isOneOf(providerRaw, JUDGE_PROVIDERS)) {
+    return { ok: false, detail: "不支持的判断模型服务商" };
+  }
+  const apiKey = trimString(pickField(body, "api_key", "apiKey"));
+  if (!apiKey) {
+    return { ok: false, detail: "请填写判断模型 API Key" };
+  }
+
+  const rawBaseUrl = trimString(pickField(body, "base_url", "baseUrl"));
+  let normalizedBaseUrl: string | undefined;
+  if (rawBaseUrl) {
+    const checked = normalizeLlmBaseUrl(rawBaseUrl);
+    if (!checked.ok) {
+      return { ok: false, detail: `判断模型接口地址无效：${checked.reason}` };
+    }
+    normalizedBaseUrl = checked.url;
+  }
+
+  const rawModel = trimString(body.model);
+  const accountId = trimString(pickField(body, "account_id", "accountId"));
+  const workspaceId = trimString(pickField(body, "workspace_id", "workspaceId"));
+  const rawRegion = body.region;
+  const rawProtocol = body.protocol;
+
+  switch (providerRaw) {
+    case "jev": {
+      const base = normalizedBaseUrl ?? DEFAULT_JEV_BASE_URL;
+      return {
+        ok: true,
+        config: {
+          provider: "jev",
+          apiKey,
+          baseUrl: base,
+          model: rawModel || DEFAULT_JEV_MODEL,
+        },
+        normalizedBaseUrl: base,
+      };
+    }
+    case "cloudflare": {
+      if (!accountId) {
+        return { ok: false, detail: "请填写 Cloudflare 账号 ID" };
+      }
+      return {
+        ok: true,
+        config: {
+          provider: "cloudflare",
+          apiKey,
+          accountId,
+          model: rawModel || DEFAULT_CLOUDFLARE_JUDGE_MODEL,
+        },
+      };
+    }
+    case "bailian": {
+      if (!workspaceId && !normalizedBaseUrl) {
+        return { ok: false, detail: "请填写阿里云百炼业务空间 ID" };
+      }
+      let region = DEFAULT_BAILIAN_JUDGE_REGION;
+      if (rawRegion !== undefined && rawRegion !== null && rawRegion !== "") {
+        if (!isOneOf(rawRegion, JUDGE_BAILIAN_REGIONS)) {
+          return { ok: false, detail: `不支持的阿里云百炼地域：${String(rawRegion)}` };
+        }
+        region = rawRegion;
+      }
+      return {
+        ok: true,
+        config: {
+          provider: "bailian",
+          apiKey,
+          ...(workspaceId ? { workspaceId } : {}),
+          ...(normalizedBaseUrl ? { baseUrl: normalizedBaseUrl } : {}),
+          region,
+          model: rawModel || DEFAULT_BAILIAN_JUDGE_MODEL,
+        },
+        ...(normalizedBaseUrl ? { normalizedBaseUrl } : {}),
+      };
+    }
+    case "gemini": {
+      return {
+        ok: true,
+        config: {
+          provider: "gemini",
+          apiKey,
+          ...(normalizedBaseUrl ? { baseUrl: normalizedBaseUrl } : {}),
+          model: rawModel || DEFAULT_GEMINI_JUDGE_MODEL,
+        },
+        ...(normalizedBaseUrl ? { normalizedBaseUrl } : {}),
+      };
+    }
+    case "openai-compat": {
+      if (!normalizedBaseUrl) {
+        return { ok: false, detail: "请填写判断模型接口地址" };
+      }
+      if (!rawModel) {
+        return { ok: false, detail: "请填写判断模型名称" };
+      }
+      let protocol: "chat-completions" | "anthropic" = "chat-completions";
+      if (rawProtocol !== undefined && rawProtocol !== null && rawProtocol !== "") {
+        if (!isOneOf(rawProtocol, JUDGE_OPENAI_PROTOCOLS)) {
+          return { ok: false, detail: `不支持的判断模型接口协议：${String(rawProtocol)}` };
+        }
+        protocol = rawProtocol;
+      }
+      return {
+        ok: true,
+        config: {
+          provider: "openai-compat",
+          apiKey,
+          baseUrl: normalizedBaseUrl,
+          model: rawModel,
+          protocol,
+        },
+        normalizedBaseUrl,
+      };
+    }
+  }
+}
+
+function parseEmbeddingCheckBody(
+  body: Record<string, unknown>,
+):
+  | { ok: true; config: LocalEmbeddingConfig; normalizedBaseUrl?: string }
+  | { ok: false; detail: string } {
+  const providerRaw = body.provider;
+  if (!isOneOf(providerRaw, EMBEDDING_PROVIDERS)) {
+    return { ok: false, detail: "不支持的向量化服务商" };
+  }
+  const apiKey = trimString(pickField(body, "api_key", "apiKey"));
+  if (!apiKey) {
+    return { ok: false, detail: "请填写向量化服务 API Key" };
+  }
+
+  const rawBaseUrl = trimString(pickField(body, "base_url", "baseUrl"));
+  let normalizedBaseUrl: string | undefined;
+  if (rawBaseUrl) {
+    const checked = normalizeLlmBaseUrl(rawBaseUrl);
+    if (!checked.ok) {
+      return { ok: false, detail: `向量化接口地址无效：${checked.reason}` };
+    }
+    normalizedBaseUrl = checked.url;
+  }
+
+  let dimensions: number | undefined;
+  if (body.dimensions !== undefined && body.dimensions !== null && body.dimensions !== "") {
+    const dim = Number(body.dimensions);
+    if (!Number.isInteger(dim) || dim <= 0) {
+      return { ok: false, detail: "向量维度必须是正整数" };
+    }
+    dimensions = dim;
+  }
+
+  const rawModel = trimString(body.model);
+  if (providerRaw === "siliconflow") {
+    const base = normalizedBaseUrl ?? DEFAULT_SILICONFLOW_EMBEDDING_BASE_URL;
+    return {
+      ok: true,
+      config: {
+        provider: "siliconflow",
+        apiKey,
+        baseUrl: base,
+        model: rawModel || DEFAULT_SILICONFLOW_EMBEDDING_MODEL,
+        ...(dimensions !== undefined ? { dimensions } : {}),
+      },
+      normalizedBaseUrl: base,
+    };
+  }
+  if (providerRaw === "gemini") {
+    return {
+      ok: true,
+      config: {
+        provider: "gemini",
+        apiKey,
+        ...(normalizedBaseUrl ? { baseUrl: normalizedBaseUrl } : {}),
+        model: rawModel || DEFAULT_GEMINI_EMBEDDING_MODEL,
+        ...(dimensions !== undefined ? { dimensions } : {}),
+      },
+      ...(normalizedBaseUrl ? { normalizedBaseUrl } : {}),
+    };
+  }
+  if (!normalizedBaseUrl) {
+    return { ok: false, detail: "请填写向量化接口地址" };
+  }
+  if (!rawModel) {
+    return { ok: false, detail: "请填写向量化模型名称" };
+  }
+  return {
+    ok: true,
+    config: {
+      provider: "openai-compat",
+      apiKey,
+      baseUrl: normalizedBaseUrl,
+      model: rawModel,
+      ...(dimensions !== undefined ? { dimensions } : {}),
+    },
+    normalizedBaseUrl,
+  };
+}
+
+function parseRerankCheckBody(
+  body: Record<string, unknown>,
+  storedEmbeddingApiKey?: string | null,
+):
+  | {
+      ok: true;
+      config: LocalRerankConfig;
+      embeddingFallbackKey: string | null;
+      normalizedBaseUrl?: string;
+    }
+  | { ok: false; detail: string } {
+  const providerRaw = body.provider;
+  if (!isOneOf(providerRaw, RERANK_PROVIDERS)) {
+    return { ok: false, detail: "不支持的重排服务商" };
+  }
+
+  const reuseRaw = pickField(body, "reuse_embedding_key", "reuseEmbeddingKey");
+  const reuseEmbeddingKey = reuseRaw === true;
+  const ownApiKey = trimString(pickField(body, "api_key", "apiKey"));
+  const bodyEmbeddingKey = trimString(
+    pickField(body, "embedding_api_key", "embeddingApiKey"),
+  );
+  const embeddingFallbackKey =
+    bodyEmbeddingKey || storedEmbeddingApiKey?.trim() || null;
+
+  const rawBaseUrl = trimString(pickField(body, "base_url", "baseUrl"));
+  let normalizedBaseUrl: string | undefined;
+  if (rawBaseUrl) {
+    const checked = normalizeLlmBaseUrl(rawBaseUrl);
+    if (!checked.ok) {
+      return { ok: false, detail: `重排接口地址无效：${checked.reason}` };
+    }
+    normalizedBaseUrl = checked.url;
+  }
+
+  const rawModel = trimString(body.model);
+  if (providerRaw === "openai-compat") {
+    if (!normalizedBaseUrl) {
+      return { ok: false, detail: "请填写重排接口地址" };
+    }
+    if (!rawModel) {
+      return { ok: false, detail: "请填写重排模型名称" };
+    }
+  }
+
+  const base =
+    providerRaw === "siliconflow"
+      ? (normalizedBaseUrl ?? DEFAULT_SILICONFLOW_RERANK_BASE_URL)
+      : normalizedBaseUrl;
+  const model =
+    rawModel || (providerRaw === "siliconflow" ? DEFAULT_RERANK_MODEL : "");
+
+  const config: LocalRerankConfig = {
+    provider: providerRaw,
+    ...(ownApiKey ? { apiKey: ownApiKey } : {}),
+    reuseEmbeddingKey,
+    ...(base ? { baseUrl: base } : {}),
+    model,
+  };
+
+  if (!resolveRerankApiKey(config, embeddingFallbackKey)) {
+    return { ok: false, detail: "请填写重排服务 API Key，或先配置硅基流动检索密钥" };
+  }
+
+  return {
+    ok: true,
+    config,
+    embeddingFallbackKey,
+    ...(base ? { normalizedBaseUrl: base } : {}),
+  };
+}
+
+function sanitizeIncomingEnhancementKeys(body: Record<string, unknown>): LocalEnhancementKeys {
+  const out: LocalEnhancementKeys = {};
+  if (body.judge && typeof body.judge === "object" && !Array.isArray(body.judge)) {
+    const parsed = parseJudgeCheckBody(body.judge as Record<string, unknown>);
+    if (parsed.ok) out.judge = parsed.config;
+  }
+  if (
+    body.embedding &&
+    typeof body.embedding === "object" &&
+    !Array.isArray(body.embedding)
+  ) {
+    const parsed = parseEmbeddingCheckBody(body.embedding as Record<string, unknown>);
+    if (parsed.ok) out.embedding = parsed.config;
+  }
+  if (body.rerank && typeof body.rerank === "object" && !Array.isArray(body.rerank)) {
+    const rec = body.rerank as Record<string, unknown>;
+    const providerRaw = rec.provider;
+    if (isOneOf(providerRaw, RERANK_PROVIDERS)) {
+      const model = trimString(rec.model);
+      const reuseEmbeddingKey =
+        pickField(rec, "reuse_embedding_key", "reuseEmbeddingKey") === true;
+      const apiKey = trimString(pickField(rec, "api_key", "apiKey"));
+      const rawBaseUrl = trimString(pickField(rec, "base_url", "baseUrl"));
+      const checkedBase = rawBaseUrl ? normalizeLlmBaseUrl(rawBaseUrl) : null;
+      const baseUrl = checkedBase?.ok ? checkedBase.url : undefined;
+      if (model && (apiKey || reuseEmbeddingKey)) {
+        out.rerank = {
+          provider: providerRaw,
+          model,
+          ...(apiKey ? { apiKey } : {}),
+          ...(typeof pickField(rec, "reuse_embedding_key", "reuseEmbeddingKey") === "boolean"
+            ? { reuseEmbeddingKey }
+            : {}),
+          ...(baseUrl ? { baseUrl } : {}),
+        };
+      }
+    }
+  }
+  return out;
+}
+
+function mapJudgeErrorStatus(err: unknown): number {
+  if (err instanceof JudgeRefusedError || err instanceof CloudflareJudgeRefusedError) {
+    if (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404) {
+      return 422;
+    }
+    if (err.status === 429) return 429;
+    return 502;
+  }
+  if (err instanceof JudgeError) {
+    const msg = err.message;
+    if (
+      msg.includes("无效") ||
+      msg.includes("不对") ||
+      msg.includes("没有这个") ||
+      msg.includes("请填写") ||
+      msg.includes("不支持")
+    ) {
+      return 422;
+    }
+    return 502;
+  }
+  return 502;
+}
+
+function mapEmbeddingErrorStatus(err: unknown): number {
+  if (err instanceof EmbeddingError) {
+    if (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404) {
+      return 422;
+    }
+    if (err.status === 429) return 429;
+    if (!err.transient && !err.status) return 422;
+    return 502;
+  }
+  return 502;
+}
+
+function mapRerankErrorStatus(err: unknown): number {
+  if (err instanceof RerankError) {
+    if (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404) {
+      return 422;
+    }
+    if (err.status === 429) return 429;
+    if (!err.transient && !err.status) return 422;
+    return 502;
+  }
+  return 502;
 }
 
 function extractVoicedJaLines(rawContent: string): string {
@@ -761,21 +1260,38 @@ export class LocalRouter {
   private readonly store: LocalStore;
   private readonly engine: LocalConversationEngine;
   private readonly getSettings: () => LocalLlmSettings | null;
+  private readonly statusTracker: ServiceStatusTracker;
+  private readonly getEnhancementKeys?: () => LocalEnhancementKeys | null;
+  private readonly setEnhancementKeys?: (keys: LocalEnhancementKeys) => Promise<void> | void;
+  private readonly getOwnKeys?: () => LocalOwnKeys | null;
   private readonly registerAbort?: (controller: AbortController) => () => void;
   private readonly fetchImpl?: typeof fetch;
   private readonly webSocketImpl?: typeof WebSocket;
   private readonly now: () => Date;
   private readonly assetUrlMapper: AssetUrlMapper;
+  private readonly activeTurnConversations = new Set<string>();
+  private fallbackEnhancementKeys: LocalEnhancementKeys | null = null;
 
   constructor(opts: LocalRouterOptions) {
     this.store = opts.store;
     this.engine = opts.engine;
     this.getSettings = opts.getSettings;
+    this.statusTracker = opts.statusTracker ?? createServiceStatusTracker();
+    this.getEnhancementKeys = opts.getEnhancementKeys;
+    this.setEnhancementKeys = opts.setEnhancementKeys;
+    this.getOwnKeys = opts.getOwnKeys;
     this.registerAbort = opts.registerAbort;
     this.fetchImpl = opts.fetchImpl;
     this.webSocketImpl = opts.webSocketImpl;
     this.now = opts.now ?? (() => new Date());
     this.assetUrlMapper = opts.assetUrlMapper ?? IDENTITY_ASSET_MAPPER;
+  }
+
+  private readEnhancementKeys(): LocalEnhancementKeys | null {
+    if (this.getEnhancementKeys) {
+      return this.getEnhancementKeys();
+    }
+    return this.fallbackEnhancementKeys;
   }
 
   private buildLocalAccount(): Account {
@@ -785,13 +1301,39 @@ export class LocalRouter {
       sign_in_methods: [],
       is_admin: false,
       exempting_keys: ["llm"],
-      reach_outs: null,
+      reach_outs: isReachOutsEnabled(this.store),
       cycles: isCyclesEnabled(this.store),
       moments: null,
       letters: false,
       sponsor_version: null,
       deployer_tts: false,
     };
+  }
+
+  private getVisibleStatusServices(): StatusService[] {
+    const visible: StatusService[] = ["chat_llm"];
+    const settings = this.getSettings();
+    if (hasUsableLlmEndpoint(settings?.background)) {
+      visible.push("memory_llm");
+    }
+    const ownKeys = readSavedOwnKeys(this.getOwnKeys);
+    if (ownKeys?.tts?.api_key?.trim()) {
+      visible.push("tts");
+    }
+    if (ownKeys?.stt?.api_key?.trim()) {
+      visible.push("stt");
+    }
+    const enh = this.readEnhancementKeys();
+    if (enh?.judge?.apiKey?.trim()) {
+      visible.push("judge");
+    }
+    if (hasUsableEmbeddingConfig(enh?.embedding)) {
+      visible.push("embedding");
+    }
+    if (hasUsableRerankConfig(enh?.rerank, enh?.embedding?.apiKey)) {
+      visible.push("rerank");
+    }
+    return visible;
   }
 
   async handle(path: string, init: RequestInit = {}): Promise<LocalTransportResponse> {
@@ -820,6 +1362,15 @@ export class LocalRouter {
     }
 
     if (pathname === "/api/account/logout-everywhere" && method === "POST") {
+      return noContentResponse();
+    }
+
+    if (pathname === "/api/account/reach-outs" && method === "PUT") {
+      const body = parseBodyRecord(init.body);
+      if (!body || typeof body.on !== "boolean") {
+        return jsonResponse(422, { detail: "请指定搭话开关状态" });
+      }
+      await setReachOutsEnabled(this.store, body.on);
       return noContentResponse();
     }
 
@@ -890,9 +1441,23 @@ export class LocalRouter {
     }
 
     if (pathname === "/api/account/keys/memory-llm/check" && method === "POST") {
-      return jsonResponse(422, {
-        detail: "纯本地模式暂不支持独立记忆模型，记忆与对话标题将复用对话模型。",
-      });
+      return this.handleLlmCheck(init);
+    }
+
+    if (pathname === "/api/account/keys/judge/check" && method === "POST") {
+      return this.handleJudgeCheck(init);
+    }
+
+    if (pathname === "/api/account/keys/embedding/check" && method === "POST") {
+      return this.handleEmbeddingCheck(init);
+    }
+
+    if (pathname === "/api/account/keys/rerank/check" && method === "POST") {
+      return this.handleRerankCheck(init);
+    }
+
+    if (pathname === "/api/local/enhancement-keys" && method === "PUT") {
+      return this.handleSyncEnhancementKeys(init);
     }
 
     if (pathname === "/api/account/keys/llm/models" && method === "POST") {
@@ -1109,9 +1674,9 @@ export class LocalRouter {
       }
     }
 
-    // 6. Conversations, turns & read-aloud
+    // 6. Conversations, turns, reach-outs & read-aloud
     if (pathname === "/api/conversations/latest" && method === "GET") {
-      return jsonResponse(200, this.store.listLatestConversations());
+      return this.handleLatestConversations(deviceTimeZone);
     }
 
     if (pathname === "/api/conversations" && method === "GET") {
@@ -1137,6 +1702,14 @@ export class LocalRouter {
       return jsonResponse(201, created);
     }
 
+    const reachOutReadAloudMatch =
+      /^\/api\/conversations\/([^/]+)\/reach-outs\/([^/]+)\/read-aloud$/.exec(pathname);
+    if (reachOutReadAloudMatch && method === "POST") {
+      const conversationId = safeDecode(reachOutReadAloudMatch[1]);
+      const reachOutIdRaw = safeDecode(reachOutReadAloudMatch[2]);
+      return this.handleReachOutReadAloud(conversationId, reachOutIdRaw, init);
+    }
+
     const readAloudMatch =
       /^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/read-aloud$/.exec(pathname);
     if (readAloudMatch && method === "POST") {
@@ -1151,7 +1724,20 @@ export class LocalRouter {
       if (!this.store.getConversation(conversationId)) {
         return jsonResponse(404, { detail: "对话不存在" });
       }
-      return jsonResponse(200, this.store.listMessages(conversationId));
+      const baseItems = this.store.listMessages(conversationId);
+      const reachOuts = listReachOutsForConversation(this.store, conversationId).map(
+        toApiReachOut,
+      );
+      const merged: Recorded[] =
+        reachOuts.length > 0
+          ? [...baseItems, ...reachOuts].sort((a, b) => {
+              const cmp = compareIsoTimestamps(a.created_at, b.created_at);
+              if (cmp !== 0) return cmp;
+              return a.id - b.id;
+            })
+          : baseItems;
+      await markConversationReachOutsSeen(this.store, conversationId);
+      return jsonResponse(200, merged);
     }
 
     const turnsMatch = /^\/api\/conversations\/([^/]+)\/turns$/.exec(pathname);
@@ -1233,26 +1819,109 @@ export class LocalRouter {
       }
     }
 
-    // 8. Memories (no-op empty storage in standalone local mode)
+    // 8. Memories
     if (pathname === "/api/memories" && method === "GET") {
-      return jsonResponse(200, []);
+      return jsonResponse(200, listMemories(this.store));
     }
     if (pathname === "/api/memories" && method === "DELETE") {
+      await clearAllMemories(this.store);
       return noContentResponse();
     }
-    if (/^\/api\/memories\/[^/]+$/.test(pathname) && method === "DELETE") {
+    const memoryDeleteMatch = /^\/api\/memories\/([^/]+)$/.exec(pathname);
+    if (memoryDeleteMatch && method === "DELETE") {
+      const rawId = safeDecode(memoryDeleteMatch[1]);
+      if (!/^\d+$/.test(rawId)) {
+        return jsonResponse(404, { detail: "没有这条记忆" });
+      }
+      const deleted = await deleteMemory(this.store, Number(rawId));
+      if (!deleted) {
+        return jsonResponse(404, { detail: "没有这条记忆" });
+      }
       return noContentResponse();
     }
 
-    // 9. Graceful empty/disabled states for server-only features so shared UI renders cleanly
+    // 9. Weekly schedule
+    if (pathname === "/api/schedule" && method === "GET") {
+      const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
+      try {
+        return jsonResponse(200, await getOpenSchedule(this.store, tz, this.now()));
+      } catch (err) {
+        if (err instanceof ScheduleHttpError) {
+          return jsonResponse(err.status, { detail: err.message });
+        }
+        throw err;
+      }
+    }
+
+    if (pathname === "/api/schedule/weeks" && method === "GET") {
+      const from = query.get("from")?.trim() ?? "";
+      const to = query.get("to")?.trim() ?? "";
+      if (!from || !to) {
+        return jsonResponse(422, { detail: "缺少 from 或 to 参数" });
+      }
+      const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
+      try {
+        return jsonResponse(
+          200,
+          await getPastScheduleWeeks(this.store, from, to, tz, this.now()),
+        );
+      } catch (err) {
+        if (err instanceof ScheduleHttpError) {
+          return jsonResponse(err.status, { detail: err.message });
+        }
+        throw err;
+      }
+    }
+
+    const scheduleWeekMatch = /^\/api\/schedule\/weeks\/([^/]+)$/.exec(pathname);
+    if (scheduleWeekMatch && method === "POST") {
+      const weekId = safeDecode(scheduleWeekMatch[1]);
+      const body = parseBodyRecord(init.body);
+      if (!body || !Array.isArray(body.placements)) {
+        return jsonResponse(422, { detail: "排班参数格式无效" });
+      }
+      const placements: Placement[] = [];
+      for (const item of body.placements) {
+        if (
+          !item ||
+          typeof item !== "object" ||
+          Array.isArray(item) ||
+          typeof (item as Record<string, unknown>).job_id !== "string" ||
+          typeof (item as Record<string, unknown>).day !== "number" ||
+          typeof (item as Record<string, unknown>).slot !== "number"
+        ) {
+          return jsonResponse(422, { detail: "排班条目格式无效" });
+        }
+        const rec = item as Record<string, unknown>;
+        placements.push({
+          job_id: rec.job_id as string,
+          day: rec.day as number,
+          slot: rec.slot as number,
+        });
+      }
+      const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
+      try {
+        return jsonResponse(
+          200,
+          await saveWeekPlacements(this.store, weekId, placements, tz, this.now()),
+        );
+      } catch (err) {
+        if (err instanceof ScheduleHttpError) {
+          return jsonResponse(err.status, { detail: err.message });
+        }
+        throw err;
+      }
+    }
+
+    // 10. Service status & graceful empty/disabled states for server-only features
     if (pathname === "/api/service-status" && method === "GET") {
-      return jsonResponse(200, { window_minutes: 60, services: [] });
+      return jsonResponse(
+        200,
+        this.statusTracker.snapshot(this.getVisibleStatusServices(), this.now()),
+      );
     }
     if (pathname === "/api/announcements" && method === "GET") {
       return jsonResponse(200, []);
-    }
-    if (pathname === "/api/schedule" && method === "GET") {
-      return jsonResponse(200, { enabled: false });
     }
     if (pathname === "/api/bar" && method === "GET") {
       return jsonResponse(200, { enabled: false });
@@ -1267,7 +1936,7 @@ export class LocalRouter {
       return jsonResponse(409, { detail: "朋友圈在当前模式未开启" });
     }
 
-    // 10. Everything else unsupported in standalone local mode
+    // 11. Everything else unsupported in standalone local mode
     return jsonResponse(404, { detail: UNSUPPORTED_MESSAGE });
   }
 
@@ -1377,18 +2046,46 @@ export class LocalRouter {
     const characterId = conversation.character_id;
     const nowFn = this.now;
     const turnSettings = effectiveSettings;
+    const statusTracker = this.statusTracker;
+    const activeTurnConversations = this.activeTurnConversations;
+    const enhancementProvider =
+      this.getEnhancementKeys || this.fallbackEnhancementKeys
+        ? () => this.readEnhancementKeys()
+        : undefined;
 
     async function* turnStream(): AsyncGenerator<TurnEvent> {
+      activeTurnConversations.add(conversationId);
       try {
         for await (const event of engine.runTurn(conversationId, text, {
           signal: controller.signal,
           timeZone,
           settingsOverride: turnSettings,
+          statusTracker,
+          getEnhancementKeys: enhancementProvider,
         })) {
           if (controller.signal.aborted) break;
           if (event.type === "done" && !store.isClosed) {
             try {
               const turnNow = nowFn();
+              if (event.affinity !== null) {
+                // Affinity (and optional conversation end) was already judged & persisted by engine.
+                const rewarded = await store.enqueueWrite(() =>
+                  store.getDatabase().transaction(() =>
+                    recordAchievementProgressInTx(store.getDatabase(), {
+                      characterId,
+                      now: turnNow,
+                      turns: 1,
+                      tier: event.affinity!.tier,
+                    }),
+                  ),
+                );
+                yield {
+                  ...event,
+                  rewarded,
+                };
+                continue;
+              }
+
               const outcome = await store.enqueueWrite(() =>
                 store.getDatabase().transaction(() => {
                   const db = store.getDatabase();
@@ -1432,6 +2129,7 @@ export class LocalRouter {
           yield event;
         }
       } finally {
+        activeTurnConversations.delete(conversationId);
         abort();
       }
     }
@@ -1440,6 +2138,70 @@ export class LocalRouter {
       stream: turnStream(),
       abort,
     });
+  }
+
+  private handleLatestConversations(deviceTimeZone?: string): LocalTransportResponse {
+    const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
+    const currentSettings = this.getSettings();
+    if (
+      !this.store.isClosed &&
+      isReachOutsEnabled(this.store) &&
+      hasUsableLlmEndpoint(currentSettings?.chat)
+    ) {
+      void maybeTriggerLocalReachOut({
+        store: this.store,
+        settings: currentSettings,
+        timezone: tz,
+        now: this.now(),
+        fetchImpl: this.fetchImpl,
+        recordServiceStatus: (service, ok, at) => this.statusTracker.record(service, ok, at),
+        isBusy: (convId) => this.activeTurnConversations.has(convId),
+      }).catch(() => {});
+    }
+
+    const baseList = this.store.listLatestConversations();
+    const enriched = baseList.map((item) => {
+      const unseen = hasUnseenReachOut(this.store, item.conversation_id);
+      const latestReachOut = getLatestReachOutForConversation(
+        this.store,
+        item.conversation_id,
+      );
+      let lastMessage: LastMessage = item.last_message;
+      if (
+        latestReachOut &&
+        (!lastMessage ||
+          compareIsoTimestamps(latestReachOut.created_at, lastMessage.created_at) >= 0)
+      ) {
+        lastMessage = {
+          role: "character",
+          text: null,
+          ja: stripDeliveryCues(latestReachOut.ja),
+          zh: stripDeliveryCues(latestReachOut.zh),
+          created_at: latestReachOut.created_at,
+          reach_out: true,
+        };
+      }
+      const activityAt = lastMessage?.created_at ?? item.created_at;
+      return {
+        latest: {
+          ...item,
+          last_message: lastMessage,
+          unseen_reach_out: unseen,
+        },
+        activityAt,
+      };
+    });
+
+    enriched.sort((a, b) => {
+      const cmp = compareIsoTimestamps(b.activityAt, a.activityAt);
+      if (cmp !== 0) return cmp;
+      return compareIsoTimestamps(b.latest.created_at, a.latest.created_at);
+    });
+
+    return jsonResponse(
+      200,
+      enriched.map((entry) => entry.latest),
+    );
   }
 
   private async handleReadAloud(
@@ -1459,13 +2221,51 @@ export class LocalRouter {
       return jsonResponse(404, { detail: "没有这句话" });
     }
 
-    const character = getBundledCharacter(found.characterId);
-    if (!character || !character.voice_id.trim()) {
+    return this.synthesizeReadAloud(found.characterId, found.rawContent, init);
+  }
+
+  private async handleReachOutReadAloud(
+    conversationId: string,
+    reachOutIdRaw: string,
+    init: RequestInit,
+  ): Promise<LocalTransportResponse> {
+    if (!this.store.getConversation(conversationId)) {
+      return jsonResponse(404, { detail: "对话不存在" });
+    }
+    if (!/^\d+$/.test(reachOutIdRaw)) {
+      return jsonResponse(404, { detail: "没有这条搭话" });
+    }
+    const reachOut = getReachOutById(this.store, conversationId, Number(reachOutIdRaw));
+    if (!reachOut) {
+      return jsonResponse(404, { detail: "没有这条搭话" });
+    }
+
+    const rawContent =
+      reachOut.raw_content && reachOut.raw_content.length > 0
+        ? reachOut.raw_content
+        : reachOut.segments.length > 0
+          ? reachOut.segments.map((s) => `<ja>${s.ja}</ja><zh>${s.zh}</zh>`).join("")
+          : `<ja>${reachOut.ja}</ja><zh>${reachOut.zh}</zh>`;
+
+    return this.synthesizeReadAloud(reachOut.character_id, rawContent, init);
+  }
+
+  private async synthesizeReadAloud(
+    characterId: string,
+    rawContent: string,
+    init: RequestInit,
+  ): Promise<LocalTransportResponse> {
+    const character = getBundledCharacter(characterId);
+    const voiceId =
+      this.getSettings()?.voiceOverrides?.[characterId]?.trim() ||
+      character?.voice_id?.trim() ||
+      "";
+    if (!character || !voiceId) {
       return jsonResponse(503, { detail: "她还没有配置音色，朗读不了" });
     }
 
     const body = parseBodyRecord(init.body) ?? {};
-    const creds = extractTtsCredentials(body);
+    const creds = extractTtsCredentials(body, this.getOwnKeys);
     if (!creds) {
       return jsonResponse(422, {
         detail: "请先在「设置 → 自带密钥」填写 Fish Audio 语音合成密钥",
@@ -1473,7 +2273,7 @@ export class LocalRouter {
       });
     }
 
-    const text = extractVoicedJaLines(found.rawContent);
+    const text = extractVoicedJaLines(rawContent);
     if (!text) {
       return jsonResponse(422, { detail: "这句话没有可朗读的日文内容" });
     }
@@ -1483,7 +2283,7 @@ export class LocalRouter {
       const audio = await synthesizeFishTts({
         apiKey: creds.apiKey,
         model: creds.model,
-        voiceId: character.voice_id,
+        voiceId,
         text,
         sampleRate: 44100,
         latency: "normal",
@@ -1491,8 +2291,12 @@ export class LocalRouter {
         fetchImpl: this.fetchImpl,
         signal: init.signal ?? undefined,
       });
+      this.statusTracker.record("tts", true, this.now());
       return binaryResponse(200, audio, "audio/mpeg");
     } catch (err) {
+      if (!init.signal?.aborted) {
+        this.statusTracker.record("tts", false, this.now());
+      }
       if (err instanceof LlmClientError) {
         return jsonResponse(err.status === 422 ? 502 : err.status, {
           detail: err.message,
@@ -1504,6 +2308,137 @@ export class LocalRouter {
         code: "own_key",
       });
     }
+  }
+
+  private async handleJudgeCheck(init: RequestInit): Promise<LocalTransportResponse> {
+    const body = parseBodyRecord(init.body);
+    if (!body) return jsonResponse(422, { detail: "请求体格式无效" });
+
+    const parsed = parseJudgeCheckBody(body);
+    if (!parsed.ok) {
+      return jsonResponse(422, { detail: parsed.detail });
+    }
+
+    try {
+      const checked = await testJudgeConnection(parsed.config, {
+        fetchImpl: this.fetchImpl,
+        signal: init.signal ?? undefined,
+      });
+      return jsonResponse(200, {
+        ok: true,
+        model: checked.model,
+        ...(parsed.normalizedBaseUrl
+          ? { base_url: parsed.normalizedBaseUrl, baseUrl: parsed.normalizedBaseUrl }
+          : {}),
+        ...(parsed.config.provider === "bailian"
+          ? { region: parsed.config.region ?? DEFAULT_BAILIAN_JUDGE_REGION }
+          : {}),
+        latency_ms: checked.latencyMs,
+      });
+    } catch (err) {
+      const status = mapJudgeErrorStatus(err);
+      const detail =
+        err instanceof Error ? err.message : "判断模型试调失败，请检查配置或网络";
+      return jsonResponse(status, { detail });
+    }
+  }
+
+  private async handleEmbeddingCheck(init: RequestInit): Promise<LocalTransportResponse> {
+    const body = parseBodyRecord(init.body);
+    if (!body) return jsonResponse(422, { detail: "请求体格式无效" });
+
+    const parsed = parseEmbeddingCheckBody(body);
+    if (!parsed.ok) {
+      return jsonResponse(422, { detail: parsed.detail });
+    }
+
+    try {
+      const checked = await testEmbeddingConnection(parsed.config, {
+        fetchImpl: this.fetchImpl,
+        signal: init.signal ?? undefined,
+      });
+      return jsonResponse(200, {
+        ok: true,
+        model: parsed.config.model,
+        ...(parsed.normalizedBaseUrl
+          ? { base_url: parsed.normalizedBaseUrl, baseUrl: parsed.normalizedBaseUrl }
+          : {}),
+        dimensions: checked.dimensions,
+        latency_ms: checked.latencyMs,
+      });
+    } catch (err) {
+      const status = mapEmbeddingErrorStatus(err);
+      const detail =
+        err instanceof Error ? err.message : "向量化服务试调失败，请检查配置或网络";
+      return jsonResponse(status, { detail });
+    }
+  }
+
+  private async handleRerankCheck(init: RequestInit): Promise<LocalTransportResponse> {
+    const body = parseBodyRecord(init.body);
+    if (!body) return jsonResponse(422, { detail: "请求体格式无效" });
+
+    const storedEmbeddingKey = this.readEnhancementKeys()?.embedding?.apiKey ?? null;
+    const parsed = parseRerankCheckBody(body, storedEmbeddingKey);
+    if (!parsed.ok) {
+      return jsonResponse(422, { detail: parsed.detail });
+    }
+
+    try {
+      const checked = await testRerankConnection(
+        parsed.config,
+        parsed.embeddingFallbackKey,
+        {
+          fetchImpl: this.fetchImpl,
+          signal: init.signal ?? undefined,
+        },
+      );
+      return jsonResponse(200, {
+        ok: true,
+        model: checked.model,
+        ...(parsed.normalizedBaseUrl
+          ? { base_url: parsed.normalizedBaseUrl, baseUrl: parsed.normalizedBaseUrl }
+          : {}),
+        latency_ms: checked.latencyMs,
+      });
+    } catch (err) {
+      const status = mapRerankErrorStatus(err);
+      const detail =
+        err instanceof Error ? err.message : "重排服务试调失败，请检查配置或网络";
+      return jsonResponse(status, { detail });
+    }
+  }
+
+  private async handleSyncEnhancementKeys(
+    init: RequestInit,
+  ): Promise<LocalTransportResponse> {
+    const body = parseBodyRecord(init.body);
+    if (!body) return jsonResponse(422, { detail: "请求体格式无效" });
+
+    const prevEmbedding = this.readEnhancementKeys()?.embedding;
+    const prevModelKey = hasUsableEmbeddingConfig(prevEmbedding)
+      ? embeddingModelKey(prevEmbedding)
+      : null;
+
+    const sanitized = sanitizeIncomingEnhancementKeys(body);
+    this.fallbackEnhancementKeys = sanitized;
+    if (this.setEnhancementKeys) {
+      await this.setEnhancementKeys(sanitized);
+    }
+
+    const nextEmbedding = sanitized.embedding;
+    if (
+      hasUsableEmbeddingConfig(nextEmbedding) &&
+      !this.store.isClosed &&
+      prevModelKey !== embeddingModelKey(nextEmbedding)
+    ) {
+      void reembedAllMemories(this.store, nextEmbedding, {
+        fetchImpl: this.fetchImpl,
+        statusTracker: this.statusTracker,
+      }).catch(() => {});
+    }
+
+    return noContentResponse();
   }
 
   private async handleTtsCheck(init: RequestInit): Promise<LocalTransportResponse> {

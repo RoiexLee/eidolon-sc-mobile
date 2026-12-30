@@ -28,6 +28,17 @@ import {
   type LocalTtsKey,
 } from "@/lib/localOwnKeys";
 import { REASONING_EFFORTS } from "@/lib/reasoningEffort";
+import {
+  EMBEDDING_PROVIDERS,
+  JUDGE_BAILIAN_REGIONS,
+  JUDGE_OPENAI_PROTOCOLS,
+  JUDGE_PROVIDERS,
+  RERANK_PROVIDERS,
+  type LocalEmbeddingConfig,
+  type LocalEnhancementKeys,
+  type LocalJudgeConfig,
+  type LocalRerankConfig,
+} from "@mobile/engine/enhancement/types";
 import { findProviderPresetByBaseUrl } from "@mobile/engine/llm/presets";
 import type {
   LlmEndpointConfig,
@@ -56,6 +67,7 @@ const VAULT_SENTINEL_VAL = "1";
 const OWN_KEYS_PREFIX = "eidolon.ownKeys.";
 const LOCAL_LLM_MOBILE_KEY = `${OWN_KEYS_PREFIX}${LOCAL_USER_ID}.mobile`;
 const LOCAL_OWN_KEYS_COMPAT_KEY = `${OWN_KEYS_PREFIX}${LOCAL_USER_ID}`;
+export const LOCAL_ENHANCEMENT_KEYS_VAULT_KEY = "eidolon.enhancementKeys.local";
 const SEP = "\x00";
 
 export class StorageNotReadyError extends Error {
@@ -637,6 +649,137 @@ export function createLocalLlmStore(getVault: () => StorageBackend | null): Loca
 
 const moduleLocalLlmStore = createLocalLlmStore(() => vaultStore);
 
+function trimNonEmpty(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function sanitizeJudgeConfig(raw: unknown): LocalJudgeConfig | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  if (!isOneOf(raw.provider, JUDGE_PROVIDERS)) return undefined;
+  const apiKey = trimNonEmpty(raw.apiKey);
+  if (!apiKey) return undefined;
+
+  const out: LocalJudgeConfig = {
+    provider: raw.provider,
+    apiKey,
+  };
+  const baseUrl = trimNonEmpty(raw.baseUrl);
+  if (baseUrl) out.baseUrl = baseUrl;
+  const model = trimNonEmpty(raw.model);
+  if (model) out.model = model;
+  const accountId = trimNonEmpty(raw.accountId);
+  if (accountId) out.accountId = accountId;
+  const workspaceId = trimNonEmpty(raw.workspaceId);
+  if (workspaceId) out.workspaceId = workspaceId;
+  if (isOneOf(raw.region, JUDGE_BAILIAN_REGIONS)) out.region = raw.region;
+  if (isOneOf(raw.protocol, JUDGE_OPENAI_PROTOCOLS)) out.protocol = raw.protocol;
+  return out;
+}
+
+function sanitizeEmbeddingConfig(raw: unknown): LocalEmbeddingConfig | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  if (!isOneOf(raw.provider, EMBEDDING_PROVIDERS)) return undefined;
+  const apiKey = trimNonEmpty(raw.apiKey);
+  const model = trimNonEmpty(raw.model);
+  if (!apiKey || !model) return undefined;
+
+  const out: LocalEmbeddingConfig = {
+    provider: raw.provider,
+    apiKey,
+    model,
+  };
+  const baseUrl = trimNonEmpty(raw.baseUrl);
+  if (baseUrl) out.baseUrl = baseUrl;
+  if (
+    typeof raw.dimensions === "number" &&
+    Number.isInteger(raw.dimensions) &&
+    raw.dimensions > 0
+  ) {
+    out.dimensions = raw.dimensions;
+  }
+  return out;
+}
+
+function sanitizeRerankConfig(raw: unknown): LocalRerankConfig | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  if (!isOneOf(raw.provider, RERANK_PROVIDERS)) return undefined;
+  const model = trimNonEmpty(raw.model);
+  if (!model) return undefined;
+
+  const reuseEmbeddingKey = raw.reuseEmbeddingKey === true;
+  const apiKey = trimNonEmpty(raw.apiKey);
+  if (!reuseEmbeddingKey && !apiKey) return undefined;
+
+  const out: LocalRerankConfig = {
+    provider: raw.provider,
+    model,
+  };
+  if (apiKey) out.apiKey = apiKey;
+  if (typeof raw.reuseEmbeddingKey === "boolean") {
+    out.reuseEmbeddingKey = raw.reuseEmbeddingKey;
+  }
+  const baseUrl = trimNonEmpty(raw.baseUrl);
+  if (baseUrl) out.baseUrl = baseUrl;
+  return out;
+}
+
+function sanitizeEnhancementKeys(raw: unknown): LocalEnhancementKeys {
+  if (!isPlainRecord(raw)) return {};
+  const out: LocalEnhancementKeys = {};
+  const judge = sanitizeJudgeConfig(raw.judge);
+  if (judge) out.judge = judge;
+  const embedding = sanitizeEmbeddingConfig(raw.embedding);
+  if (embedding) out.embedding = embedding;
+  const rerank = sanitizeRerankConfig(raw.rerank);
+  if (rerank) out.rerank = rerank;
+  return out;
+}
+
+export type LocalEnhancementKeysStore = {
+  get(): LocalEnhancementKeys;
+  set(keys: LocalEnhancementKeys): void;
+  clear(): void;
+};
+
+/**
+ * Pure vault-backed store for local enhancement credentials (`judge` / `embedding` / `rerank`).
+ * Uses a dedicated Vault key (`eidolon.enhancementKeys.local`) isolated from `eidolon.ownKeys.*`
+ * and scoped `localStorage` clears so neither side can accidentally overwrite the other.
+ */
+export function createLocalEnhancementKeysStore(
+  getVault: () => StorageBackend | null,
+): LocalEnhancementKeysStore {
+  function get(): LocalEnhancementKeys {
+    const vault = getVault();
+    if (!vault) return {};
+    const parsed = readJsonRecord(vault, LOCAL_ENHANCEMENT_KEYS_VAULT_KEY);
+    return parsed ? sanitizeEnhancementKeys(parsed) : {};
+  }
+
+  function set(keys: LocalEnhancementKeys): void {
+    const vault = getVault();
+    if (!vault) throw new StorageNotReadyError();
+    const clean = sanitizeEnhancementKeys(keys);
+    if (Object.keys(clean).length === 0) {
+      vault.remove(LOCAL_ENHANCEMENT_KEYS_VAULT_KEY);
+      return;
+    }
+    vault.set(LOCAL_ENHANCEMENT_KEYS_VAULT_KEY, JSON.stringify(clean));
+  }
+
+  function clear(): void {
+    const vault = getVault();
+    if (!vault) throw new StorageNotReadyError();
+    vault.remove(LOCAL_ENHANCEMENT_KEYS_VAULT_KEY);
+  }
+
+  return { get, set, clear };
+}
+
+const moduleLocalEnhancementKeysStore = createLocalEnhancementKeysStore(() => vaultStore);
+
 /**
  * Pure localStorage shim builder (exported separately so unit tests can exercise it with
  * in-memory backends without touching native MMKV).
@@ -830,6 +973,18 @@ export function saveLocalLlmSettings(settings: LocalLlmSettings): void {
 
 export function clearLocalLlmSettings(): void {
   moduleLocalLlmStore.clear();
+}
+
+export function getLocalEnhancementKeys(): LocalEnhancementKeys {
+  return moduleLocalEnhancementKeysStore.get();
+}
+
+export function setLocalEnhancementKeys(keys: LocalEnhancementKeys): void {
+  moduleLocalEnhancementKeysStore.set(keys);
+}
+
+export function clearLocalEnhancementKeys(): void {
+  moduleLocalEnhancementKeysStore.clear();
 }
 
 /**

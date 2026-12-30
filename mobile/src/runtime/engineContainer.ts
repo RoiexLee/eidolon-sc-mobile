@@ -6,7 +6,17 @@ import { openExpoSqlite } from "@mobile/engine/db/expoSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
 import { LocalRouter, type AssetUrlMapper } from "@mobile/engine/router/localRouter";
 import type { LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
-import { getLocalLlmSettings, setAppMode, type AppMode } from "@mobile/runtime/storage";
+import {
+  createServiceStatusTracker,
+  type ServiceStatusTracker,
+} from "@mobile/engine/serviceStatus";
+import {
+  getLocalEnhancementKeys,
+  getLocalLlmSettings,
+  setAppMode,
+  setLocalEnhancementKeys,
+  type AppMode,
+} from "@mobile/runtime/storage";
 
 let store: LocalStore | null = null;
 let engine: LocalConversationEngine | null = null;
@@ -14,6 +24,12 @@ let router: LocalRouter | null = null;
 let pendingDispose: Promise<void> | null = null;
 let assetUrlMapper: AssetUrlMapper | null = null;
 const activeAborts = new Set<AbortController>();
+const serviceStatusTracker = createServiceStatusTracker();
+
+/** Returns the shared sliding-window service status tracker for standalone local mode. */
+export function getLocalServiceStatusTracker(): ServiceStatusTracker {
+  return serviceStatusTracker;
+}
 
 let runtimeEpoch = 0;
 const epochListeners = new Set<(epoch: number) => void>();
@@ -34,12 +50,18 @@ function ensureRouter(): LocalRouter {
     const nextEngine = new LocalConversationEngine({
       store: nextStore,
       getSettings: getLocalLlmSettings,
+      getEnhancementKeys: getLocalEnhancementKeys,
+      statusTracker: serviceStatusTracker,
+      enableMemoryExtraction: true,
       registerAbort,
     });
     const nextRouter = new LocalRouter({
       store: nextStore,
       engine: nextEngine,
       getSettings: getLocalLlmSettings,
+      statusTracker: serviceStatusTracker,
+      getEnhancementKeys: getLocalEnhancementKeys,
+      setEnhancementKeys: setLocalEnhancementKeys,
       registerAbort,
       assetUrlMapper: (bundleUrl) =>
         assetUrlMapper ? assetUrlMapper(bundleUrl) : bundleUrl,
@@ -123,7 +145,7 @@ export async function disposeLocalEngine(): Promise<void> {
     router = null;
 
     if (currentEngine) {
-      await currentEngine.waitForPendingTitles().catch(() => {});
+      await currentEngine.waitForPendingBackground().catch(() => {});
     }
 
     if (currentStore) {

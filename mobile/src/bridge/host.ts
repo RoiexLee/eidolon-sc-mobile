@@ -1,4 +1,4 @@
-// React Native message host implementing all 18 `WebToNativeMessage` handlers defined in
+// React Native message host implementing all 19 `WebToNativeMessage` handlers defined in
 // `mobile/src/bridge/protocol.ts`, bridging the embedded WebView UI to:
 // - In-process `LocalRouter` (SQLite + direct LLM/TTS) or Remote `apiTransport.native.ts`
 // - Native hardware-AEC voice calls (`call.native.ts`)
@@ -23,6 +23,7 @@ import {
   type NativeReadAloudController,
 } from "@mobile/adapters/readAloud.native";
 import { isLocalSseResponse, LOCAL_SSE_STREAM, type LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
+import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import {
   handleLocalApiRequest as defaultHandleLocalApiRequest,
   switchAppModeWithReset as defaultSwitchAppModeWithReset,
@@ -32,6 +33,7 @@ import {
   getActiveServerOrigin as defaultGetActiveServerOrigin,
   getAppMode as defaultGetAppMode,
   setActiveServerOrigin as defaultSetActiveServerOrigin,
+  setLocalEnhancementKeys as defaultSetLocalEnhancementKeys,
   syncWebOwnKeysToNativeStorage as defaultSyncWebOwnKeysToNativeStorage,
   type AppMode,
   type SyncableWebOwnKeys,
@@ -209,6 +211,7 @@ export interface NativeBridgeHostDeps {
   ) => Promise<Call>;
   createReadAloudController?: (userId: string) => NativeReadAloudController;
   syncWebOwnKeysToNativeStorage?: (ownKeys: SyncableWebOwnKeys) => Promise<void>;
+  setLocalEnhancementKeys?: (keys: LocalEnhancementKeys) => void | Promise<void>;
   resolveAssetDataUri?: (bundleUrl: string) => Promise<string | null>;
   openUrl?: (url: string) => Promise<void>;
   shareImage?: (filename: string, base64: string) => Promise<void>;
@@ -239,6 +242,8 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     deps.createReadAloudController ?? defaultCreateReadAloudController;
   const syncWebOwnKeysToNativeStorage =
     deps.syncWebOwnKeysToNativeStorage ?? defaultSyncWebOwnKeysToNativeStorage;
+  const setLocalEnhancementKeys =
+    deps.setLocalEnhancementKeys ?? defaultSetLocalEnhancementKeys;
   const resolveAssetDataUri = deps.resolveAssetDataUri ?? defaultResolveAssetDataUri;
   const openUrl = deps.openUrl ?? defaultOpenUrl;
   const shareImage = deps.shareImage ?? defaultShareImage;
@@ -729,6 +734,14 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
 
       case "ownKeys.sync":
         void syncWebOwnKeysToNativeStorage(msg.ownKeys).catch(() => {});
+        return;
+
+      case "enhancementKeys.sync":
+        try {
+          void Promise.resolve(setLocalEnhancementKeys(msg.keys)).catch(() => {});
+        } catch {
+          // Ignore sync errors if storage is not ready yet.
+        }
         return;
 
       case "runtime.getMode":

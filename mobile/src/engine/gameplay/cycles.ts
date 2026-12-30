@@ -312,6 +312,22 @@ function parseRecordId(recordId: string): number {
   return numeric;
 }
 
+/** Returns `"period"` / `"premenstrual"` when the character is currently in her cycle days, else `null`. */
+export function getCharacterHerDays(
+  store: LocalStore,
+  characterId: string,
+  deviceTimeZone?: string | null,
+  now: Date = new Date(),
+): "period" | "premenstrual" | null {
+  if (!isCyclesEnabled(store)) return null;
+  const today = producerTodayIso(store, deviceTimeZone, now);
+  const records = readHerRecordsInTx(store.getDatabase(), characterId);
+  const est = estimateCycle(records, today);
+  const status = est?.today;
+  if (!status) return null;
+  return status.kind === "premenstrual" ? "premenstrual" : "period";
+}
+
 /** Whether the character is currently in a recorded/estimated period or premenstrual window. */
 export function isCharacterInHerCycleDaysInTx(
   store: LocalStore,
@@ -319,11 +335,7 @@ export function isCharacterInHerCycleDaysInTx(
   deviceTimeZone?: string | null,
   now: Date = new Date(),
 ): boolean {
-  if (!isCyclesEnabled(store)) return false;
-  const today = producerTodayIso(store, deviceTimeZone, now);
-  const records = readHerRecordsInTx(store.getDatabase(), characterId);
-  const est = estimateCycle(records, today);
-  return est?.today != null;
+  return getCharacterHerDays(store, characterId, deviceTimeZone, now) !== null;
 }
 
 /** Returns `/api/cycles` payload: `{ enabled: false }` when switched off, else all idols' records. */

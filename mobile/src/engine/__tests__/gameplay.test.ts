@@ -140,7 +140,7 @@ describe("Database v1 -> v2 migration", () => {
       expect(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(
         APP_SCHEMA_VERSION,
       );
-      expect(APP_SCHEMA_VERSION).toBe(2);
+      expect(APP_SCHEMA_VERSION).toBeGreaterThanOrEqual(2);
 
       // Idempotent second call
       migrateUserDatabase(db);
@@ -606,13 +606,14 @@ describe("LocalRouter end-to-end gameplay, stats, holidays, read-aloud & key che
     // Invalid year returns []
     expect(await (await router.handle("/api/calendar/holidays?year=abc")).json()).toEqual([]);
 
-    // Graceful empty/disabled server-only endpoints
+    // Local service-status & schedule are now enabled; server-only endpoints stay graceful
     expect(await (await router.handle("/api/service-status")).json()).toEqual({
-      window_minutes: 60,
-      services: [],
+      window_minutes: 30,
+      services: [{ service: "chat_llm", status: "idle" }],
     });
     expect(await (await router.handle("/api/announcements")).json()).toEqual([]);
-    expect(await (await router.handle("/api/schedule")).json()).toEqual({ enabled: false });
+    const schedule = (await (await router.handle("/api/schedule")).json()) as { enabled: boolean };
+    expect(schedule.enabled).toBe(true);
     expect(await (await router.handle("/api/bar")).json()).toEqual({ enabled: false });
     expect(await (await router.handle("/api/letters")).json()).toEqual({ letters: [] });
   });

@@ -52,7 +52,15 @@ export interface BuildSystemPromptOptions {
   tokyoWeather?: TokyoWeather | null;
   producerWeather?: TokyoWeather | null;
   producerTimeZone?: string;
+  /** Optional formatted memories section injected into per-turn dynamic context (never static prefix). */
+  memoriesBlock?: string | null;
+  /** Optional formatted weekly schedule section injected into per-turn dynamic context. */
+  scheduleBlock?: string | null;
+  /** Optional affinity tier / turn feelings / warning / parting cues for per-turn dynamic context. */
+  affinityLines?: readonly string[] | null;
 }
+
+export type BuildTurnPromptInput = BuildSystemPromptOptions;
 
 export interface BuiltPrompt {
   messages: LlmMessage[];
@@ -104,7 +112,7 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): BuiltPrompt {
 
   const stableText = stableParts.join("\n\n");
 
-  const dynamicText = buildHerNowSection({
+  const herNowText = buildHerNowSection({
     character: opts.character,
     world: opts.world,
     allCharacters: opts.allCharacters,
@@ -114,6 +122,24 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): BuiltPrompt {
     tokyoWeather: opts.tokyoWeather,
     producerWeather: opts.producerWeather,
   });
+
+  // Keep ADR-0020 static prefix untouched; append non-empty per-turn dynamic blocks only.
+  const dynamicSections: string[] = [herNowText];
+  const scheduleBlock = opts.scheduleBlock?.trim();
+  if (scheduleBlock) {
+    dynamicSections.push(scheduleBlock);
+  }
+  const affinityLines = (opts.affinityLines ?? [])
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (affinityLines.length > 0) {
+    dynamicSections.push(affinityLines.join("\n"));
+  }
+  const memoriesBlock = opts.memoriesBlock?.trim();
+  if (memoriesBlock) {
+    dynamicSections.push(memoriesBlock);
+  }
+  const dynamicText = dynamicSections.join("\n\n");
 
   const messages: LlmMessage[] = [
     { role: "system", content: stableText, cache: true },

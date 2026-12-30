@@ -69,6 +69,85 @@ function parseFacts(markdown) {
   return entries;
 }
 
+const VALID_JOB_ID_RE = /^[a-z0-9_-]+$/;
+const VALID_JOB_CATEGORIES = new Set(["practice", "appearance", "business", "private"]);
+const VALID_JOB_SLOTS = ["morning", "afternoon", "evening"];
+const VALID_JOB_SLOT_SET = new Set(VALID_JOB_SLOTS);
+
+/** Parses and validates `characters/jobs.toml` matching `backend/src/eidolon/job_list.py`. */
+function parseJobs(jobsPath) {
+  if (!existsSync(jobsPath)) {
+    throw new Error(`Missing upstream jobs.toml at ${jobsPath}`);
+  }
+  const parsed = parseToml(readFileSync(jobsPath, "utf8"));
+  const entries = parsed.jobs;
+  if (!Array.isArray(entries)) {
+    throw new Error(`Invalid jobs.toml at ${jobsPath}: expected [[jobs]] array`);
+  }
+
+  const seenIds = new Set();
+  const jobs = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`Invalid [[jobs]] entry in ${jobsPath}: expected table`);
+    }
+    const label = typeof entry.id === "string" ? entry.id : "(missing id)";
+    for (const field of ["id", "name", "note", "category", "length"]) {
+      if (!(field in entry)) {
+        throw new Error(`Job ${label} is missing required field "${field}"`);
+      }
+    }
+    const { id, name, note, category, length } = entry;
+    if (typeof id !== "string" || !VALID_JOB_ID_RE.test(id)) {
+      throw new Error(`Job id "${String(id)}" must match ${VALID_JOB_ID_RE}`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate job id "${id}" in ${jobsPath}`);
+    }
+    for (const [fieldName, value] of [["name", name], ["note", note]]) {
+      if (typeof value !== "string" || !value.trim() || /[\r\n]/.test(value)) {
+        throw new Error(`Job "${id}" field "${fieldName}" must be a non-empty single-line string`);
+      }
+    }
+    if (typeof category !== "string" || !VALID_JOB_CATEGORIES.has(category)) {
+      throw new Error(`Job "${id}" has invalid category "${String(category)}"`);
+    }
+    if (typeof length !== "number" || !Number.isInteger(length) || length < 1 || length > VALID_JOB_SLOTS.length) {
+      throw new Error(`Job "${id}" has invalid length "${String(length)}" (expected 1, 2, or 3)`);
+    }
+
+    let slots = null;
+    if (entry.slots !== undefined && entry.slots !== null) {
+      if (
+        !Array.isArray(entry.slots) ||
+        entry.slots.length === 0 ||
+        entry.slots.some((s) => typeof s !== "string" || !VALID_JOB_SLOT_SET.has(s))
+      ) {
+        throw new Error(`Job "${id}" has invalid slots ${JSON.stringify(entry.slots)}`);
+      }
+      if (length === VALID_JOB_SLOTS.length) {
+        throw new Error(`Job "${id}" spans the whole day (length=3) and must not specify slots`);
+      }
+      slots = VALID_JOB_SLOTS.filter((s) => entry.slots.includes(s));
+    }
+
+    let places = null;
+    if (entry.places !== undefined && entry.places !== null) {
+      if (
+        !Array.isArray(entry.places) ||
+        entry.places.some((p) => typeof p !== "string" || !p.trim())
+      ) {
+        throw new Error(`Job "${id}" has invalid places ${JSON.stringify(entry.places)}`);
+      }
+      places = [...entry.places];
+    }
+
+    seenIds.add(id);
+    jobs.push({ id, name, note, category, length, slots, places });
+  }
+  return jobs;
+}
+
 function main() {
   if (!existsSync(path.join(charactersRoot, "characters.toml"))) {
     throw new Error(`Missing upstream characters.toml at ${charactersRoot}`);
@@ -238,12 +317,16 @@ function main() {
     assetEntries.set("bundle://sounds/connect.mp3", "../../assets/bundled/sounds/connect.mp3");
   }
 
+  // Weekly job catalog (`characters/jobs.toml`).
+  const jobs = parseJobs(path.join(charactersRoot, "jobs.toml"));
+
   const catalog = {
     generated_at: new Date().toISOString(),
     characters,
     world,
     readings,
     gifts,
+    jobs,
   };
 
   const catalogJsonPath = path.join(generatedDir, "publicCatalog.json");
@@ -272,6 +355,7 @@ function main() {
       characters: characters.length,
       readings: readings.length,
       gifts: gifts.length,
+      jobs: jobs.length,
       bundledImages: sortedAssets.length,
       catalogKB: Math.round(catalogBytes / 1024),
       imagesKB: Math.round(totalImageBytes / 1024),
