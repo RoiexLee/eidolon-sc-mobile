@@ -164,6 +164,11 @@ export default function RootLayout() {
           <Stack.Screen name="consent" />
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="conversation/[characterId]" />
+          <Stack.Screen name="settings/[category]" />
+          <Stack.Screen name="play/gifts" />
+          <Stack.Screen name="play/achievements" />
+          <Stack.Screen name="play/calendar" />
+          <Stack.Screen name="play/cycles" />
         </Stack>
       </View>
     </SafeAreaProvider>

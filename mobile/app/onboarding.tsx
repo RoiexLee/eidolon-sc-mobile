@@ -10,6 +10,7 @@ import type {
   LocalLlmSettings,
   ReasoningEffort,
 } from "@mobile/engine/llm/types";
+import { emitAppEvent } from "@mobile/runtime/appEvents";
 import { getLocalLlmSettings, saveLocalLlmSettings } from "@mobile/runtime/storage";
 import { useRouter } from "expo-router";
 import {
@@ -191,6 +192,7 @@ export default function OnboardingScreen() {
         chat: chatConfig,
       };
       saveLocalLlmSettings(next);
+      emitAppEvent("own-keys");
       router.replace("/(tabs)/conversations");
     },
     [router],
