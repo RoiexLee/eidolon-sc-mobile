@@ -21,12 +21,12 @@ on:
         type: boolean
         default: true
       ios_runner:
-        description: "iOS 构建机标签（macos-15-intel 避开 arm64 机池拥堵，可选 macos-15 / macos-latest）"
+        description: "iOS 构建机标签（macos-26-intel 自带 Xcode 26 / Swift 6.2 且避开 arm64 拥堵）"
         type: choice
-        default: "macos-15-intel"
+        default: "macos-26-intel"
         options:
-          - "macos-15-intel"
-          - "macos-15"
+          - "macos-26-intel"
+          - "macos-26"
           - "macos-latest"
 
 concurrency:
@@ -196,10 +196,15 @@ jobs:
 
   ios-unsigned-ipa:
     name: Build iOS Unsigned IPA (SideStore Gate)
-    runs-on: ${{ inputs.ios_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.ios_runner || 'macos-26-intel' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+
+      - name: Print Xcode and Swift version
+        run: |
+          xcodebuild -version
+          swift --version
 
       - uses: actions/setup-node@v7
         with:
