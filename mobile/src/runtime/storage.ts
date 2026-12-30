@@ -155,50 +155,84 @@ export function createLocalLlmStore(getVault: () => StorageBackend | null): Loca
   const mobilePhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_LLM_MOBILE_KEY);
   const compatPhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_OWN_KEYS_COMPAT_KEY);
 
-  function get(): LocalLlmSettings | null {
-    const vault = getVault();
-    if (!vault) return null;
+  function readRawMobileRecord(vault: StorageBackend): Record<string, unknown> | null {
     const raw = vault.getString(mobilePhysicalKey);
     if (!raw) return null;
     try {
       const parsed = JSON.parse(raw) as unknown;
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-      const rec = parsed as Record<string, unknown>;
-      if (!isValidEndpoint(rec.chat)) return null;
-
-      const result: LocalLlmSettings = { chat: rec.chat };
-      if (rec.background && isValidEndpoint(rec.background)) {
-        result.background = rec.background;
-      } else if (rec.background === null) {
-        result.background = null;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
       }
-      if (typeof rec.assetSourceUrl === "string" || rec.assetSourceUrl === null) {
-        result.assetSourceUrl = rec.assetSourceUrl;
-      }
-      if (
-        typeof rec.voiceOverrides === "object" &&
-        rec.voiceOverrides !== null &&
-        !Array.isArray(rec.voiceOverrides)
-      ) {
-        const cleanOverrides: Record<string, string> = {};
-        for (const [k, v] of Object.entries(rec.voiceOverrides as Record<string, unknown>)) {
-          if (typeof v === "string") cleanOverrides[k] = v;
-        }
-        result.voiceOverrides = cleanOverrides;
-      }
-      return result;
+      return null;
     } catch {
       return null;
     }
   }
 
+  function extractCleanVoiceOverrides(value: unknown): Record<string, string> | undefined {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof v === "string") clean[k] = v;
+    }
+    return Object.keys(clean).length > 0 ? clean : undefined;
+  }
+
+  function get(): LocalLlmSettings | null {
+    const vault = getVault();
+    if (!vault) return null;
+    const rec = readRawMobileRecord(vault);
+    if (!rec || !isValidEndpoint(rec.chat)) return null;
+
+    const result: LocalLlmSettings = { chat: rec.chat };
+    if (rec.background && isValidEndpoint(rec.background)) {
+      result.background = rec.background;
+    } else if (rec.background === null) {
+      result.background = null;
+    }
+    if (typeof rec.assetSourceUrl === "string" || rec.assetSourceUrl === null) {
+      result.assetSourceUrl = rec.assetSourceUrl;
+    }
+    if (
+      typeof rec.voiceOverrides === "object" &&
+      rec.voiceOverrides !== null &&
+      !Array.isArray(rec.voiceOverrides)
+    ) {
+      const cleanOverrides: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rec.voiceOverrides as Record<string, unknown>)) {
+        if (typeof v === "string") cleanOverrides[k] = v;
+      }
+      result.voiceOverrides = cleanOverrides;
+    }
+    return result;
+  }
+
   function save(settings: LocalLlmSettings): void {
     const vault = getVault();
     if (!vault) throw new StorageNotReadyError();
-    vault.set(mobilePhysicalKey, JSON.stringify(settings));
+
+    // Preserve standalone `assetSourceUrl` / `voiceOverrides` kept across LLM key clears
+    // whenever the caller omits those optional fields.
+    const prevMobile = readRawMobileRecord(vault);
+    const toStore: LocalLlmSettings = { ...settings };
+    if (
+      toStore.assetSourceUrl === undefined &&
+      prevMobile &&
+      typeof prevMobile.assetSourceUrl === "string"
+    ) {
+      toStore.assetSourceUrl = prevMobile.assetSourceUrl;
+    }
+    if (toStore.voiceOverrides === undefined && prevMobile) {
+      const keptOverrides = extractCleanVoiceOverrides(prevMobile.voiceOverrides);
+      if (keptOverrides) {
+        toStore.voiceOverrides = keptOverrides;
+      }
+    }
+    vault.set(mobilePhysicalKey, JSON.stringify(toStore));
 
     // Sync upstream-compatible `eidolon.ownKeys.local` entry in the same encrypted Vault,
-    // preserving any sibling keys (e.g. `tts`, `stt`, `image`).
+    // preserving sibling keys (`tts`, `stt`, `image`) as well as `call_reasoning_effort` and
+    // `extra_body` on `llm` (and `extra_body` on `memory_llm`).
     let existingCompat: Record<string, unknown> = {};
     const prevRaw = vault.getString(compatPhysicalKey);
     if (prevRaw) {
@@ -211,14 +245,41 @@ export function createLocalLlmStore(getVault: () => StorageBackend | null): Loca
         existingCompat = {};
       }
     }
-    existingCompat.llm = toUpstreamModel(settings.chat);
+
+    const prevLlm =
+      typeof existingCompat.llm === "object" &&
+      existingCompat.llm !== null &&
+      !Array.isArray(existingCompat.llm)
+        ? (existingCompat.llm as Record<string, unknown>)
+        : null;
+    const nextLlm = toUpstreamModel(toStore.chat);
+    if (prevLlm) {
+      if (prevLlm.call_reasoning_effort !== undefined) {
+        nextLlm.call_reasoning_effort = prevLlm.call_reasoning_effort;
+      }
+      if (prevLlm.extra_body !== undefined) {
+        nextLlm.extra_body = prevLlm.extra_body;
+      }
+    }
+    existingCompat.llm = nextLlm;
+
     if (
-      settings.background &&
-      settings.background.apiKey.trim() &&
-      settings.background.baseUrl.trim() &&
-      settings.background.model.trim()
+      toStore.background &&
+      toStore.background.apiKey.trim() &&
+      toStore.background.baseUrl.trim() &&
+      toStore.background.model.trim()
     ) {
-      existingCompat.memory_llm = toUpstreamModel(settings.background);
+      const prevMemoryLlm =
+        typeof existingCompat.memory_llm === "object" &&
+        existingCompat.memory_llm !== null &&
+        !Array.isArray(existingCompat.memory_llm)
+          ? (existingCompat.memory_llm as Record<string, unknown>)
+          : null;
+      const nextMemoryLlm = toUpstreamModel(toStore.background);
+      if (prevMemoryLlm?.extra_body !== undefined) {
+        nextMemoryLlm.extra_body = prevMemoryLlm.extra_body;
+      }
+      existingCompat.memory_llm = nextMemoryLlm;
     } else {
       delete existingCompat.memory_llm;
     }
@@ -228,7 +289,25 @@ export function createLocalLlmStore(getVault: () => StorageBackend | null): Loca
   function clear(): void {
     const vault = getVault();
     if (!vault) throw new StorageNotReadyError();
-    vault.remove(mobilePhysicalKey);
+
+    // Only clear `chat` and `background`; keep standalone `voiceOverrides` / `assetSourceUrl`
+    // intact if configured so clearing LLM credentials never evaporates unrelated settings.
+    const prevMobile = readRawMobileRecord(vault);
+    const preserved: Record<string, unknown> = {};
+    if (prevMobile) {
+      if (typeof prevMobile.assetSourceUrl === "string" && prevMobile.assetSourceUrl.trim()) {
+        preserved.assetSourceUrl = prevMobile.assetSourceUrl;
+      }
+      const keptOverrides = extractCleanVoiceOverrides(prevMobile.voiceOverrides);
+      if (keptOverrides) {
+        preserved.voiceOverrides = keptOverrides;
+      }
+    }
+    if (Object.keys(preserved).length > 0) {
+      vault.set(mobilePhysicalKey, JSON.stringify(preserved));
+    } else {
+      vault.remove(mobilePhysicalKey);
+    }
 
     const prevRaw = vault.getString(compatPhysicalKey);
     if (prevRaw) {

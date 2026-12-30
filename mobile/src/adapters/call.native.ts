@@ -9,11 +9,9 @@
 // - Network switch monitoring via `@react-native-community/netinfo`
 // - Global audio arbitration (`audioCoordinator`) preventing 2 s teardown races across redials
 
-import notifee, { AndroidForegroundServiceType, AndroidImportance } from "@notifee/react-native";
 import { PipecatClient, TransportStartError } from "@pipecat-ai/client-js";
 import { RNSmallWebRTCTransport } from "@pipecat-ai/react-native-small-webrtc-transport";
 import NetInfo, { type NetInfoState } from "@react-native-community/netinfo";
-import { AppState, Platform } from "react-native";
 
 import {
   ApiError,
@@ -29,129 +27,43 @@ import { callOwnKeys } from "@/lib/localOwnKeys";
 import { acquireAudio, isGenerationCurrent } from "@mobile/adapters/audioCoordinator";
 import {
   getCallSpeakerEnabled,
-  RELEASE_AFTER_MS,
-  RNMicrophone,
+  registerAndroidCallForegroundService,
+  registerLocalSpeakerHandler,
   setCallSpeakerEnabled,
+  startAndroidCallForegroundService,
+  stopAndroidCallForegroundService,
+  type Call,
+  type CallHandlers,
   type MicInUse,
-} from "@mobile/adapters/rnMicrophone";
-import { getActiveServerOrigin } from "@mobile/runtime/storage";
-
-export type { MicInUse };
-export { getCallSpeakerEnabled, setCallSpeakerEnabled };
-
+} from "@mobile/adapters/callPlatform";
 import { SPEAKING, type Speaking } from "@mobile/adapters/callTypes";
-export { SPEAKING, type Speaking };
+import { RELEASE_AFTER_MS, RNMicrophone } from "@mobile/adapters/rnMicrophone";
+import { startLocalCall } from "@mobile/engine/voice/localCall";
+import { getActiveServerOrigin, getAppMode } from "@mobile/runtime/storage";
 
-export type CallHandlers = {
-  /** The microphone is open, the call still dialing. On phones opening it puts the system into
-   * call audio, which cuts off whatever is playing for a moment; sounds started from now on are
-   * not cut off by it. */
-  onMicOpen: () => void;
-  onEvent: (event: CallEvent) => void;
-  /** What the user is saying so far; empty once the utterance is complete. */
-  onHearing: (text: string) => void;
-  /** The character's speech, to play. */
-  onCharacterAudio: (track: MediaStreamTrack) => void;
-  /** The call ended without the user hanging up. */
-  onDropped: () => void;
-  /** The microphone in use was unplugged; the call goes on with the system default in its
-   * place, or with no microphone (null) if none could be opened. */
-  onMicLost: (now: MicInUse | null) => void;
+export {
+  getCallSpeakerEnabled,
+  registerAndroidCallForegroundService,
+  registerLocalSpeakerHandler,
+  setCallSpeakerEnabled,
+  SPEAKING,
+  startAndroidCallForegroundService,
+  stopAndroidCallForegroundService,
 };
-
-/** A call that has connected: the character can hear and speak (GLOSSARY.md「接通」). */
-export type Call = {
-  /** How long the call may last, in seconds; null for no limit. */
-  maxSeconds: number | null;
-  /** On the user's own keys alone, so it does not count towards the hourly limit. */
-  exempt: boolean;
-  /** Say something by typing it; the character answers in the call. */
-  sendText: (text: string) => void;
-  /** Whether the character's replies are voiced (GLOSSARY.md「只看文字」). */
-  setTextOnly: (textOnly: boolean) => void;
-  /** Turn the microphone's track on or off (GLOSSARY.md「麦克风静音」). */
-  setMicEnabled: (enabled: boolean) => void;
-  /** The microphone the call connected with. */
-  mic: MicInUse;
-  /** Send from another microphone without interrupting the call, muted if it was.
-   * Fails with MicUnavailable, keeping the one in use, if it cannot be opened. */
-  switchMic: (micId: string) => Promise<MicInUse>;
-  /** The user hangs up: the backend is told so, for the call's activity record (GLOSSARY
-   * 「运行记录」), just before the connection closes. */
-  hangUp: () => Promise<void>;
-  /** The page is left: the connection just closes. */
-  leave: () => Promise<void>;
-};
+export type { Call, CallHandlers, MicInUse, Speaking };
 
 const HANG_UP_GRACE_MS = 150;
-const CALL_CHANNEL_ID = "eidolon-active-call";
-const CALL_FGS_NOTIFICATION_ID = "eidolon-call-fgs";
 
-let fgsHandlerRegistered = false;
-let resolveActiveFgsTask: (() => void) | null = null;
-let activeFgsGeneration: number | null = null;
-
-/** Registers the Notifee foreground service runner once at app startup (safe to call repeatedly). */
-export function registerAndroidCallForegroundService(): void {
-  if (Platform.OS !== "android" || fgsHandlerRegistered) return;
-  fgsHandlerRegistered = true;
-  notifee.registerForegroundService(() => {
-    return new Promise<void>((resolve) => {
-      resolveActiveFgsTask?.();
-      resolveActiveFgsTask = resolve;
-    });
-  });
+function createAbortError(): Error {
+  return Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
 }
 
-async function startAndroidCallForegroundService(generation: number): Promise<void> {
-  if (Platform.OS !== "android") return;
-  // Android 14+ forbids starting a `microphone` FGS from the background.
-  if (AppState.currentState !== "active") return;
-  if (activeFgsGeneration === generation) return;
-
-  registerAndroidCallForegroundService();
-  try {
-    await notifee.createChannel({
-      id: CALL_CHANNEL_ID,
-      name: "语音通话",
-      importance: AndroidImportance.LOW,
-    });
-    await notifee.displayNotification({
-      id: CALL_FGS_NOTIFICATION_ID,
-      title: "正在语音通话",
-      body: "返回应用可查看通话界面",
-      android: {
-        channelId: CALL_CHANNEL_ID,
-        asForegroundService: true,
-        ongoing: true,
-        foregroundServiceTypes: [AndroidForegroundServiceType.FOREGROUND_SERVICE_TYPE_MICROPHONE],
-      },
-    });
-    activeFgsGeneration = generation;
-  } catch {
-    // Do not abort an active foreground call if notification permissions/FGS start are restricted.
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err && typeof err === "object" && "name" in err) {
+    return (err as { name?: unknown }).name === "AbortError";
   }
-}
-
-async function stopAndroidCallForegroundService(generation: number): Promise<void> {
-  if (Platform.OS !== "android") return;
-  if (activeFgsGeneration !== generation || !isGenerationCurrent(generation)) return;
-
-  activeFgsGeneration = null;
-  const resolveTask = resolveActiveFgsTask;
-  resolveActiveFgsTask = null;
-  resolveTask?.();
-
-  try {
-    await notifee.stopForegroundService();
-  } catch {
-    // Ignore when already stopped.
-  }
-  try {
-    await notifee.cancelNotification(CALL_FGS_NOTIFICATION_ID);
-  } catch {
-    // Ignore when already cleared.
-  }
+  return false;
 }
 
 // Ensures Pipecat's internal `fetch()` calls to `/api/offer` (offer POST & ICE candidate PATCH)
@@ -206,15 +118,27 @@ function installOfferCredentialsGuard(offerUrl: string): () => void {
   };
 }
 
-/** Connects a native WebRTC call, matching the exact signature and error contract of web `startCall`. */
+/** Connects a native voice call (local direct engine in Local mode, WebRTC in Remote mode). */
 export async function startCall(
   conversationId: string,
   preferences: CallPreferences,
   handlers: CallHandlers,
   userId: string,
+  signal?: AbortSignal,
 ): Promise<Call> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  if (getAppMode() === "local") {
+    return startLocalCall(conversationId, preferences, handlers, userId, signal);
+  }
+
   const { ownKeys, services } = callOwnKeys(userId);
   const { iceServers, maxCallSeconds, callExempt } = await getCallSetup(conversationId, services);
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
 
   const origin = getActiveServerOrigin();
   if (!origin) {
@@ -226,16 +150,35 @@ export async function startCall(
   if (!audioGrant) {
     throw new Error("无法获取通话音频会话，请稍后再试");
   }
+  if (signal?.aborted || !audioGrant.isCurrent()) {
+    audioGrant.release();
+    throw createAbortError();
+  }
 
   let microphone: RNMicrophone;
   try {
-    microphone = await RNMicrophone.open(preferences.micId, { generation: audioGrant.generation });
+    microphone = await RNMicrophone.open(preferences.micId, {
+      generation: audioGrant.generation,
+      speaker: getCallSpeakerEnabled(),
+    });
   } catch (err) {
     audioGrant.release();
     throw err;
   }
 
+  if (signal?.aborted || !audioGrant.isCurrent()) {
+    await microphone.disconnect({ immediate: true }).catch(() => {});
+    audioGrant.release();
+    throw createAbortError();
+  }
+
   await startAndroidCallForegroundService(audioGrant.generation);
+  if (signal?.aborted || !audioGrant.isCurrent()) {
+    await stopAndroidCallForegroundService(audioGrant.generation).catch(() => {});
+    await microphone.disconnect({ immediate: true }).catch(() => {});
+    audioGrant.release();
+    throw createAbortError();
+  }
   handlers.onMicOpen();
 
   let hungUp = false;
@@ -333,19 +276,49 @@ export async function startCall(
       },
     });
 
-    await client.connect({
+    const connectPromise = client.connect({
       webrtcRequestParams: {
         endpoint: offerUrl,
         headers: apiHeaders(),
         requestData: requestData as never,
       },
     });
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          reject(createAbortError());
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        connectPromise.then(
+          () => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    } else {
+      await connectPromise;
+    }
     wipeOwnKeys();
+    if (signal?.aborted || !audioGrant.isCurrent()) {
+      throw createAbortError();
+    }
   } catch (e) {
     hungUp = true;
     wipeOwnKeys();
     await client?.disconnect().catch(() => {});
     await teardown(true);
+    if (isAbortError(e, signal)) {
+      throw e instanceof Error ? e : createAbortError();
+    }
     throw await explain(e);
   }
 

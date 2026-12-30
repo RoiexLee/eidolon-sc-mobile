@@ -56,6 +56,29 @@ function ensureRouter(): LocalRouter {
   }
 }
 
+/** Registers an AbortController with the local engine lifecycle so mode switches abort it cleanly. */
+export function registerLocalAbort(controller: AbortController): () => void {
+  return registerAbort(controller);
+}
+
+/** Returns the shared LocalConversationEngine instance, sharing SQLite with chat and local calls. */
+export async function getOrCreateLocalEngine(): Promise<LocalConversationEngine> {
+  if (pendingDispose) {
+    await pendingDispose;
+  }
+  ensureRouter();
+  return engine!;
+}
+
+/** Returns the shared LocalStore instance, sharing SQLite with chat and local calls. */
+export async function getOrCreateLocalStore(): Promise<LocalStore> {
+  if (pendingDispose) {
+    await pendingDispose;
+  }
+  ensureRouter();
+  return store!;
+}
+
 /** Dispatches an in-process `/api/*` request to the lazy-initialized LocalRouter. */
 export async function handleLocalApiRequest(
   path: string,

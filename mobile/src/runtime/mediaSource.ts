@@ -31,6 +31,11 @@ export function resolveMediaSource(url: string | null | undefined): ResolvedMedi
     return lookupBundledAsset(url);
   }
 
+  if (url.startsWith("/gifts/")) {
+    const bundledGift = lookupBundledAsset(`bundle://${url.slice(1)}`);
+    if (bundledGift !== undefined) return bundledGift;
+  }
+
   if (url.startsWith("file://")) {
     return { uri: url };
   }

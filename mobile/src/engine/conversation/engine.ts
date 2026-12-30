@@ -5,7 +5,12 @@
 // conversation titling on the 3rd user turn.
 
 import type { TurnEvent } from "@/lib/api";
-import { formatReply, ReplyStreamParser } from "@mobile/engine/conversation/replyFormat";
+import type { ReasoningEffort as FrontendReasoningEffort } from "@/lib/reasoningEffort";
+import {
+  formatReply,
+  ReplyStreamParser,
+  type ReplyParserEvent,
+} from "@mobile/engine/conversation/replyFormat";
 import { generateConversationTitle, TITLED_AT } from "@mobile/engine/conversation/titles";
 import type { LocalStore } from "@mobile/engine/db/store";
 import { streamLlmChat } from "@mobile/engine/llm/client";
@@ -15,6 +20,7 @@ import {
   type LlmMessage,
   type LlmUsage,
   type LocalLlmSettings,
+  type ReasoningEffort,
 } from "@mobile/engine/llm/types";
 import { buildSystemPrompt } from "@mobile/engine/prompt/builder";
 import {
@@ -44,6 +50,12 @@ export interface LocalConversationEngineOptions {
 export interface RunTurnOptions {
   signal?: AbortSignal;
   timeZone?: string;
+  /** Whether this turn is part of a realtime local voice call. */
+  forCall?: boolean;
+  /** Called once per completed reply segment with its voiced Japanese text (delivery cues intact). */
+  onSegmentComplete?: (segment: number, voicedJa: string) => void;
+  /** Optional call-specific reasoning effort overriding `settings.chat.reasoningEffort`. */
+  callReasoningEffort?: ReasoningEffort | FrontendReasoningEffort | null;
 }
 
 function isAbortError(err: unknown, signal?: AbortSignal): boolean {
@@ -245,10 +257,50 @@ export class LocalConversationEngine {
 
     const messages = assembleMessages(builtPrompt.messages, priorHistory, trimmed);
     const parser = new ReplyStreamParser();
+    const voicedBySegment = new Map<number, string>();
+    const completedSegments = new Set<number>();
     let usage: LlmUsage | undefined;
 
+    const chatConfig: LlmEndpointConfig =
+      opts?.forCall && opts.callReasoningEffort !== undefined
+        ? {
+            ...settings.chat,
+            reasoningEffort:
+              opts.callReasoningEffort === "max"
+                ? "xhigh"
+                : opts.callReasoningEffort,
+          }
+        : settings.chat;
+
+    const handleParsedEvent = (parsed: ReplyParserEvent): TurnEvent | null => {
+      if (parsed.type === "speech-delta") {
+        voicedBySegment.set(
+          parsed.segment,
+          (voicedBySegment.get(parsed.segment) ?? "") + parsed.text,
+        );
+        return null;
+      }
+      if (parsed.type === "segment-complete") {
+        if (opts?.onSegmentComplete && !completedSegments.has(parsed.segment)) {
+          completedSegments.add(parsed.segment);
+          const voicedJa = voicedBySegment.get(parsed.segment) ?? "";
+          opts.onSegmentComplete(parsed.segment, voicedJa);
+        }
+        return null;
+      }
+      if (parsed.type === "delta") {
+        return {
+          type: "delta",
+          segment: parsed.segment,
+          lang: parsed.lang,
+          text: parsed.text,
+        };
+      }
+      return null;
+    };
+
     try {
-      for await (const event of streamLlmChat(settings.chat, {
+      for await (const event of streamLlmChat(chatConfig, {
         messages,
         signal: opts?.signal,
         fetchImpl: this.fetchImpl,
@@ -258,14 +310,8 @@ export class LocalConversationEngine {
         }
         if (event.type === "text") {
           for (const parsed of parser.feed(event.text)) {
-            if (parsed.type === "delta") {
-              yield {
-                type: "delta",
-                segment: parsed.segment,
-                lang: parsed.lang,
-                text: parsed.text,
-              };
-            }
+            const turnEvent = handleParsedEvent(parsed);
+            if (turnEvent) yield turnEvent;
           }
         } else if (event.type === "usage") {
           usage = event.usage;
@@ -273,14 +319,8 @@ export class LocalConversationEngine {
       }
 
       for (const parsed of parser.finish()) {
-        if (parsed.type === "delta") {
-          yield {
-            type: "delta",
-            segment: parsed.segment,
-            lang: parsed.lang,
-            text: parsed.text,
-          };
-        }
+        const turnEvent = handleParsedEvent(parsed);
+        if (turnEvent) yield turnEvent;
       }
     } catch (err) {
       if (isAbortError(err, opts?.signal)) {
