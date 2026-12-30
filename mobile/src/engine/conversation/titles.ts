@@ -4,6 +4,7 @@ import { stripDeliveryCues } from "@mobile/engine/conversation/deliveryCues";
 import { parseReplyText } from "@mobile/engine/conversation/replyFormat";
 import { completeLlmChat } from "@mobile/engine/llm/client";
 import type { LlmEndpointConfig, LlmMessage } from "@mobile/engine/llm/types";
+import type { ServiceStatusTracker } from "@mobile/engine/serviceStatus";
 
 export const TITLED_AT = 3;
 export const MAX_TITLE_LENGTH = 16;
@@ -76,9 +77,18 @@ function summarizeAssistantLine(content: string): string {
   return stripDeliveryCues(content);
 }
 
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err && typeof err === "object" && "name" in err) {
+    return (err as { name?: unknown }).name === "AbortError";
+  }
+  return false;
+}
+
 /**
  * Generates a short Chinese title for the conversation's opening turns using `config`.
  * Returns `null` on empty output or any non-fatal LLM/network error so callers never crash.
+ * When `statusTracker` is provided, reports `"memory_llm"` health on completion/failure.
  */
 export async function generateConversationTitle(
   config: LlmEndpointConfig,
@@ -86,6 +96,7 @@ export async function generateConversationTitle(
   history: Array<{ role: "user" | "assistant"; content: string }>,
   fetchImpl?: typeof fetch,
   signal?: AbortSignal,
+  statusTracker?: Pick<ServiceStatusTracker, "record"> | null,
 ): Promise<string | null> {
   const turns = firstTurns(history);
   if (turns.length === 0) return null;
@@ -112,8 +123,13 @@ export async function generateConversationTitle(
       fetchImpl,
       signal,
     });
-    return cleanConversationTitle(result.text);
-  } catch {
+    const title = cleanConversationTitle(result.text);
+    statusTracker?.record("memory_llm", true);
+    return title;
+  } catch (err) {
+    if (!isAbortError(err, signal)) {
+      statusTracker?.record("memory_llm", false);
+    }
     return null;
   }
 }

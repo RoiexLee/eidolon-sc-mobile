@@ -7,7 +7,11 @@ import {
   streamLlmChat,
   testLlmConnection,
 } from "@mobile/engine/llm/client";
-import { listOpenAiModels, streamOpenAiChat } from "@mobile/engine/llm/openaiCompat";
+import {
+  listOpenAiModels,
+  streamOpenAiChat,
+  streamOpenAiResponses,
+} from "@mobile/engine/llm/openaiCompat";
 import {
   findProviderPreset,
   LLM_PROVIDER_PRESETS,
@@ -17,6 +21,7 @@ import {
   LlmClientError,
   type LlmEndpointConfig,
   type LlmStreamEvent,
+  type LlmToolDefinition,
 } from "@mobile/engine/llm/types";
 
 const encoder = new TextEncoder();
@@ -553,5 +558,309 @@ describe("unified client facade", () => {
     expect(() =>
       streamLlmChat({ ...cfg, apiKey: "" }, { messages: [{ role: "user", content: "hi" }] }),
     ).toThrow(LlmClientError);
+  });
+});
+
+describe("lightweight tool calling across OpenAI / Responses / Anthropic", () => {
+  const sampleTools: LlmToolDefinition[] = [
+    {
+      name: "look_up_weather",
+      description: "查看今天天气",
+      parameters: { type: "object", properties: {} },
+    },
+  ];
+
+  it("serializes tools, tool_calls, and tool role messages and parses streamed tool_call chunks in OpenAI Chat Completions", async () => {
+    const sse = [
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_w1",
+                  type: "function",
+                  function: { name: "look_up_weather", arguments: '{"city":' },
+                },
+              ],
+            },
+          },
+        ],
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  function: { arguments: '"tokyo"}' },
+                  extra_content: { google: { thought_signature: "sig-1" } },
+                },
+              ],
+            },
+          },
+        ],
+      })}\n\n`,
+      `data: [DONE]\n\n`,
+    ].join("");
+
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body.tools).toEqual([
+        {
+          type: "function",
+          function: {
+            name: "look_up_weather",
+            description: "查看今天天气",
+            parameters: { type: "object", properties: {} },
+          },
+        },
+      ]);
+      expect(body.tool_choice).toBe("auto");
+      expect(body.messages[1]).toEqual({
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "call_prev",
+            type: "function",
+            function: { name: "look_up_weather", arguments: "{}" },
+          },
+        ],
+      });
+      expect(body.messages[2]).toEqual({
+        role: "tool",
+        tool_call_id: "call_prev",
+        name: "look_up_weather",
+        content: "晴，22°C",
+      });
+      return makeChunkedResponse(splitBytes(sse, 11));
+    });
+
+    const events: LlmStreamEvent[] = [];
+    for await (const ev of streamOpenAiChat(
+      {
+        providerId: "openai",
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-tool-test",
+        model: "gpt-4.1-mini",
+      },
+      {
+        messages: [
+          { role: "user", content: "外面天气怎么样" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "call_prev", name: "look_up_weather", arguments: {} }],
+          },
+          {
+            role: "tool",
+            toolCallId: "call_prev",
+            name: "look_up_weather",
+            content: "晴，22°C",
+          },
+        ],
+        tools: sampleTools,
+        toolChoice: "auto",
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      },
+    )) {
+      events.push(ev);
+    }
+
+    expect(events).toEqual([
+      {
+        type: "tool_call",
+        call: {
+          id: "call_w1",
+          name: "look_up_weather",
+          arguments: { city: "tokyo" },
+          extraContent: { google: { thought_signature: "sig-1" } },
+        },
+      },
+    ]);
+  });
+
+  it("preserves upstream httpStatus 400 vs 401 on LlmClientError", async () => {
+    const fetch400 = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ error: { message: "tools not supported" } }), { status: 400 }),
+    );
+    await expect(
+      completeLlmChat(
+        {
+          providerId: "custom",
+          protocol: "openai",
+          baseUrl: "https://relay.example.com/v1",
+          apiKey: "sk-test",
+          model: "custom-model",
+        },
+        {
+          messages: [{ role: "user", content: "hi" }],
+          tools: sampleTools,
+          fetchImpl: fetch400 as unknown as typeof fetch,
+        },
+      ),
+    ).rejects.toMatchObject({ status: 422, code: "own_key", httpStatus: 400 });
+  });
+
+  it("serializes and streams function_call / function_call_output in OpenAI Responses API", async () => {
+    const sse = [
+      `data: ${JSON.stringify({
+        type: "response.output_item.added",
+        output_index: 0,
+        item: { type: "function_call", call_id: "fc_1", name: "look_up_weather", arguments: "" },
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        type: "response.function_call_arguments.delta",
+        output_index: 0,
+        delta: '{"unit":"c"}',
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        type: "response.completed",
+        response: { usage: { input_tokens: 40, output_tokens: 12 } },
+      })}\n\n`,
+    ].join("");
+
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      expect(String(url)).toBe("https://api.openai.com/v1/responses");
+      const body = JSON.parse(String(init?.body));
+      expect(body.tools).toEqual([
+        {
+          type: "function",
+          name: "look_up_weather",
+          description: "查看今天天气",
+          parameters: { type: "object", properties: {} },
+        },
+      ]);
+      expect(body.input).toEqual([
+        { role: "user", content: "天气呢" },
+        { type: "function_call", call_id: "fc_0", name: "look_up_weather", arguments: "{}" },
+        { type: "function_call_output", call_id: "fc_0", output: "晴" },
+      ]);
+      return makeChunkedResponse(splitBytes(sse, 17));
+    });
+
+    const events: LlmStreamEvent[] = [];
+    for await (const ev of streamOpenAiResponses(
+      {
+        providerId: "openai",
+        protocol: "responses",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-resp-test",
+        model: "gpt-5",
+      },
+      {
+        messages: [
+          { role: "system", content: "系统设定" },
+          { role: "user", content: "天气呢" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "fc_0", name: "look_up_weather", arguments: {} }],
+          },
+          { role: "tool", toolCallId: "fc_0", name: "look_up_weather", content: "晴" },
+        ],
+        tools: sampleTools,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      },
+    )) {
+      events.push(ev);
+    }
+
+    expect(events).toEqual([
+      { type: "usage", usage: { inputTokens: 40, outputTokens: 12 } },
+      {
+        type: "tool_call",
+        call: { id: "fc_1", name: "look_up_weather", arguments: { unit: "c" } },
+      },
+    ]);
+  });
+
+  it("serializes Anthropic tool_use / tool_result blocks and parses streamed input_json_delta", async () => {
+    const sse = [
+      `event: content_block_start\ndata: ${JSON.stringify({
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "tool_use", id: "toolu_1", name: "look_up_weather", input: {} },
+      })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "input_json_delta", partial_json: '{"scope":' },
+      })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "input_json_delta", partial_json: '"today"}' },
+      })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ].join("");
+
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body.tools).toEqual([
+        {
+          name: "look_up_weather",
+          description: "查看今天天气",
+          input_schema: { type: "object", properties: {} },
+        },
+      ]);
+      expect(body.tool_choice).toEqual({ type: "auto" });
+      expect(body.messages).toEqual([
+        { role: "user", content: "今天冷吗" },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_0", name: "look_up_weather", input: {} }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_0", content: "多云，18°C" }],
+        },
+      ]);
+      return makeChunkedResponse(splitBytes(sse, 13));
+    });
+
+    const events: LlmStreamEvent[] = [];
+    for await (const ev of streamAnthropicChat(
+      {
+        providerId: "anthropic",
+        protocol: "anthropic",
+        baseUrl: "https://api.anthropic.com/v1",
+        apiKey: "sk-ant-tools",
+        model: "claude-sonnet-4-5",
+      },
+      {
+        messages: [
+          { role: "user", content: "今天冷吗" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "toolu_0", name: "look_up_weather", arguments: {} }],
+          },
+          {
+            role: "tool",
+            toolCallId: "toolu_0",
+            name: "look_up_weather",
+            content: "多云，18°C",
+          },
+        ],
+        tools: sampleTools,
+        toolChoice: "auto",
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      },
+    )) {
+      events.push(ev);
+    }
+
+    expect(events).toEqual([
+      {
+        type: "tool_call",
+        call: { id: "toolu_1", name: "look_up_weather", arguments: { scope: "today" } },
+      },
+    ]);
   });
 });

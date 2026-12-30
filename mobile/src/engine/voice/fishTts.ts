@@ -168,17 +168,24 @@ export function buildPronunciationDictionary(
   return items.length > 0 ? [{ items }] : [];
 }
 
-/** Maps call audio quality presets to Fish Audio synthesis sample rates (Hz). */
+/** Maps call audio quality presets to Fish Audio MP3-supported sample rates (32000 or 44100 Hz). */
 export function sampleRateForQuality(quality: CallQuality): number {
   switch (quality) {
-    case "low":
-      return 16000;
     case "high":
       return 44100;
+    case "low":
     case "standard":
     default:
-      return 24000;
+      return 32000;
   }
+}
+
+/** Clamps any requested sample rate to Fish Audio's supported `audio/mpeg` rates (32000 / 44100). */
+export function normalizeFishMp3SampleRate(sampleRate?: number | null): 32000 | 44100 {
+  if (typeof sampleRate === "number" && Number.isFinite(sampleRate) && sampleRate >= 44100) {
+    return 44100;
+  }
+  return 32000;
 }
 
 /**
@@ -204,7 +211,7 @@ export async function synthesizeFishTts(opts: SynthesizeFishTtsOptions): Promise
     text: preparedText,
     reference_id: voiceId,
     format: "mp3",
-    sample_rate: opts.sampleRate ?? 24000,
+    sample_rate: normalizeFishMp3SampleRate(opts.sampleRate),
     mp3_bitrate: MP3_BITRATE,
     latency: opts.latency ?? "balanced",
   };

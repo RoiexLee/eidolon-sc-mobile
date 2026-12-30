@@ -54,6 +54,8 @@ vi.mock("@notifee/react-native", () => ({
 
 vi.mock("@mobile/runtime/engineContainer", () => ({
   handleLocalApiRequest: vi.fn(),
+  getLocalServiceStatusTracker: vi.fn(() => null),
+  registerLocalAbort: vi.fn(() => () => {}),
 }));
 
 vi.mock("@mobile/runtime/storage", () => ({
@@ -62,6 +64,8 @@ vi.mock("@mobile/runtime/storage", () => ({
   getActiveBearerToken: () => null,
 }));
 
+import type { CallEvent } from "@/lib/api";
+import type { Rewarded } from "@/lib/rewards";
 import { acquireAudio, resetAudioCoordinator } from "@mobile/adapters/audioCoordinator";
 import {
   BARS,
@@ -75,9 +79,11 @@ import type { PublicCatalog } from "@mobile/engine/catalogTypes";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
+import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import { LlmClientError, type LocalLlmSettings } from "@mobile/engine/llm/types";
 import { listBundledCharacters } from "@mobile/engine/prompt/catalog";
 import { clearWeatherCacheForTest } from "@mobile/engine/prompt/weather";
+import { createServiceStatusTracker } from "@mobile/engine/serviceStatus";
 import {
   buildPronunciationDictionary,
   checkFishAudioKey,
@@ -93,6 +99,11 @@ import {
   HOT_WORD_WEIGHT,
   LATIN_HOT_WORD_WEIGHT,
 } from "@mobile/engine/voice/hotWords";
+import {
+  decideEmotionAndNod,
+  judgeCallSegmentEmotion,
+  startLocalCall,
+} from "@mobile/engine/voice/localCall";
 import { OrderedTtsPlayer } from "@mobile/engine/voice/orderedTtsPlayer";
 import {
   BAILIAN_PACKET_BYTES,
@@ -104,6 +115,7 @@ import {
   SONIOX_MODELS_URL,
   SONIOX_STT_MODEL,
   SONIOX_WS_URL,
+  type LocalSttCallbacks,
 } from "@mobile/engine/voice/sttClient";
 
 // --- Shared WebSocket mock ---
@@ -315,8 +327,8 @@ describe("fishTts", () => {
   });
 
   it("maps call quality presets to expected sample rates", () => {
-    expect(sampleRateForQuality("low")).toBe(16000);
-    expect(sampleRateForQuality("standard")).toBe(24000);
+    expect(sampleRateForQuality("low")).toBe(32000);
+    expect(sampleRateForQuality("standard")).toBe(32000);
     expect(sampleRateForQuality("high")).toBe(44100);
   });
 
@@ -1497,5 +1509,289 @@ describe("LlmClientError sanity", () => {
     expect(err).toBeInstanceOf(Error);
     expect(err.status).toBe(422);
     expect(err.code).toBe("own_key");
+  });
+});
+
+describe("localCall emotion judging, status tracking, call session logging, rewards, and affinity hang-up", () => {
+  beforeEach(() => {
+    resetAudioCoordinator();
+    clearWeatherCacheForTest();
+  });
+
+  afterEach(() => {
+    resetAudioCoordinator();
+  });
+
+  it("maps all 7 canonical emotions and nod decisions respecting minProbability threshold", async () => {
+    expect(
+      decideEmotionAndNod(
+        {
+          emotion: { probabilities: { 平静: 0.1, 害羞: 0.82, 开心: 0.08 } },
+          nod: { probabilities: { 同意: 0.76, 否定: 0.04, 都不是: 0.2 } },
+        },
+        0.5,
+      ),
+    ).toEqual({ emotion: "shy", nod: "yes" });
+
+    // Below threshold falls back to calm / null
+    expect(
+      decideEmotionAndNod(
+        {
+          emotion: { probabilities: { 惊讶: 0.42, 思考: 0.35 } },
+          nod: { probabilities: { 否定: 0.49, 都不是: 0.4 } },
+        },
+        0.5,
+      ),
+    ).toEqual({ emotion: "calm", nod: null });
+
+    // Judge failure returns null silently without throwing
+    const failRes = await judgeCallSegmentEmotion(
+      {
+        provider: "jev",
+        apiKey: "sk-judge",
+        baseUrl: "https://judge.example.com/v1",
+        model: "typesafe/jev-1.16",
+      },
+      {
+        characterName: "櫻木真乃",
+        userSaid: "你好",
+        before: [],
+        segment: { ja: "おはよう", zh: "早安" },
+      },
+      { fetchImpl: (async () => new Response("err", { status: 500 })) as unknown as typeof fetch },
+    );
+    expect(failRes).toBeNull();
+  });
+
+  it("tracks STT/TTS health, emits concurrent emotion events, hangs up after parting speech, logs call with conversationId, and notifies call-time achievement rewards", async () => {
+    const store = new LocalStore(openNodeSqlite(":memory:"));
+    // Keep normal-day FED_UP_AT (12.0) deterministic so turn 1 warns and turn 2 hangs up.
+    await store.setLocalPref("cycles_enabled", "0");
+    const characterId = listBundledCharacters()[0].id;
+    const conv = await store.createConversation(characterId);
+    const statusTracker = createServiceStatusTracker();
+
+    let fakeNowMs = Date.parse("2026-05-10T10:00:00.000Z");
+    const encoder = new TextEncoder();
+    const enhancementKeys: LocalEnhancementKeys = {
+      judge: {
+        provider: "jev",
+        apiKey: "sk-judge-call",
+        baseUrl: "https://judge.example.com/v1",
+        model: "typesafe/jev-1.16",
+      },
+    };
+    const llmSettings: LocalLlmSettings = {
+      chat: {
+        providerId: "openai",
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-chat-call",
+        model: "gpt-4.1-mini",
+      },
+    };
+
+    let judgeTurnCount = 0;
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.includes("api.open-meteo.com")) {
+        return new Response("{}", { status: 500 });
+      }
+      if (target.endsWith("/systemone")) {
+        const body = JSON.parse(String(init?.body)) as { questions?: Record<string, unknown> };
+        if (body.questions && "emotion" in body.questions) {
+          return new Response(
+            JSON.stringify({
+              answers: {
+                emotion: { probabilities: { 生气: 0.91, 平静: 0.09 } },
+                nod: { probabilities: { 否定: 0.88, 都不是: 0.12 } },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        judgeTurnCount += 1;
+        return new Response(
+          JSON.stringify({
+            answers: {
+              affinity: { probabilities: { "0": 0.98, "1": 0.01, "2": 0.01, "3": 0.0, "4": 0.0 } },
+              out_of_line: { noul: 0.99 },
+              manipulation: { noul: 0.01 },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target.startsWith(FISH_TTS_HTTP_URL)) {
+        return new Response(new Uint8Array([0x49, 0x44, 0x33, 1]).buffer, {
+          status: 200,
+          headers: { "content-type": "audio/mpeg" },
+        });
+      }
+      if (target.endsWith("/chat/completions")) {
+        const sse =
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content:
+                    judgeTurnCount === 1
+                      ? "<ja>ちょっとひどいよ…</ja><zh>有点过分哦……</zh>"
+                      : "<ja>もう切るね。</ja><zh>我先挂电话了。</zh>",
+                },
+              },
+            ],
+          })}\n\n` + "data: [DONE]\n\n";
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              ctrl.enqueue(encoder.encode(sse));
+              ctrl.close();
+            },
+          }) as unknown as BodyInit,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const engine = new LocalConversationEngine({
+      store,
+      getSettings: () => llmSettings,
+      getEnhancementKeys: () => enhancementKeys,
+      statusTracker,
+      enableMemoryExtraction: false,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => new Date(fakeNowMs),
+    });
+
+    const mockAudio = makeMockQueueAudioContext();
+    let sttCallbacks: LocalSttCallbacks | null = null;
+    const mockAudioApi = {
+      AudioManager: {
+        requestRecordingPermissions: vi.fn(async () => "Granted"),
+        setSystemOptions: vi.fn(),
+        setAudioSessionActivity: vi.fn(async () => {}),
+        setCommunicationDevice: vi.fn(async () => {}),
+        setInputDevice: vi.fn(async () => {}),
+      },
+      AudioRecorder: class {
+        onAudioReady() {
+          return { status: "success" as const };
+        }
+        onError() {}
+        clearOnAudioReady() {}
+        clearOnError() {}
+        async start() {
+          return { status: "success" as const };
+        }
+        async stop() {}
+      },
+    } as unknown as typeof import("react-native-audio-api");
+
+    const callEvents: CallEvent[] = [];
+    const callRewards: Rewarded[] = [];
+    let dropped = false;
+
+    const call = await startLocalCall(
+      conv.id,
+      { muted: false, quality: "standard", phoneTexture: false, micId: "" },
+      {
+        onMicOpen: () => {},
+        onEvent: (ev) => callEvents.push(ev),
+        onHearing: () => {},
+        onCharacterAudio: () => {},
+        onDropped: () => {
+          dropped = true;
+        },
+        onMicLost: () => {},
+      },
+      "local",
+      undefined,
+      {
+        store,
+        engine,
+        llmSettings,
+        ownKeys: {
+          stt: { provider: "soniox", api_key: "soniox-key" },
+          tts: { api_key: "fish-key", model: "s3-pro-free" },
+        },
+        getEnhancementKeys: () => enhancementKeys,
+        statusTracker,
+        audioApi: mockAudioApi,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        now: () => fakeNowMs,
+        hangUpStartGraceMs: 2000,
+        hangUpMaxWaitMs: 5000,
+        onCallRewarded: (r) => callRewards.push(r),
+        connectStt: async (opts) => {
+          sttCallbacks = opts.callbacks;
+          return {
+            sendPcm: () => {},
+            setMuted: () => {},
+            finalize: () => {},
+            close: async () => {},
+          };
+        },
+        createTtsPlayer: (opts) =>
+          new OrderedTtsPlayer({
+            ...opts,
+            createAudioContext: () => mockAudio.context,
+          }),
+      },
+    );
+
+    expect(sttCallbacks).not.toBeNull();
+    expect(statusTracker.snapshot(["stt"]).services).toEqual([{ service: "stt", status: "ok" }]);
+
+    // Turn 1 (warning): emits emotion + plays TTS
+    call.sendText("不太礼貌的话1");
+    await vi.waitFor(() => {
+      expect(mockAudio.enqueued).toHaveLength(1);
+      expect(callEvents.some((e) => e.type === "emotion" && e.reply === 1)).toBe(true);
+    });
+    expect(callEvents).toContainEqual({
+      type: "emotion",
+      reply: 1,
+      segment: 0,
+      emotion: "angry",
+      nod: "no",
+    });
+    expect(statusTracker.snapshot(["tts"]).services).toEqual([{ service: "tts", status: "ok" }]);
+    mockAudio.emitBufferEnded(mockAudio.enqueued[0].id, true);
+
+    // Advance call clock by 10 minutes (600s) to unlock `call_time` stage 1 achievement on hang-up.
+    fakeNowMs += 600_000;
+
+    // Turn 2 (triggers `hung_up`): must wait for her parting audio to finish before hanging up!
+    call.sendText("不太礼貌的话2");
+    await vi.waitFor(() => {
+      expect(mockAudio.enqueued).toHaveLength(2);
+      expect(callEvents.filter((e) => e.type === "done")).toHaveLength(2);
+    });
+    expect(dropped).toBe(false); // Still speaking her parting line!
+
+    // Finish parting segment playback -> call automatically emits `ended(she_hung_up)`, logs session, notifies reward, and drops.
+    mockAudio.emitBufferEnded(mockAudio.enqueued[1].id, true);
+    await vi.waitFor(() => {
+      expect(dropped).toBe(true);
+    });
+
+    const endedEv = callEvents.find((e) => e.type === "ended");
+    expect(endedEv?.type).toBe("ended");
+    if (endedEv?.type === "ended") {
+      expect(endedEv.reason).toBe("she_hung_up");
+      expect(endedEv.event?.kind).toBe("hung_up");
+    }
+
+    // Conversation itself remains open (`ended === false`), call log linked to `conversationId`, reward fired.
+    expect(store.getConversation(conv.id)?.ended).toBe(false);
+    const loggedCalls = store.listCallsForConversation(conv.id);
+    expect(loggedCalls).toHaveLength(1);
+    expect(loggedCalls[0].duration_s).toBe(600);
+    expect(callRewards).toHaveLength(1);
+    expect(callRewards[0].achievements.some((a) => a.achievement === "call_time")).toBe(true);
+
+    await store.close();
   });
 });

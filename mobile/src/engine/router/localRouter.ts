@@ -15,24 +15,31 @@ import type {
   SignInOptions,
   TurnEvent,
 } from "@/lib/api";
+import type { ServedBody } from "@/lib/barMixer";
+import type { VisitEvent } from "@/lib/barVisit";
 import type { Holiday } from "@/lib/calendar";
-import type { LLMOffer, LLMProvider } from "@/lib/llmProviders";
 import {
   DEFAULT_FISH_AUDIO_MODEL,
+  DEFAULT_IMAGE_BASE_URL,
   FISH_AUDIO_MODELS,
+  IMAGE_FORMATS,
   localOwnKeys,
   type FishAudioModel,
-  type LLMProtocol,
+  type LocalImage,
   type LocalOwnKeys,
 } from "@/lib/localOwnKeys";
-import {
-  REASONING_EFFORTS,
-  type EffortHint,
-  type ReasoningEffort as FrontendReasoningEffort,
-} from "@/lib/reasoningEffort";
+import { REASONING_EFFORTS } from "@/lib/reasoningEffort";
 import type { Placement } from "@/lib/schedule";
 import type { StatusService } from "@/lib/serviceStatus";
 import { STATS_RANGES, type StatsRange } from "@/lib/stats";
+import {
+  BarHttpError,
+  getBarStatus,
+  leaveBarVisit,
+  retryBarTurn,
+  serveBarDrink,
+  startBarVisit,
+} from "@mobile/engine/bar/bar";
 import { stripDeliveryCues, voicedText } from "@mobile/engine/conversation/deliveryCues";
 import {
   LocalConversationEngine,
@@ -127,11 +134,24 @@ import {
   useResetCard,
 } from "@mobile/engine/gameplay/gifts";
 import { computeLocalStats } from "@mobile/engine/gameplay/stats";
+import {
+  deleteLetter,
+  getLetterDetail,
+  getUnreadLetterCharacterIds,
+  listLetters,
+  markLetterPopped,
+  markLetterRead,
+  maybeTriggerLocalLetter,
+  synthesizeLetterVoiceBlock,
+} from "@mobile/engine/letters/letters";
 import { listLlmModels, testLlmConnection } from "@mobile/engine/llm/client";
 import {
-  findProviderPreset,
+  describeDynamicEffortHint,
+  listDynamicLlmProviders,
+  listDynamicProviderModels,
+} from "@mobile/engine/llm/modelsDev";
+import {
   findProviderPresetByBaseUrl,
-  LLM_PROVIDER_PRESETS,
   normalizeLlmBaseUrl,
 } from "@mobile/engine/llm/presets";
 import {
@@ -141,6 +161,32 @@ import {
   type LocalLlmSettings,
   type ReasoningEffort,
 } from "@mobile/engine/llm/types";
+import {
+  addMomentComment,
+  deleteMomentComment,
+  getMomentImage,
+  getUnseenMomentsCount,
+  isMomentsEnabled,
+  listMoments,
+  maybeTriggerLocalMoment,
+  MomentsHttpError,
+  setMomentLiked,
+  setMomentsEnabled,
+} from "@mobile/engine/moments/moments";
+import {
+  checkOwnImageKey,
+  generateImageBytes,
+  ImageGenerationError,
+} from "@mobile/engine/photos/imageGeneration";
+import {
+  buildNovelAiPrompt,
+  buildOpenAiImagePrompt,
+} from "@mobile/engine/photos/photoPrompt";
+import {
+  getPhotoImage,
+  getPhotoStatus,
+  listPhotosByMessageIds,
+} from "@mobile/engine/photos/photos";
 import {
   getBundledCharacter,
   getPublicCatalog,
@@ -181,6 +227,7 @@ import {
 } from "@mobile/engine/serviceStatus";
 import { checkFishAudioKey, synthesizeFishTts } from "@mobile/engine/voice/fishTts";
 import { checkBailianSttKey, checkSonioxSttKey } from "@mobile/engine/voice/sttClient";
+import { validateServerOrigin } from "@mobile/runtime/serverOrigin";
 
 const UNSUPPORTED_MESSAGE =
   "当前纯本地模式暂未开启此功能，可在设置中切换自托管服务器。";
@@ -216,8 +263,10 @@ export interface LocalRouterOptions {
   statusTracker?: ServiceStatusTracker;
   getEnhancementKeys?: () => LocalEnhancementKeys | null;
   setEnhancementKeys?: (keys: LocalEnhancementKeys) => Promise<void> | void;
-  /** Optional provider for local own keys (tts/stt) when `localStorage` is unavailable (Node/dev/tests). */
+  /** Optional provider for local own keys (tts/stt/image) when `localStorage` is unavailable (Node/dev/tests). */
   getOwnKeys?: () => LocalOwnKeys | null;
+  getAssetSourceUrl?: () => string | null;
+  setAssetSourceUrl?: (url: string | null) => Promise<void> | void;
   registerAbort?: (controller: AbortController) => () => void;
   fetchImpl?: typeof fetch;
   webSocketImpl?: typeof WebSocket;
@@ -264,6 +313,8 @@ function statusTextFor(status: number): string {
       return "Method Not Allowed";
     case 409:
       return "Conflict";
+    case 410:
+      return "Gone";
     case 413:
       return "Payload Too Large";
     case 422:
@@ -432,10 +483,58 @@ function normalizeProtocol(raw: unknown): LlmProtocol {
   return "openai";
 }
 
-function toUpstreamProtocol(protocol: LlmProtocol): LLMProtocol {
-  if (protocol === "anthropic") return "anthropic";
-  if (protocol === "responses") return "responses";
-  return "chat-completions";
+function validateAssetSourceUrl(
+  input: string,
+): { ok: true; url: string } | { ok: false; reason: string } {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "请输入资源源地址" };
+  }
+  const checked = validateServerOrigin(trimmed);
+  if (!checked.ok) {
+    return { ok: false, reason: checked.reason };
+  }
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return { ok: false, reason: "资源源地址格式无效" };
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return { ok: true, url: `${checked.origin}${cleanPath}` };
+}
+
+function parseValidLocalImage(raw: unknown): LocalImage | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const apiFormat = rec.api_format ?? rec.apiFormat;
+  if (!isOneOf(apiFormat, IMAGE_FORMATS)) return null;
+  const apiKey = trimString(pickField(rec, "api_key", "apiKey"));
+  const model = trimString(rec.model);
+  const rawBaseUrl = trimString(pickField(rec, "base_url", "baseUrl"));
+  const baseUrl = rawBaseUrl || (apiFormat === "novelai" ? DEFAULT_IMAGE_BASE_URL : "");
+  if (!apiKey || !model || !baseUrl) return null;
+  return {
+    api_format: apiFormat,
+    base_url: baseUrl,
+    api_key: apiKey,
+    model,
+  };
+}
+
+function mapImageCheckErrorStatus(err: ImageGenerationError): number {
+  if (err.reason === "timeout") return 502;
+  const msg = err.detail;
+  if (
+    msg.includes("请填写") ||
+    msg.includes("不支持") ||
+    msg.includes("无效") ||
+    /生图服务返回 (400|401|403|404)\b/.test(msg)
+  ) {
+    return 422;
+  }
+  return 502;
 }
 
 function normalizeReasoningEffort(raw: unknown): ReasoningEffort | null {
@@ -515,149 +614,6 @@ function parseOwnLlmInput(raw: unknown): ParsedOwnLlm {
     ...(extraChecked.value ? { extraBody: extraChecked.value } : {}),
   };
   return { kind: "present", config };
-}
-
-function listUpstreamLlmProviders(): LLMProvider[] {
-  return LLM_PROVIDER_PRESETS.filter(
-    (preset) => preset.id !== "custom" && preset.baseUrl.trim().length > 0,
-  ).map((preset) => ({
-    id: preset.id,
-    name: preset.name,
-    protocol: toUpstreamProtocol(preset.protocol),
-    base_url: preset.baseUrl,
-    base_urls: [preset.baseUrl],
-  }));
-}
-
-function listUpstreamLlmProviderModels(providerId: string): LLMOffer[] {
-  const preset = findProviderPreset(providerId);
-  if (!preset || !preset.baseUrl.trim()) {
-    return [];
-  }
-  const protocol = toUpstreamProtocol(preset.protocol);
-  return preset.models.map((m) => ({
-    model: m.id,
-    name: m.label,
-    protocol,
-    base_url: preset.baseUrl,
-  }));
-}
-
-function describeLocalEffortHint(
-  protocol: string,
-  baseUrl: string,
-  rawModel: string,
-): EffortHint | null {
-  const model = rawModel.trim();
-  if (!model) return null;
-
-  const isAnthropic = protocol === "anthropic";
-  const bare = model.toLowerCase().split("/").pop() ?? model.toLowerCase();
-  const matchedProvider = findProviderPresetByBaseUrl(baseUrl)?.id;
-  const openAiEfforts: FrontendReasoningEffort[] = isAnthropic
-    ? ["low", "medium", "high"]
-    : ["minimal", "low", "medium", "high"];
-
-  if (/^claude-(sonnet|opus|haiku)-4/.test(bare)) {
-    const efforts: FrontendReasoningEffort[] = /opus-4[-.]6/.test(bare)
-      ? ["low", "medium", "high", "max"]
-      : ["low", "medium", "high"];
-    return {
-      provider: matchedProvider ?? "anthropic",
-      model,
-      thinks: true,
-      efforts,
-      turns_off: isAnthropic ? "by_effort" : "by_switch",
-    };
-  }
-
-  if (/^(gpt-5|o1|o3|o4)/.test(bare)) {
-    const turnsOff = /^gpt-5\.[1-9]/.test(bare) ? "by_effort" : null;
-    const efforts: FrontendReasoningEffort[] = /^gpt-5\.[2-9]/.test(bare)
-      ? isAnthropic
-        ? ["low", "medium", "high", "xhigh"]
-        : ["minimal", "low", "medium", "high", "xhigh"]
-      : openAiEfforts;
-    return {
-      provider: matchedProvider ?? "openai",
-      model,
-      thinks: true,
-      efforts,
-      turns_off: turnsOff,
-    };
-  }
-
-  if (/^gpt-4(\.1|o)/.test(bare)) {
-    return {
-      provider: matchedProvider ?? "openai",
-      model,
-      thinks: false,
-      efforts: [],
-      turns_off: null,
-    };
-  }
-
-  if (/^gemini-2\.5-flash/.test(bare)) {
-    return {
-      provider: matchedProvider ?? "gemini",
-      model,
-      thinks: true,
-      efforts: openAiEfforts,
-      turns_off: "by_effort",
-    };
-  }
-
-  if (/^gemini-2\.5-pro/.test(bare)) {
-    return {
-      provider: matchedProvider ?? "gemini",
-      model,
-      thinks: true,
-      efforts: openAiEfforts,
-      turns_off: null,
-    };
-  }
-
-  if (bare === "deepseek-reasoner" || bare.startsWith("deepseek-r1")) {
-    return {
-      provider: matchedProvider ?? "deepseek",
-      model,
-      thinks: true,
-      efforts: [],
-      turns_off: null,
-    };
-  }
-
-  if (bare === "deepseek-chat" || bare.startsWith("deepseek-v3")) {
-    return {
-      provider: matchedProvider ?? "deepseek",
-      model,
-      thinks: false,
-      efforts: [],
-      turns_off: null,
-    };
-  }
-
-  if (/^qwen3/.test(bare)) {
-    return {
-      provider: matchedProvider ?? "dashscope",
-      model,
-      thinks: true,
-      efforts: [],
-      turns_off: "by_switch",
-    };
-  }
-
-  if (/^qwen-(plus|max|turbo)$/.test(bare)) {
-    return {
-      provider: matchedProvider ?? "dashscope",
-      model,
-      thinks: false,
-      efforts: [],
-      turns_off: null,
-    };
-  }
-
-  return null;
 }
 
 function isValidTimeZone(tz: string): boolean {
@@ -1300,6 +1256,8 @@ export class LocalRouter {
   private readonly getEnhancementKeys?: () => LocalEnhancementKeys | null;
   private readonly setEnhancementKeys?: (keys: LocalEnhancementKeys) => Promise<void> | void;
   private readonly getOwnKeys?: () => LocalOwnKeys | null;
+  private readonly getAssetSourceUrl?: () => string | null;
+  private readonly setAssetSourceUrl?: (url: string | null) => Promise<void> | void;
   private readonly registerAbort?: (controller: AbortController) => () => void;
   private readonly fetchImpl?: typeof fetch;
   private readonly webSocketImpl?: typeof WebSocket;
@@ -1308,6 +1266,7 @@ export class LocalRouter {
   private readonly activeTurnConversations = new Set<string>();
   private dataPackageBusy = false;
   private fallbackEnhancementKeys: LocalEnhancementKeys | null = null;
+  private fallbackAssetSourceUrl: string | null = null;
 
   constructor(opts: LocalRouterOptions) {
     this.store = opts.store;
@@ -1317,6 +1276,8 @@ export class LocalRouter {
     this.getEnhancementKeys = opts.getEnhancementKeys;
     this.setEnhancementKeys = opts.setEnhancementKeys;
     this.getOwnKeys = opts.getOwnKeys;
+    this.getAssetSourceUrl = opts.getAssetSourceUrl;
+    this.setAssetSourceUrl = opts.setAssetSourceUrl;
     this.registerAbort = opts.registerAbort;
     this.fetchImpl = opts.fetchImpl;
     this.webSocketImpl = opts.webSocketImpl;
@@ -1331,6 +1292,15 @@ export class LocalRouter {
     return this.fallbackEnhancementKeys;
   }
 
+  private readAssetSourceUrl(): string | null {
+    const raw = this.getAssetSourceUrl
+      ? this.getAssetSourceUrl()
+      : this.fallbackAssetSourceUrl;
+    if (!raw || !raw.trim()) return null;
+    const checked = validateAssetSourceUrl(raw);
+    return checked.ok ? checked.url : null;
+  }
+
   private buildLocalAccount(): Account {
     return {
       id: "local",
@@ -1340,8 +1310,8 @@ export class LocalRouter {
       exempting_keys: ["llm"],
       reach_outs: isReachOutsEnabled(this.store),
       cycles: isCyclesEnabled(this.store),
-      moments: null,
-      letters: false,
+      moments: isMomentsEnabled(this.store),
+      letters: true,
       sponsor_version: null,
       deployer_tts: false,
     };
@@ -1369,6 +1339,9 @@ export class LocalRouter {
     }
     if (hasUsableRerankConfig(enh?.rerank, enh?.embedding?.apiKey)) {
       visible.push("rerank");
+    }
+    if (parseValidLocalImage(ownKeys?.image)) {
+      visible.push("image");
     }
     return visible;
   }
@@ -1417,6 +1390,15 @@ export class LocalRouter {
         return jsonResponse(422, { detail: "请指定周期开关状态" });
       }
       await setCyclesEnabled(this.store, body.on);
+      return noContentResponse();
+    }
+
+    if (pathname === "/api/account/moments" && method === "PUT") {
+      const body = parseBodyRecord(init.body);
+      if (!body || typeof body.on !== "boolean") {
+        return jsonResponse(422, { detail: "请指定朋友圈开关状态" });
+      }
+      await setMomentsEnabled(this.store, body.on);
       return noContentResponse();
     }
 
@@ -1528,21 +1510,37 @@ export class LocalRouter {
     }
 
     if (pathname === "/api/account/keys/llm/providers" && method === "GET") {
-      return jsonResponse(200, { providers: listUpstreamLlmProviders() });
+      return jsonResponse(200, {
+        providers: listDynamicLlmProviders(this.store, {
+          fetchImpl: this.fetchImpl,
+          now: this.now(),
+        }),
+      });
     }
 
     const llmProviderModelsMatch =
       /^\/api\/account\/keys\/llm\/providers\/([^/]+)\/models$/.exec(pathname);
     if (llmProviderModelsMatch && method === "GET") {
       const providerId = safeDecode(llmProviderModelsMatch[1]);
-      return jsonResponse(200, { models: listUpstreamLlmProviderModels(providerId) });
+      return jsonResponse(200, {
+        models: listDynamicProviderModels(this.store, providerId, {
+          fetchImpl: this.fetchImpl,
+          now: this.now(),
+        }),
+      });
     }
 
     if (pathname === "/api/account/keys/llm/efforts" && method === "GET") {
       const protocol = query.get("protocol") ?? "chat-completions";
       const baseUrl = query.get("base_url") ?? "";
       const model = query.get("model") ?? "";
-      return jsonResponse(200, describeLocalEffortHint(protocol, baseUrl, model));
+      return jsonResponse(
+        200,
+        describeDynamicEffortHint(this.store, protocol, baseUrl, model, {
+          fetchImpl: this.fetchImpl,
+          now: this.now(),
+        }),
+      );
     }
 
     if (pathname === "/api/account/keys/llm/check" && method === "POST") {
@@ -1569,6 +1567,14 @@ export class LocalRouter {
       return this.handleSyncEnhancementKeys(init);
     }
 
+    if (pathname === "/api/local/asset-source" && method === "GET") {
+      return jsonResponse(200, { url: this.readAssetSourceUrl() });
+    }
+
+    if (pathname === "/api/local/asset-source" && method === "PUT") {
+      return this.handleSetAssetSourceUrl(init);
+    }
+
     if (pathname === "/api/account/keys/llm/models" && method === "POST") {
       return this.handleLlmModels(init);
     }
@@ -1582,9 +1588,7 @@ export class LocalRouter {
     }
 
     if (pathname === "/api/account/keys/image/check" && method === "POST") {
-      return jsonResponse(422, {
-        detail: "纯本地模式暂不支持生图服务，生图请连接自托管服务器。",
-      });
+      return this.handleImageCheck(init);
     }
 
     // 2. Stats & calendar holidays
@@ -1616,8 +1620,9 @@ export class LocalRouter {
     if (pathname === "/api/characters" && method === "GET") {
       const catalog = getPublicCatalog();
       const mapper = this.assetUrlMapper;
+      const standAssetsUrl = this.readAssetSourceUrl();
       const characters = listBundledCharacters().map((char) => {
-        const apiChar = toApiCharacter(char, catalog.world);
+        const apiChar = toApiCharacter(char, catalog.world, standAssetsUrl);
         if (mapper === IDENTITY_ASSET_MAPPER) {
           return apiChar;
         }
@@ -1834,17 +1839,32 @@ export class LocalRouter {
         return jsonResponse(404, { detail: "对话不存在" });
       }
       const baseItems = this.store.listMessages(conversationId);
+      const characterMsgIds: number[] = [];
+      for (const item of baseItems) {
+        if (!("type" in item) && item.role === "character") {
+          characterMsgIds.push(item.id);
+        }
+      }
+      const photosByMessage = listPhotosByMessageIds(this.store, characterMsgIds);
+      const enrichedMessages: Recorded[] =
+        photosByMessage.size > 0
+          ? baseItems.map((item) => {
+              if ("type" in item || item.role !== "character") return item;
+              const photo = photosByMessage.get(item.id);
+              return photo ? { ...item, photo } : item;
+            })
+          : baseItems;
       const reachOuts = listReachOutsForConversation(this.store, conversationId).map(
         toApiReachOut,
       );
       const merged: Recorded[] =
         reachOuts.length > 0
-          ? [...baseItems, ...reachOuts].sort((a, b) => {
+          ? [...enrichedMessages, ...reachOuts].sort((a, b) => {
               const cmp = compareIsoTimestamps(a.created_at, b.created_at);
               if (cmp !== 0) return cmp;
               return a.id - b.id;
             })
-          : baseItems;
+          : enrichedMessages;
       await markConversationReachOutsSeen(this.store, conversationId);
       return jsonResponse(200, merged);
     }
@@ -2022,7 +2042,308 @@ export class LocalRouter {
       }
     }
 
-    // 10. Service status & graceful empty/disabled states for server-only features
+    // 10. Photos (A4)
+    const photoImageMatch = /^\/api\/photos\/([^/]+)\/image$/.exec(pathname);
+    if (photoImageMatch && method === "GET") {
+      const photoId = safeDecode(photoImageMatch[1]);
+      const img = getPhotoImage(this.store, photoId);
+      if (!img) {
+        return jsonResponse(404, { detail: "照片不存在或尚未生成" });
+      }
+      return binaryResponse(200, img.bytes.slice().buffer, img.contentType, {
+        "cache-control": "private, max-age=86400",
+      });
+    }
+
+    const photoStatusMatch = /^\/api\/photos\/([^/]+)$/.exec(pathname);
+    if (photoStatusMatch && method === "GET") {
+      const photoId = safeDecode(photoStatusMatch[1]);
+      const photo = getPhotoStatus(this.store, photoId);
+      if (!photo) {
+        return jsonResponse(404, { detail: "照片不存在" });
+      }
+      return jsonResponse(200, photo);
+    }
+
+    // 11. Letters (B1)
+    if (pathname === "/api/letters" && method === "GET") {
+      const currentSettings = this.getSettings();
+      if (!this.store.isClosed && hasUsableLlmEndpoint(currentSettings?.chat)) {
+        const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
+        void maybeTriggerLocalLetter({
+          store: this.store,
+          settings: currentSettings,
+          timezone: tz,
+          now: this.now(),
+          fetchImpl: this.fetchImpl,
+          statusTracker: this.statusTracker,
+        }).catch(() => {});
+      }
+      return jsonResponse(200, listLetters(this.store, this.assetUrlMapper));
+    }
+
+    const letterVoiceMatch = /^\/api\/letters\/([^/]+)\/voice\/([^/]+)$/.exec(pathname);
+    if (letterVoiceMatch && method === "GET") {
+      const rawId = safeDecode(letterVoiceMatch[1]);
+      const rawBlock = safeDecode(letterVoiceMatch[2]);
+      return this.handleLetterVoice(rawId, rawBlock, init);
+    }
+
+    const letterReadMatch = /^\/api\/letters\/([^/]+)\/read$/.exec(pathname);
+    if (letterReadMatch && method === "PUT") {
+      const rawId = safeDecode(letterReadMatch[1]);
+      if (!/^\d+$/.test(rawId)) {
+        return jsonResponse(404, { detail: "信不存在" });
+      }
+      const updated = await markLetterRead(this.store, Number(rawId), this.now());
+      if (!updated) {
+        return jsonResponse(404, { detail: "信不存在" });
+      }
+      return noContentResponse();
+    }
+
+    const letterPoppedMatch = /^\/api\/letters\/([^/]+)\/popped$/.exec(pathname);
+    if (letterPoppedMatch && method === "PUT") {
+      const rawId = safeDecode(letterPoppedMatch[1]);
+      if (!/^\d+$/.test(rawId)) {
+        return jsonResponse(404, { detail: "信不存在" });
+      }
+      const updated = await markLetterPopped(this.store, Number(rawId), this.now());
+      if (!updated) {
+        return jsonResponse(404, { detail: "信不存在" });
+      }
+      return noContentResponse();
+    }
+
+    const letterItemMatch = /^\/api\/letters\/([^/]+)$/.exec(pathname);
+    if (letterItemMatch && method === "GET") {
+      const rawId = safeDecode(letterItemMatch[1]);
+      if (!/^\d+$/.test(rawId)) {
+        return jsonResponse(404, { detail: "信不存在" });
+      }
+      const detail = getLetterDetail(this.store, Number(rawId), {
+        assetUrlMapper: this.assetUrlMapper,
+        assetSourceUrl: this.readAssetSourceUrl(),
+        hasTts: Boolean(readSavedTtsKey(this.getOwnKeys)),
+        voiceOverrides: this.getSettings()?.voiceOverrides,
+      });
+      if (!detail) {
+        return jsonResponse(404, { detail: "信不存在" });
+      }
+      return jsonResponse(200, detail);
+    }
+
+    if (letterItemMatch && method === "DELETE") {
+      const rawId = safeDecode(letterItemMatch[1]);
+      if (!/^\d+$/.test(rawId)) {
+        return jsonResponse(404, { detail: "信不存在" });
+      }
+      const deleted = await deleteLetter(this.store, Number(rawId));
+      if (!deleted) {
+        return jsonResponse(404, { detail: "信不存在" });
+      }
+      return noContentResponse();
+    }
+
+    // 12. VA-283 Bar (B2)
+    if (pathname === "/api/bar" && method === "GET") {
+      return jsonResponse(200, getBarStatus(this.store, this.now()));
+    }
+
+    if (pathname === "/api/bar/visits" && method === "POST") {
+      return this.handleBarStartVisit(init, deviceTimeZone);
+    }
+
+    const barServesMatch = /^\/api\/bar\/visits\/([^/]+)\/serves$/.exec(pathname);
+    if (barServesMatch && method === "POST") {
+      const visitId = safeDecode(barServesMatch[1]);
+      return this.handleBarServeDrink(visitId, init);
+    }
+
+    const barRetryMatch = /^\/api\/bar\/visits\/([^/]+)\/retry$/.exec(pathname);
+    if (barRetryMatch && method === "POST") {
+      const visitId = safeDecode(barRetryMatch[1]);
+      return this.handleBarRetryTurn(visitId, init);
+    }
+
+    const barVisitMatch = /^\/api\/bar\/visits\/([^/]+)$/.exec(pathname);
+    if (barVisitMatch && method === "DELETE") {
+      const visitId = safeDecode(barVisitMatch[1]);
+      try {
+        await leaveBarVisit(this.store, visitId, this.now());
+        return noContentResponse();
+      } catch (err) {
+        if (err instanceof BarHttpError) {
+          return jsonResponse(err.status, { detail: err.message, code: err.code });
+        }
+        throw err;
+      }
+    }
+
+    // 13. Moments (B3)
+    if (pathname === "/api/moments/unseen" && method === "GET") {
+      if (!isMomentsEnabled(this.store)) {
+        return jsonResponse(200, { unseen: false, count: 0 });
+      }
+      return jsonResponse(200, getUnseenMomentsCount(this.store, this.now()));
+    }
+
+    if (pathname === "/api/moments" && method === "GET") {
+      if (!isMomentsEnabled(this.store)) {
+        return jsonResponse(409, { detail: "朋友圈没有开放" });
+      }
+      const currentSettings = this.getSettings();
+      const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
+      if (!this.store.isClosed && hasUsableLlmEndpoint(currentSettings?.chat)) {
+        const imageConfig = parseValidLocalImage(readSavedOwnKeys(this.getOwnKeys)?.image);
+        const generateImage = imageConfig
+          ? async (
+              character: Parameters<typeof buildNovelAiPrompt>[0],
+              caption: string,
+            ) => {
+              const prompt =
+                imageConfig.api_format === "openai"
+                  ? buildOpenAiImagePrompt(character, caption)
+                  : buildNovelAiPrompt(character, caption);
+              const generated = await generateImageBytes(imageConfig, prompt, {
+                ownKey: true,
+                fetchImpl: this.fetchImpl,
+                statusTracker: this.statusTracker,
+              });
+              return { bytes: generated.bytes, mime: generated.contentType };
+            }
+          : undefined;
+        void maybeTriggerLocalMoment({
+          store: this.store,
+          settings: currentSettings,
+          timezone: tz,
+          now: this.now(),
+          fetchImpl: this.fetchImpl,
+          statusTracker: this.statusTracker,
+          generateImage,
+        }).catch(() => {});
+      }
+      const rawCursor = query.get("cursor");
+      const rawLimit = query.get("limit");
+      const characterId = query.get("character_id")?.trim() || undefined;
+      const cursor =
+        rawCursor !== null && /^\d+$/.test(rawCursor) ? Number(rawCursor) : undefined;
+      const limit =
+        rawLimit !== null && /^\d+$/.test(rawLimit) && Number(rawLimit) > 0
+          ? Number(rawLimit)
+          : undefined;
+      try {
+        const result = await listMoments(this.store, {
+          cursor,
+          limit,
+          characterId,
+          now: this.now(),
+        });
+        return jsonResponse(200, result);
+      } catch (err) {
+        if (err instanceof MomentsHttpError) {
+          return jsonResponse(err.status, { detail: err.message });
+        }
+        throw err;
+      }
+    }
+
+    const momentImageMatch = /^\/api\/moments\/([^/]+)\/image$/.exec(pathname);
+    if (momentImageMatch && method === "GET") {
+      const rawId = safeDecode(momentImageMatch[1]);
+      if (!/^\d+$/.test(rawId)) {
+        return jsonResponse(404, { detail: "动态图片不存在" });
+      }
+      try {
+        const img = getMomentImage(this.store, Number(rawId), this.now());
+        if (!img) {
+          return jsonResponse(404, { detail: "动态图片不存在" });
+        }
+        return binaryResponse(200, img.bytes.slice().buffer, img.contentType, {
+          "cache-control": "private, max-age=86400",
+        });
+      } catch (err) {
+        if (err instanceof MomentsHttpError) {
+          return jsonResponse(err.status, { detail: err.message });
+        }
+        throw err;
+      }
+    }
+
+    const momentLikeMatch = /^\/api\/moments\/([^/]+)\/like$/.exec(pathname);
+    if (momentLikeMatch && (method === "PUT" || method === "DELETE")) {
+      const rawId = safeDecode(momentLikeMatch[1]);
+      if (!/^\d+$/.test(rawId)) {
+        return jsonResponse(404, { detail: "动态不存在" });
+      }
+      try {
+        await setMomentLiked(this.store, Number(rawId), method === "PUT", this.now());
+        return noContentResponse();
+      } catch (err) {
+        if (err instanceof MomentsHttpError) {
+          return jsonResponse(err.status, { detail: err.message });
+        }
+        throw err;
+      }
+    }
+
+    const momentCommentPostMatch = /^\/api\/moments\/([^/]+)\/comment$/.exec(pathname);
+    if (momentCommentPostMatch && method === "POST") {
+      const rawId = safeDecode(momentCommentPostMatch[1]);
+      if (!/^\d+$/.test(rawId)) {
+        return jsonResponse(404, { detail: "动态不存在" });
+      }
+      const body = parseBodyRecord(init.body);
+      if (!body || typeof body.text !== "string") {
+        return jsonResponse(422, { detail: "请求体格式无效" });
+      }
+      const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
+      try {
+        const comment = await addMomentComment(this.store, Number(rawId), body.text, {
+          llmSettings: this.getSettings(),
+          timezone: tz,
+          now: this.now(),
+          fetchImpl: this.fetchImpl,
+          signal: init.signal ?? undefined,
+          statusTracker: this.statusTracker,
+          awaitReply: false,
+        });
+        return jsonResponse(200, comment);
+      } catch (err) {
+        if (err instanceof MomentsHttpError) {
+          return jsonResponse(err.status, { detail: err.message });
+        }
+        throw err;
+      }
+    }
+
+    const momentCommentDeleteMatch =
+      /^\/api\/moments\/([^/]+)\/comment(?:\/([^/]+))?$/.exec(pathname);
+    if (momentCommentDeleteMatch && method === "DELETE") {
+      const rawId = safeDecode(momentCommentDeleteMatch[1]);
+      const rawCommentId = momentCommentDeleteMatch[2]
+        ? safeDecode(momentCommentDeleteMatch[2])
+        : undefined;
+      if (!/^\d+$/.test(rawId) || (rawCommentId !== undefined && !/^\d+$/.test(rawCommentId))) {
+        return jsonResponse(404, { detail: "动态或评论不存在" });
+      }
+      try {
+        await deleteMomentComment(
+          this.store,
+          Number(rawId),
+          rawCommentId !== undefined ? Number(rawCommentId) : undefined,
+          this.now(),
+        );
+        return noContentResponse();
+      } catch (err) {
+        if (err instanceof MomentsHttpError) {
+          return jsonResponse(err.status, { detail: err.message });
+        }
+        throw err;
+      }
+    }
+
+    // 14. Service status & announcements
     if (pathname === "/api/service-status" && method === "GET") {
       return jsonResponse(
         200,
@@ -2032,20 +2353,8 @@ export class LocalRouter {
     if (pathname === "/api/announcements" && method === "GET") {
       return jsonResponse(200, []);
     }
-    if (pathname === "/api/bar" && method === "GET") {
-      return jsonResponse(200, { enabled: false });
-    }
-    if (pathname === "/api/letters" && method === "GET") {
-      return jsonResponse(200, { letters: [] });
-    }
-    if (
-      (pathname === "/api/moments" || pathname === "/api/moments/unseen") &&
-      method === "GET"
-    ) {
-      return jsonResponse(409, { detail: "朋友圈在当前模式未开启" });
-    }
 
-    // 11. Everything else unsupported in standalone local mode
+    // 15. Everything else unsupported in standalone local mode
     return jsonResponse(404, { detail: UNSUPPORTED_MESSAGE });
   }
 
@@ -2122,6 +2431,29 @@ export class LocalRouter {
       });
     }
 
+    const savedOwnKeys = readSavedOwnKeys(this.getOwnKeys);
+    const imageConfig =
+      parseValidLocalImage(ownKeysRecord?.image) ??
+      parseValidLocalImage(savedOwnKeys?.image);
+
+    const bodyTts =
+      ownKeysRecord?.tts &&
+      typeof ownKeysRecord.tts === "object" &&
+      !Array.isArray(ownKeysRecord.tts)
+        ? (ownKeysRecord.tts as Record<string, unknown>)
+        : null;
+    let ttsModel: FishAudioModel | null = null;
+    if (bodyTts && typeof bodyTts.model === "string" && VALID_FISH_MODELS.has(bodyTts.model)) {
+      ttsModel = bodyTts.model as FishAudioModel;
+    } else if (
+      typeof body.read_aloud_model === "string" &&
+      VALID_FISH_MODELS.has(body.read_aloud_model)
+    ) {
+      ttsModel = body.read_aloud_model as FishAudioModel;
+    } else if (savedOwnKeys?.tts?.api_key?.trim()) {
+      ttsModel = savedOwnKeys.tts.model ?? DEFAULT_FISH_AUDIO_MODEL;
+    }
+
     const controller = new AbortController();
     const externalSignal = init.signal ?? undefined;
     const onExternalAbort = () => controller.abort();
@@ -2171,12 +2503,15 @@ export class LocalRouter {
           settingsOverride: turnSettings,
           statusTracker,
           getEnhancementKeys: enhancementProvider,
+          imageConfig,
+          ttsModel,
         })) {
           if (controller.signal.aborted) break;
           if (event.type === "done" && !store.isClosed) {
+            const { hungUp: _hungUp, hungUpReason: _hungUpReason, ...wireDone } = event;
             try {
               const turnNow = nowFn();
-              if (event.affinity !== null) {
+              if (wireDone.affinity !== null) {
                 // Affinity (and optional conversation end) was already judged & persisted by engine.
                 const rewarded = await store.enqueueWrite(() =>
                   store.getDatabase().transaction(() =>
@@ -2184,12 +2519,12 @@ export class LocalRouter {
                       characterId,
                       now: turnNow,
                       turns: 1,
-                      tier: event.affinity!.tier,
+                      tier: wireDone.affinity!.tier,
                     }),
                   ),
                 );
                 yield {
-                  ...event,
+                  ...wireDone,
                   rewarded,
                 };
                 continue;
@@ -2206,7 +2541,7 @@ export class LocalRouter {
                   if (change) {
                     db.run(`UPDATE messages SET affinity_json = ? WHERE id = ?`, [
                       JSON.stringify(change),
-                      event.message.id,
+                      wireDone.message.id,
                     ]);
                   }
                   const rewarded = recordAchievementProgressInTx(db, {
@@ -2219,9 +2554,9 @@ export class LocalRouter {
                 }),
               );
               yield {
-                ...event,
+                ...wireDone,
                 message: {
-                  ...event.message,
+                  ...wireDone.message,
                   affinity: outcome.change,
                 },
                 affinity: {
@@ -2233,7 +2568,14 @@ export class LocalRouter {
               continue;
             } catch {
               // Gameplay progression must never break delivery of a completed reply.
+              yield wireDone;
+              continue;
             }
+          }
+          if (event.type === "done") {
+            const { hungUp: _hungUp, hungUpReason: _hungUpReason, ...wireDone } = event;
+            yield wireDone;
+            continue;
           }
           yield event;
         }
@@ -2269,6 +2611,7 @@ export class LocalRouter {
     }
 
     const baseList = this.store.listLatestConversations();
+    const unreadLetterIds = getUnreadLetterCharacterIds(this.store);
     const enriched = baseList.map((item) => {
       const unseen = hasUnseenReachOut(this.store, item.conversation_id);
       const latestReachOut = getLatestReachOutForConversation(
@@ -2296,6 +2639,7 @@ export class LocalRouter {
           ...item,
           last_message: lastMessage,
           unseen_reach_out: unseen,
+          unread_letter: unreadLetterIds.has(item.character_id),
         },
         activityAt,
       };
@@ -2686,6 +3030,314 @@ export class LocalRouter {
       return jsonResponse(502, {
         detail: "测试模型连接失败，请检查网络或配置",
         code: "network",
+      });
+    }
+  }
+
+  private createLinkedAbort(externalSignal?: AbortSignal): {
+    controller: AbortController;
+    cleanup: () => void;
+    abort: () => void;
+  } {
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    const unregister = this.registerAbort?.(controller);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      unregister?.();
+    };
+    const abort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+      cleanup();
+    };
+    return { controller, cleanup, abort };
+  }
+
+  private wrapBarVisitStream(
+    generator: AsyncGenerator<VisitEvent>,
+    controller: AbortController,
+    abort: () => void,
+  ): LocalTransportResponse {
+    async function* barStream(): AsyncGenerator<VisitEvent> {
+      try {
+        for await (const event of generator) {
+          if (controller.signal.aborted) break;
+          yield event;
+        }
+      } finally {
+        await generator.return?.(undefined).catch(() => {});
+        abort();
+      }
+    }
+    return sseResponse<VisitEvent>({
+      stream: barStream(),
+      abort,
+    });
+  }
+
+  private handleBarStartVisit(
+    init: RequestInit,
+    deviceTimeZone?: string,
+  ): LocalTransportResponse {
+    const body = parseBodyRecord(init.body);
+    if (!body) {
+      return jsonResponse(422, { detail: "请求体格式无效" });
+    }
+    const ownKeysRecord =
+      body.own_keys && typeof body.own_keys === "object" && !Array.isArray(body.own_keys)
+        ? (body.own_keys as Record<string, unknown>)
+        : null;
+    const parsedOwnLlm = parseOwnLlmInput(ownKeysRecord?.llm);
+    if (parsedOwnLlm.kind === "invalid") {
+      return jsonResponse(422, { detail: parsedOwnLlm.detail, code: "own_key" });
+    }
+    const llmConfig =
+      parsedOwnLlm.kind === "present"
+        ? parsedOwnLlm.config
+        : (this.getSettings()?.chat ?? null);
+
+    const { controller, cleanup, abort } = this.createLinkedAbort(init.signal ?? undefined);
+    try {
+      const gen = startBarVisit({
+        store: this.store,
+        llmConfig,
+        now: this.now(),
+        deviceTimeZone,
+        fetchImpl: this.fetchImpl,
+        signal: controller.signal,
+      });
+      return this.wrapBarVisitStream(gen, controller, abort);
+    } catch (err) {
+      cleanup();
+      if (err instanceof BarHttpError) {
+        return jsonResponse(err.status, { detail: err.message, code: err.code });
+      }
+      if (err instanceof LlmClientError) {
+        return jsonResponse(err.status, { detail: err.message, code: err.code });
+      }
+      throw err;
+    }
+  }
+
+  private handleBarServeDrink(
+    visitId: string,
+    init: RequestInit,
+  ): LocalTransportResponse {
+    const body = parseBodyRecord(init.body);
+    if (!body) {
+      return jsonResponse(422, { detail: "请求体格式无效", code: "broken_drink" });
+    }
+    const ownKeysRecord =
+      body.own_keys && typeof body.own_keys === "object" && !Array.isArray(body.own_keys)
+        ? (body.own_keys as Record<string, unknown>)
+        : null;
+    const parsedOwnLlm = parseOwnLlmInput(ownKeysRecord?.llm);
+    if (parsedOwnLlm.kind === "invalid") {
+      return jsonResponse(422, { detail: parsedOwnLlm.detail, code: "own_key" });
+    }
+    const llmConfig =
+      parsedOwnLlm.kind === "present"
+        ? parsedOwnLlm.config
+        : (this.getSettings()?.chat ?? null);
+
+    const { controller, cleanup, abort } = this.createLinkedAbort(init.signal ?? undefined);
+    try {
+      const gen = serveBarDrink({
+        store: this.store,
+        visitId,
+        served: body as unknown as ServedBody,
+        llmConfig,
+        now: this.now(),
+        fetchImpl: this.fetchImpl,
+        signal: controller.signal,
+      });
+      return this.wrapBarVisitStream(gen, controller, abort);
+    } catch (err) {
+      cleanup();
+      if (err instanceof BarHttpError) {
+        return jsonResponse(err.status, { detail: err.message, code: err.code });
+      }
+      if (err instanceof LlmClientError) {
+        return jsonResponse(err.status, { detail: err.message, code: err.code });
+      }
+      throw err;
+    }
+  }
+
+  private handleBarRetryTurn(
+    visitId: string,
+    init: RequestInit,
+  ): LocalTransportResponse {
+    const llmConfig = this.getSettings()?.chat ?? null;
+    const { controller, cleanup, abort } = this.createLinkedAbort(init.signal ?? undefined);
+    try {
+      const gen = retryBarTurn({
+        store: this.store,
+        visitId,
+        llmConfig,
+        now: this.now(),
+        fetchImpl: this.fetchImpl,
+        signal: controller.signal,
+      });
+      return this.wrapBarVisitStream(gen, controller, abort);
+    } catch (err) {
+      cleanup();
+      if (err instanceof BarHttpError) {
+        return jsonResponse(err.status, { detail: err.message, code: err.code });
+      }
+      if (err instanceof LlmClientError) {
+        return jsonResponse(err.status, { detail: err.message, code: err.code });
+      }
+      throw err;
+    }
+  }
+
+  private async handleLetterVoice(
+    rawId: string,
+    rawBlock: string,
+    init: RequestInit,
+  ): Promise<LocalTransportResponse> {
+    if (!/^\d+$/.test(rawId) || !/^\d+$/.test(rawBlock)) {
+      return jsonResponse(404, { detail: "语音片段不存在" });
+    }
+    const ttsCreds = readSavedTtsKey(this.getOwnKeys);
+    if (!ttsCreds) {
+      return jsonResponse(422, {
+        detail: "请先在「设置 → 自带密钥」填写 Fish Audio 语音合成密钥",
+        code: "own_key",
+      });
+    }
+    try {
+      const audio = await synthesizeLetterVoiceBlock(
+        this.store,
+        Number(rawId),
+        Number(rawBlock),
+        {
+          apiKey: ttsCreds.apiKey,
+          model: ttsCreds.model,
+          voiceOverrides: this.getSettings()?.voiceOverrides,
+        },
+        {
+          fetchImpl: this.fetchImpl,
+          signal: init.signal ?? undefined,
+          statusTracker: this.statusTracker,
+          now: this.now(),
+        },
+      );
+      if (!audio) {
+        return jsonResponse(404, { detail: "语音片段不存在" });
+      }
+      return binaryResponse(200, audio.bytes.slice().buffer, audio.contentType);
+    } catch (err) {
+      if (err instanceof LlmClientError) {
+        return jsonResponse(err.status === 422 ? 502 : err.status, {
+          detail: err.message,
+          code: err.code === "rate_limit" ? "rate_limit" : "own_key",
+        });
+      }
+      return jsonResponse(502, {
+        detail: "没能合成语音，请检查 Fish Audio 密钥或网络后再试",
+        code: "own_key",
+      });
+    }
+  }
+
+  private async handleSetAssetSourceUrl(
+    init: RequestInit,
+  ): Promise<LocalTransportResponse> {
+    const body = parseBodyRecord(init.body);
+    if (!body) {
+      return jsonResponse(422, { detail: "请求体格式无效" });
+    }
+    const rawUrl = body.url;
+    let normalized: string | null = null;
+    if (rawUrl === null || rawUrl === undefined) {
+      normalized = null;
+    } else if (typeof rawUrl === "string") {
+      if (rawUrl.trim()) {
+        const checked = validateAssetSourceUrl(rawUrl);
+        if (!checked.ok) {
+          return jsonResponse(422, { detail: checked.reason });
+        }
+        normalized = checked.url;
+      } else {
+        normalized = null;
+      }
+    } else {
+      return jsonResponse(422, { detail: "资源源地址格式无效" });
+    }
+
+    this.fallbackAssetSourceUrl = normalized;
+    if (this.setAssetSourceUrl) {
+      await this.setAssetSourceUrl(normalized);
+    }
+    return noContentResponse();
+  }
+
+  private async handleImageCheck(init: RequestInit): Promise<LocalTransportResponse> {
+    const body = parseBodyRecord(init.body);
+    if (!body) {
+      return jsonResponse(422, { detail: "请求体格式无效", code: "own_key" });
+    }
+
+    const rawFormat = body.api_format ?? body.apiFormat;
+    if (!isOneOf(rawFormat, IMAGE_FORMATS)) {
+      return jsonResponse(422, {
+        detail: `不支持的生图接口格式：${String(rawFormat ?? "")}`,
+        code: "own_key",
+      });
+    }
+
+    const baseUrl = trimString(pickField(body, "base_url", "baseUrl"));
+    const apiKey = trimString(pickField(body, "api_key", "apiKey"));
+    const model = trimString(body.model);
+
+    if (!apiKey) {
+      return jsonResponse(422, { detail: "请填写生图 API Key", code: "own_key" });
+    }
+    if (!model) {
+      return jsonResponse(422, { detail: "请填写生图模型名称", code: "own_key" });
+    }
+
+    try {
+      const checked = await checkOwnImageKey(
+        {
+          api_format: rawFormat,
+          base_url: baseUrl,
+          api_key: apiKey,
+          model,
+        },
+        {
+          fetchImpl: this.fetchImpl,
+          signal: init.signal ?? undefined,
+        },
+      );
+      return jsonResponse(200, {
+        base_url: checked.base_url,
+        model: checked.model,
+      });
+    } catch (err) {
+      if (err instanceof ImageGenerationError) {
+        return jsonResponse(mapImageCheckErrorStatus(err), {
+          detail: err.detail,
+          code: "own_key",
+        });
+      }
+      return jsonResponse(502, {
+        detail: "生图服务试调失败，请检查配置或网络",
+        code: "own_key",
       });
     }
   }

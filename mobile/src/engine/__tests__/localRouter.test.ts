@@ -1,18 +1,26 @@
+import { zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   Account,
+  BarState,
   Character,
   Conversation,
   LatestConversation,
   LimitExemption,
   ListedConversation,
   Memory,
+  Message,
+  Moment,
+  Photo,
+  ProducerComment,
   Recorded,
   SavedProfile,
   SignInOptions,
   TurnEvent,
 } from "@/lib/api";
+import type { VisitEvent } from "@/lib/barVisit";
+import type { Letter, LetterSummary } from "@/lib/letter";
 import type { LLMOffer, LLMProvider } from "@/lib/llmProviders";
 import type { LocalOwnKeys } from "@/lib/localOwnKeys";
 import type { EffortHint } from "@/lib/reasoningEffort";
@@ -23,7 +31,15 @@ import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import { adjustAffinity, readAffinityInTx } from "@mobile/engine/gameplay/affinity";
+import {
+  clearModelsDevMemoryCache,
+  refreshModelsDevCache,
+} from "@mobile/engine/llm/modelsDev";
 import type { LocalLlmSettings } from "@mobile/engine/llm/types";
+import {
+  completePhoto,
+  createPendingPhoto,
+} from "@mobile/engine/photos/photos";
 import { clearWeatherCacheForTest } from "@mobile/engine/prompt/weather";
 import { LocalRouter } from "@mobile/engine/router/localRouter";
 import { isLocalSseResponse, LOCAL_SSE_STREAM } from "@mobile/engine/router/sseSymbol";
@@ -160,8 +176,8 @@ describe("LocalRouter", () => {
       exempting_keys: ["llm"],
       reach_outs: true,
       cycles: true,
-      moments: null,
-      letters: false,
+      moments: true,
+      letters: true,
       sponsor_version: null,
       deployer_tts: false,
     });
@@ -437,9 +453,14 @@ describe("LocalRouter", () => {
       code: "own_key",
     });
 
-    const barDisabled = await router.handle("/api/bar");
-    expect(barDisabled.status).toBe(200);
-    expect(await barDisabled.json()).toEqual({ enabled: false });
+    const barStateRes = await router.handle("/api/bar");
+    expect(barStateRes.status).toBe(200);
+    const barState = (await barStateRes.json()) as BarState;
+    expect(barState.enabled).toBe(true);
+    if (barState.enabled) {
+      expect(barState.drinks).toHaveLength(28);
+      expect(barState.reward_today).toBe(true);
+    }
 
     const unsupported = await router.handle("/api/does-not-exist");
     expect(unsupported.status).toBe(404);
@@ -460,19 +481,10 @@ describe("LocalRouter", () => {
     // Even when native settings are null, body.own_keys.llm works seamlessly.
     settings = null;
 
-    // 1. chat-completions with reasoning_effort + extra_body
+    // 1. chat-completions with reasoning_effort + extra_body (A7 no longer pre-fetches weather)
     let capturedUrl = "";
     let capturedAuth = "";
     let capturedBody: Record<string, unknown> = {};
-    fetchMock.mockImplementationOnce(async (url: string | URL | Request) => {
-      if (String(url).includes("api.open-meteo.com")) {
-        return new Response(JSON.stringify({ current: { weather_code: 1, temperature_2m: 20 } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return new Response("Not Found", { status: 404 });
-    });
     fetchMock.mockImplementationOnce(async (url: string | URL | Request, init?: RequestInit) => {
       capturedUrl = String(url);
       capturedAuth = (init?.headers as Record<string, string>)?.authorization ?? "";
@@ -795,13 +807,39 @@ describe("LocalRouter", () => {
       204,
     );
 
-    // 6. Moments 409 contract (triggers silent redirect to /conversations)
-    const momentsRes = await router.handle("/api/moments");
-    expect(momentsRes.status).toBe(409);
-    expect(await momentsRes.json()).toEqual({ detail: "朋友圈在当前模式未开启" });
-    expect((await router.handle("/api/moments/unseen")).status).toBe(409);
+    // 6. Moments enabled by default, toggleable via PUT /api/account/moments -> 409 when off
+    const momentsOpenRes = await router.handle("/api/moments");
+    expect(momentsOpenRes.status).toBe(200);
+    expect(await momentsOpenRes.json()).toEqual({ moments: [], next_cursor: null });
+    expect(await (await router.handle("/api/moments/unseen")).json()).toEqual({
+      unseen: false,
+      count: 0,
+    });
 
-    // 7. Memory LLM check validates real endpoint config; image check returns clear 422
+    expect(
+      (
+        await router.handle("/api/account/moments", {
+          method: "PUT",
+          body: JSON.stringify({ on: false }),
+        })
+      ).status,
+    ).toBe(204);
+    const momentsOffRes = await router.handle("/api/moments");
+    expect(momentsOffRes.status).toBe(409);
+    expect(await (await router.handle("/api/moments/unseen")).json()).toEqual({
+      unseen: false,
+      count: 0,
+    });
+    expect(
+      (
+        await router.handle("/api/account/moments", {
+          method: "PUT",
+          body: JSON.stringify({ on: true }),
+        })
+      ).status,
+    ).toBe(204);
+
+    // 7. Memory LLM check validates real endpoint config; image check validates own key input
     const memCheckBad = await router.handle("/api/account/keys/memory-llm/check", {
       method: "POST",
       body: JSON.stringify({}),
@@ -828,7 +866,7 @@ describe("LocalRouter", () => {
       body: JSON.stringify({}),
     });
     expect(imgCheck.status).toBe(422);
-    expect(((await imgCheck.json()) as { detail: string }).detail).toContain("纯本地模式");
+    expect(await imgCheck.json()).toMatchObject({ code: "own_key" });
 
     // 8. Data package export-check, export, and import work end-to-end in standalone local mode
     const dpCheck = await router.handle(
@@ -1204,19 +1242,57 @@ describe("LocalRouter", () => {
     expect(statusSnap.services.find((s) => s.service === "tts")?.status).toBe("ok");
   });
 
-  it("integrates /api/schedule, /api/schedule/weeks, placement saving, error codes, and prompt injection", async () => {
+  it("integrates /api/schedule, /api/schedule/weeks, placement saving, error codes, and on-demand schedule lookup", async () => {
     const fixedNow = new Date("2026-12-28T01:00:00.000Z"); // Monday 2026-12-28 09:00 CST (slot 0 = now)
-    let capturedSystemDynamic = "";
+    let capturedToolResult = "";
+    let chatCallCount = 0;
     const schedFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const target = String(url);
       if (target.includes("api.open-meteo.com")) {
         return new Response("{}", { status: 500 });
       }
       if (target.endsWith("/chat/completions")) {
+        chatCallCount += 1;
         const body = JSON.parse(String(init?.body)) as {
           messages: Array<{ role: string; content: string }>;
+          tools?: Array<{ function?: { name?: string } }>;
         };
-        capturedSystemDynamic = body.messages[body.messages.length - 2].content;
+        if (chatCallCount === 1) {
+          expect(body.tools?.some((t) => t.function?.name === "look_up_schedule")).toBe(true);
+          const frames = [
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_sched_1",
+                        type: "function",
+                        function: { name: "look_up_schedule", arguments: "{}" },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({ choices: [{ finish_reason: "tool_calls" }] })}\n\n`,
+            "data: [DONE]\n\n",
+          ];
+          let idx = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (idx < frames.length) controller.enqueue(encoder.encode(frames[idx++]));
+              else controller.close();
+            },
+          });
+          return new Response(stream as unknown as BodyInit, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        const toolMsg = body.messages.find((m) => m.role === "tool");
+        capturedToolResult = toolMsg?.content ?? "";
         return makeSseResponse(["<ja>頑張ります！</ja><zh>我会加油的！</zh>"]);
       }
       return new Response("Not Found", { status: 404 });
@@ -1290,18 +1366,22 @@ describe("LocalRouter", () => {
     expect(pastRes.status).toBe(200);
     expect(((await pastRes.json()) as { weeks: Week[] }).weeks).toHaveLength(2);
 
-    // Saved schedule is automatically injected into her conversation turn dynamic context
+    // Saved schedule is retrieved via on-demand `look_up_schedule` tool call during a turn
     const conv = await store.createConversation(job.character_id);
     const turnRes = await schedRouter.handle(`/api/conversations/${conv.id}/turns`, {
       method: "POST",
       headers: { "x-timezone": "Asia/Shanghai" },
       body: JSON.stringify({ text: "明天有工作哦" }),
     });
-    for await (const _ev of turnRes[LOCAL_SSE_STREAM]!.stream as AsyncIterable<TurnEvent>) {
-      // drain
+    const turnEvents: TurnEvent[] = [];
+    for await (const ev of turnRes[LOCAL_SSE_STREAM]!.stream as AsyncIterable<TurnEvent>) {
+      turnEvents.push(ev);
     }
-    expect(capturedSystemDynamic).toContain("制作人给你排了这些工作");
-    expect(capturedSystemDynamic).toContain(job.name);
+    expect(turnEvents.some((ev) => ev.type === "looking-up" && ev.what.includes("schedule"))).toBe(
+      true,
+    );
+    expect(capturedToolResult).toContain("制作人给你排了这些工作");
+    expect(capturedToolResult).toContain(job.name);
   });
 
   it("integrates enhancement /check routes, /api/local/enhancement-keys re-embed, Judge+strict retrieval, memory CRUD, and Judge conversation end", async () => {
@@ -1604,6 +1684,11 @@ describe("LocalRouter", () => {
     expect(judgeFailEvents[judgeFailEvents.length - 1]?.type).toBe("done");
 
     // 7. Two out-of-line turns judged by Judge end the conversation and emit an `ended` event
+    // Disable cycles so a randomly seeded true hidden cycle cannot lower the fed-up threshold to 1 turn.
+    await fullRouter.handle("/api/account/cycles", {
+      method: "PUT",
+      body: JSON.stringify({ on: false }),
+    });
     await adjustAffinity(store, "mano", 0, { now: fixedNow });
     judgeMode = "out_of_line";
     const tOol1 = await fullRouter.handle(`/api/conversations/${conv.id}/turns`, {
@@ -1644,5 +1729,703 @@ describe("LocalRouter", () => {
     expect(seenUrls.some((u) => u.endsWith("/systemone"))).toBe(true);
     expect(seenUrls.some((u) => u.endsWith("/embeddings"))).toBe(true);
     expect(seenUrls.some((u) => u.endsWith("/rerank"))).toBe(true);
+  });
+
+  it("integrates A4 image check (OpenAI & NovelAI), photo status/image binary, message photo attachment, service-status image, and turn forwarding", async () => {
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const pngB64 = Buffer.from(pngBytes).toString("base64");
+    const naiZip = zipSync({ "image_0.png": pngBytes });
+    const tracker = createServiceStatusTracker();
+
+    let ownKeys: LocalOwnKeys = {
+      image: {
+        api_format: "openai",
+        base_url: "https://api.cunzaijiang.cn/v1",
+        api_key: "sk-img-test-key",
+        model: "nai-diffusion-4-5-full",
+      },
+      tts: {
+        api_key: "fish-key",
+        model: "s3-pro",
+      },
+    };
+
+    const imgFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target === "https://api.cunzaijiang.cn/v1/images/generations") {
+        const auth = (init?.headers as Record<string, string>)?.authorization ?? "";
+        if (auth === "Bearer sk-bad-img") {
+          return new Response("Invalid key", { status: 401 });
+        }
+        return new Response(JSON.stringify({ data: [{ b64_json: pngB64 }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target === "https://image.novelai.net/ai/generate-image") {
+        return new Response(naiZip.slice(), {
+          status: 200,
+          headers: { "content-type": "application/x-zip-compressed" },
+        });
+      }
+      if (target.endsWith("/chat/completions")) {
+        return makeSseResponse(["<ja>はい、写真だよ！</ja><zh>给，照片哦！</zh>"]);
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const imgEngine = new LocalConversationEngine({
+      store,
+      getSettings: () => settings,
+      statusTracker: tracker,
+      enableMemoryExtraction: false,
+      fetchImpl: imgFetch as unknown as typeof fetch,
+    });
+    const runTurnSpy = vi.spyOn(imgEngine, "runTurn");
+
+    const imgRouter = new LocalRouter({
+      store,
+      engine: imgEngine,
+      getSettings: () => settings,
+      statusTracker: tracker,
+      getOwnKeys: () => ownKeys,
+      fetchImpl: imgFetch as unknown as typeof fetch,
+    });
+
+    // 1. OpenAI-compatible relay image check
+    const openaiCheck = await imgRouter.handle("/api/account/keys/image/check", {
+      method: "POST",
+      body: JSON.stringify({
+        api_format: "openai",
+        base_url: "https://api.cunzaijiang.cn/v1/",
+        api_key: "sk-img-test-key",
+        model: "nai-diffusion-4-5-full",
+      }),
+    });
+    expect(openaiCheck.status).toBe(200);
+    expect(await openaiCheck.json()).toEqual({
+      base_url: "https://api.cunzaijiang.cn/v1",
+      model: "nai-diffusion-4-5-full",
+    });
+
+    // 2. NovelAI ZIP image check with default base_url
+    const naiCheck = await imgRouter.handle("/api/account/keys/image/check", {
+      method: "POST",
+      body: JSON.stringify({
+        api_format: "novelai",
+        base_url: "",
+        api_key: "pst-novelai-key",
+        model: "nai-diffusion-4-5-full",
+      }),
+    });
+    expect(naiCheck.status).toBe(200);
+    expect(await naiCheck.json()).toEqual({
+      base_url: "https://image.novelai.net",
+      model: "nai-diffusion-4-5-full",
+    });
+
+    // 3. Upstream 401 maps to 422 own_key (never 401)
+    const badKeyCheck = await imgRouter.handle("/api/account/keys/image/check", {
+      method: "POST",
+      body: JSON.stringify({
+        api_format: "openai",
+        base_url: "https://api.cunzaijiang.cn/v1",
+        api_key: "sk-bad-img",
+        model: "nai-diffusion-4-5-full",
+      }),
+    });
+    expect(badKeyCheck.status).toBe(422);
+    expect(await badKeyCheck.json()).toMatchObject({ code: "own_key" });
+
+    // 4. Service status exposes "image" when ownKeys.image is configured
+    const statusRes = (await (
+      await imgRouter.handle("/api/service-status")
+    ).json()) as ServiceStatus;
+    expect(statusRes.services.map((s) => s.service)).toContain("image");
+
+    // 5. Turn forwards imageConfig & ttsModel into engine.runTurn
+    const conv = await store.createConversation("mano");
+    const turnRes = await imgRouter.handle(`/api/conversations/${conv.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "拍一张照片看看",
+        own_keys: { image: ownKeys.image },
+        read_aloud_model: "s3-pro",
+      }),
+    });
+    expect(turnRes.status).toBe(200);
+    let replyMsgId = 0;
+    for await (const ev of turnRes[LOCAL_SSE_STREAM]!.stream as AsyncIterable<TurnEvent>) {
+      if (ev.type === "done") replyMsgId = ev.message.id;
+    }
+    expect(runTurnSpy).toHaveBeenCalledTimes(1);
+    const passedOpts = runTurnSpy.mock.calls[0]?.[2] as Record<string, unknown>;
+    expect(passedOpts.imageConfig).toEqual(ownKeys.image);
+    expect(passedOpts.ttsModel).toBe("s3-pro");
+
+    // 6. Photo status, binary image with Cache-Control, and message attachment
+    const pending = await createPendingPhoto(store, {
+      conversationId: conv.id,
+      messageId: replyMsgId,
+      characterId: "mano",
+      tag: "shot: selfie",
+    });
+    expect((await imgRouter.handle(`/api/photos/${pending.id}/image`)).status).toBe(404);
+    expect((await imgRouter.handle("/api/photos/missing-photo")).status).toBe(404);
+
+    await completePhoto(store, pending.id, pngBytes);
+    const statusPhotoRes = await imgRouter.handle(`/api/photos/${pending.id}`);
+    expect(statusPhotoRes.status).toBe(200);
+    expect((await statusPhotoRes.json()) as Photo).toEqual({
+      id: pending.id,
+      status: "ready",
+      reason: null,
+    });
+
+    const imageRes = await imgRouter.handle(`/api/photos/${pending.id}/image`);
+    expect(imageRes.status).toBe(200);
+    expect(imageRes.headers.get("content-type")).toBe("image/png");
+    expect(imageRes.headers.get("cache-control")).toBe("private, max-age=86400");
+    expect(new Uint8Array(await imageRes.arrayBuffer())).toEqual(pngBytes);
+
+    const msgs = (await (
+      await imgRouter.handle(`/api/conversations/${conv.id}/messages`)
+    ).json()) as Recorded[];
+    const replyMsg = msgs.find(
+      (m): m is Message => !("type" in m) && m.id === replyMsgId,
+    );
+    expect(replyMsg?.photo).toEqual({
+      id: pending.id,
+      status: "ready",
+      reason: null,
+    });
+  });
+
+  it("integrates B1 letters CRUD, unread_letter badge in /latest, asset-source music, and Fish Audio voice synthesis", async () => {
+    const fixedNow = new Date("2026-12-30T08:00:00.000Z");
+    let assetSource: string | null = "https://cdn.example.com/eidolon";
+    let ownKeys: LocalOwnKeys = { tts: { api_key: "fish-letter-key", model: "s3-pro-free" } };
+
+    const letterFetch = vi.fn(async (url: string | URL | Request) => {
+      if (String(url) === "https://api.fish.audio/v1/tts") {
+        return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x11]), {
+          status: 200,
+          headers: { "content-type": "audio/mpeg" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const letterRouter = new LocalRouter({
+      store,
+      engine: new LocalConversationEngine({
+        store,
+        getSettings: () => settings,
+        enableMemoryExtraction: false,
+        fetchImpl: letterFetch as unknown as typeof fetch,
+        now: () => fixedNow,
+      }),
+      getSettings: () => settings,
+      getOwnKeys: () => ownKeys,
+      getAssetSourceUrl: () => assetSource,
+      setAssetSourceUrl: (u) => {
+        assetSource = u;
+      },
+      fetchImpl: letterFetch as unknown as typeof fetch,
+      now: () => fixedNow,
+    });
+
+    const conv = await store.createConversation("mano");
+    await store.createConversation("hiori");
+    const letterId = store.getDatabase().run(
+      `INSERT INTO letters (
+         character_id, occasions_json, day, written_at,
+         salutation, paragraphs_json, read_at, popped_at
+       ) VALUES ('mano', '["close"]', '2026-12-30', '2026-12-30T07:00:00.000Z', ?, ?, NULL, NULL)`,
+      [
+        "[softly] プロデューサーさんへ",
+        JSON.stringify([
+          { ja: "[smiling] いつもありがとうございます。", zh: "一直都很感谢您。" },
+          { ja: "これからもよろしくお願いします。", zh: "今后也请多多指教。" },
+        ]),
+      ],
+    ).lastInsertRowid;
+
+    // 1. /api/conversations/latest reflects unread_letter per character
+    const latestBefore = (await (
+      await letterRouter.handle("/api/conversations/latest")
+    ).json()) as LatestConversation[];
+    expect(latestBefore.find((c) => c.character_id === "mano")?.unread_letter).toBe(true);
+    expect(latestBefore.find((c) => c.character_id === "hiori")?.unread_letter).toBe(false);
+
+    // 2. GET /api/letters returns summaries
+    const listRes = (await (await letterRouter.handle("/api/letters")).json()) as {
+      letters: LetterSummary[];
+    };
+    expect(listRes.letters).toEqual([
+      {
+        id: letterId,
+        character_id: "mano",
+        occasions: ["close"],
+        day: "2026-12-30",
+        read: false,
+        popped: false,
+      },
+    ]);
+
+    // 3. GET /api/letters/:id strips cues, enables voice URLs & external music
+    const detailRes = await letterRouter.handle(`/api/letters/${letterId}`);
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as Letter;
+    expect(detail.salutation).toBe("プロデューサーさんへ");
+    expect(detail.paragraphs[0].ja).toBe("いつもありがとうございます。");
+    expect(detail.voice).toEqual([
+      `/api/letters/${letterId}/voice/0`,
+      `/api/letters/${letterId}/voice/1`,
+      `/api/letters/${letterId}/voice/2`,
+    ]);
+    expect(detail.music?.url).toContain("https://cdn.example.com/eidolon/letters/music/close");
+
+    // 4. GET /api/letters/:id/voice/:block synthesizes audio/mpeg; out-of-range -> 404; missing key -> 422
+    const voice0 = await letterRouter.handle(`/api/letters/${letterId}/voice/0`);
+    expect(voice0.status).toBe(200);
+    expect(voice0.headers.get("content-type")).toBe("audio/mpeg");
+    expect(new Uint8Array(await voice0.arrayBuffer())).toEqual(
+      new Uint8Array([0x49, 0x44, 0x33, 0x11]),
+    );
+    expect((await letterRouter.handle(`/api/letters/${letterId}/voice/9`)).status).toBe(404);
+
+    ownKeys = {};
+    const voiceNoKey = await letterRouter.handle(`/api/letters/${letterId}/voice/0`);
+    expect(voiceNoKey.status).toBe(422);
+    expect(await voiceNoKey.json()).toMatchObject({ code: "own_key" });
+
+    // 5. PUT popped & read clear unread_letter; DELETE removes letter
+    expect(
+      (await letterRouter.handle(`/api/letters/${letterId}/popped`, { method: "PUT" })).status,
+    ).toBe(204);
+    expect(
+      (await letterRouter.handle(`/api/letters/${letterId}/read`, { method: "PUT" })).status,
+    ).toBe(204);
+    expect((await letterRouter.handle("/api/letters/99999/read", { method: "PUT" })).status).toBe(
+      404,
+    );
+
+    const latestAfterRead = (await (
+      await letterRouter.handle("/api/conversations/latest")
+    ).json()) as LatestConversation[];
+    expect(latestAfterRead.find((c) => c.character_id === "mano")?.unread_letter).toBe(false);
+
+    expect(
+      (await letterRouter.handle(`/api/letters/${letterId}`, { method: "DELETE" })).status,
+    ).toBe(204);
+    expect((await letterRouter.handle(`/api/letters/${letterId}`)).status).toBe(404);
+    expect(conv.id).toBeTruthy();
+  });
+
+  it("integrates B3 moments switch, listing, unseen tracking, binary images, likes, comments, and C2 external asset source URL lighting up character.stand", async () => {
+    const fixedNow = new Date("2026-12-30T08:00:00.000Z");
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03, 0x04,
+    ]);
+    let savedAssetSource: string | null = null;
+
+    const mcRouter = new LocalRouter({
+      store,
+      engine: new LocalConversationEngine({
+        store,
+        getSettings: () => null,
+        enableMemoryExtraction: false,
+        now: () => fixedNow,
+      }),
+      getSettings: () => null,
+      getAssetSourceUrl: () => savedAssetSource,
+      setAssetSourceUrl: (next) => {
+        savedAssetSource = next;
+      },
+      now: () => fixedNow,
+    });
+
+    // --- C2: External asset source URL controls character.stand ---
+    expect(await (await mcRouter.handle("/api/local/asset-source")).json()).toEqual({
+      url: null,
+    });
+    const charsBefore = (await (
+      await mcRouter.handle("/api/characters")
+    ).json()) as Character[];
+    const manoBefore = charsBefore.find((c) => c.id === "mano")!;
+    expect(manoBefore.stand).toBeNull();
+
+    // Public cleartext HTTP rejected with 422
+    const badSource = await mcRouter.handle("/api/local/asset-source", {
+      method: "PUT",
+      body: JSON.stringify({ url: "http://public.example.com/assets" }),
+    });
+    expect(badSource.status).toBe(422);
+
+    // Valid HTTPS URL normalized (trailing slash trimmed) and lights up character.stand
+    const setSource = await mcRouter.handle("/api/local/asset-source", {
+      method: "PUT",
+      body: JSON.stringify({ url: "https://assets.example.com/stand-bucket/" }),
+    });
+    expect(setSource.status).toBe(204);
+    expect(await (await mcRouter.handle("/api/local/asset-source")).json()).toEqual({
+      url: "https://assets.example.com/stand-bucket",
+    });
+
+    const charsAfter = (await (
+      await mcRouter.handle("/api/characters")
+    ).json()) as Character[];
+    const manoAfter = charsAfter.find((c) => c.id === "mano")!;
+    expect(manoAfter.stand).not.toBeNull();
+    expect(manoAfter.stand?.default_outfit.url).toContain(
+      "https://assets.example.com/stand-bucket/spine/idols/",
+    );
+    expect(manoAfter.stand?.outfits_url).toBe(
+      `https://assets.example.com/stand-bucket/outfits/${manoAfter.idol_id}.json`,
+    );
+
+    // Clearing restores null
+    expect(
+      (
+        await mcRouter.handle("/api/local/asset-source", {
+          method: "PUT",
+          body: JSON.stringify({ url: null }),
+        })
+      ).status,
+    ).toBe(204);
+    const charsCleared = (await (
+      await mcRouter.handle("/api/characters")
+    ).json()) as Character[];
+    expect(charsCleared.find((c) => c.id === "mano")?.stand).toBeNull();
+
+    // --- B3: Moments timeline, image binary, likes, comments & switch ---
+    const momentId = store.getDatabase().run(
+      `INSERT INTO moments (
+         character_id, ja, zh, segments_json, image_blob, image_mime,
+         place_id, liked, seen, created_at
+       ) VALUES ('mano', 'レッスン頑張ったよ！', '训练加油啦！', '{}', ?, 'image/png', NULL, 0, 0, ?)`,
+      [pngBytes, "2026-12-30T07:30:00.000Z"],
+    ).lastInsertRowid;
+
+    expect(await (await mcRouter.handle("/api/moments/unseen")).json()).toEqual({
+      unseen: true,
+      count: 1,
+    });
+
+    const list1 = (await (await mcRouter.handle("/api/moments")).json()) as {
+      moments: Moment[];
+      next_cursor: number | null;
+    };
+    expect(list1.moments).toHaveLength(1);
+    expect(list1.moments[0].id).toBe(momentId);
+    expect(list1.moments[0].image).toBe(`/api/moments/${momentId}/image`);
+
+    // Reading timeline marks moments seen
+    expect(await (await mcRouter.handle("/api/moments/unseen")).json()).toEqual({
+      unseen: false,
+      count: 0,
+    });
+
+    // Moment binary image
+    const mImg = await mcRouter.handle(`/api/moments/${momentId}/image`);
+    expect(mImg.status).toBe(200);
+    expect(mImg.headers.get("content-type")).toBe("image/png");
+    expect(mImg.headers.get("cache-control")).toBe("private, max-age=86400");
+    expect(new Uint8Array(await mImg.arrayBuffer())).toEqual(pngBytes);
+    expect((await mcRouter.handle("/api/moments/99999/image")).status).toBe(404);
+
+    // Like & unlike
+    expect((await mcRouter.handle(`/api/moments/${momentId}/like`, { method: "PUT" })).status).toBe(
+      204,
+    );
+    const likedList = (await (await mcRouter.handle("/api/moments")).json()) as {
+      moments: Moment[];
+    };
+    expect(likedList.moments[0].producer_liked).toBe(true);
+    expect(
+      (await mcRouter.handle(`/api/moments/${momentId}/like`, { method: "DELETE" })).status,
+    ).toBe(204);
+
+    // Comment validation (422), creation (200), duplicate (409), delete (204)
+    expect(
+      (
+        await mcRouter.handle(`/api/moments/${momentId}/comment`, {
+          method: "POST",
+          body: JSON.stringify({ text: "   " }),
+        })
+      ).status,
+    ).toBe(422);
+
+    const commentRes = await mcRouter.handle(`/api/moments/${momentId}/comment`, {
+      method: "POST",
+      body: JSON.stringify({ text: "真乃辛苦啦！" }),
+    });
+    expect(commentRes.status).toBe(200);
+    expect((await commentRes.json()) as ProducerComment).toEqual({
+      text: "真乃辛苦啦！",
+      commented_at: fixedNow.toISOString(),
+    });
+
+    expect(
+      (
+        await mcRouter.handle(`/api/moments/${momentId}/comment`, {
+          method: "POST",
+          body: JSON.stringify({ text: "再来一条" }),
+        })
+      ).status,
+    ).toBe(409);
+
+    expect(
+      (await mcRouter.handle(`/api/moments/${momentId}/comment`, { method: "DELETE" })).status,
+    ).toBe(204);
+
+    // Switching moments off returns 409 on mutations/timeline and unseen: false
+    expect(
+      (
+        await mcRouter.handle("/api/account/moments", {
+          method: "PUT",
+          body: JSON.stringify({ on: false }),
+        })
+      ).status,
+    ).toBe(204);
+    expect((await mcRouter.handle("/api/moments")).status).toBe(409);
+    expect(
+      (await mcRouter.handle(`/api/moments/${momentId}/like`, { method: "PUT" })).status,
+    ).toBe(409);
+    expect(await (await mcRouter.handle("/api/moments/unseen")).json()).toEqual({
+      unseen: false,
+      count: 0,
+    });
+  });
+
+  it("integrates B4 models.dev dynamic providers, provider models, and thinking efforts routes", async () => {
+    const fixedNow = new Date("2026-12-30T08:00:00.000Z");
+    const mockModelsDevFetch = vi.fn(async (url: string | URL | Request) => {
+      if (String(url) === "https://models.dev/api.json") {
+        return new Response(
+          JSON.stringify({
+            acmeai: {
+              name: "Acme AI",
+              api: "https://api.acme-ai.example/v1",
+              npm: "@ai-sdk/openai-compatible",
+              models: {
+                "acme-think-1": {
+                  name: "Acme Think 1",
+                  reasoning: true,
+                  reasoning_options: [
+                    { type: "effort", values: ["none", "low", "high"] },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    clearModelsDevMemoryCache(store);
+    const refreshed = await refreshModelsDevCache(store, {
+      fetchImpl: mockModelsDevFetch as unknown as typeof fetch,
+      now: fixedNow,
+      force: true,
+    });
+    expect(refreshed.ok).toBe(true);
+
+    const dynRouter = new LocalRouter({
+      store,
+      engine: new LocalConversationEngine({
+        store,
+        getSettings: () => settings,
+        enableMemoryExtraction: false,
+        fetchImpl: mockModelsDevFetch as unknown as typeof fetch,
+        now: () => fixedNow,
+      }),
+      getSettings: () => settings,
+      fetchImpl: mockModelsDevFetch as unknown as typeof fetch,
+      now: () => fixedNow,
+    });
+
+    const provRes = (await (
+      await dynRouter.handle("/api/account/keys/llm/providers")
+    ).json()) as { providers: LLMProvider[] };
+    expect(provRes.providers.some((p) => p.id === "acmeai")).toBe(true);
+    expect(provRes.providers.some((p) => p.id === "deepseek")).toBe(true);
+
+    const modelsRes = (await (
+      await dynRouter.handle("/api/account/keys/llm/providers/acmeai/models")
+    ).json()) as { models: LLMOffer[] };
+    expect(modelsRes.models).toEqual([
+      {
+        model: "acme-think-1",
+        name: "Acme Think 1",
+        protocol: "chat-completions",
+        base_url: "https://api.acme-ai.example/v1",
+      },
+    ]);
+
+    const effortRes = (await (
+      await dynRouter.handle(
+        "/api/account/keys/llm/efforts?protocol=chat-completions&base_url=https%3A%2F%2Fapi.acme-ai.example%2Fv1&model=acme-think-1",
+      )
+    ).json()) as EffortHint | null;
+    expect(effortRes).toEqual({
+      provider: "acmeai",
+      model: "acme-think-1",
+      thinks: true,
+      efforts: ["low", "high"],
+      turns_off: "by_effort",
+    });
+  });
+
+  it("integrates B2 VA-283 bar SSE visit lifecycle, serve error 422, retry, and leave 204/410", async () => {
+    const fixedNow = new Date("2026-12-30T14:00:00.000Z");
+    let failFirstVisitCall = false;
+    const barFetch = vi.fn(async (url: string | URL | Request) => {
+      if (String(url).endsWith("/chat/completions")) {
+        if (failFirstVisitCall) {
+          return new Response("Upstream 500", { status: 500 });
+        }
+        return makeSseResponse([
+          '<her emotion="happy"><ja>こんばんは、プロデューサーさん。</ja><zh>晚上好，制作人。</zh></her>',
+          "<producer>欢迎光临，今天想喝点什么？</producer>",
+          '<her emotion="calm" order="true"><ja>甘いのを一杯お願いします。</ja><zh>请给我来一杯甜的。</zh></her>',
+        ]);
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const barRouter = new LocalRouter({
+      store,
+      engine: new LocalConversationEngine({
+        store,
+        getSettings: () => settings,
+        enableMemoryExtraction: false,
+        fetchImpl: barFetch as unknown as typeof fetch,
+        now: () => fixedNow,
+      }),
+      getSettings: () => settings,
+      fetchImpl: barFetch as unknown as typeof fetch,
+      now: () => fixedNow,
+    });
+
+    // 1. GET /api/bar
+    const barStatus = (await (await barRouter.handle("/api/bar")).json()) as BarState;
+    expect(barStatus.enabled).toBe(true);
+    if (!barStatus.enabled) throw new Error("expected bar enabled");
+    expect(barStatus.drinks).toHaveLength(28);
+    expect(barStatus.reward_today).toBe(true);
+
+    // 2. POST /api/bar/visits streams SSE visit -> line* -> memo -> waiting
+    const visitRes = await barRouter.handle("/api/bar/visits", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    expect(visitRes.status).toBe(200);
+    expect(isLocalSseResponse<VisitEvent>(visitRes)).toBe(true);
+
+    const openEvents: VisitEvent[] = [];
+    for await (const ev of visitRes[LOCAL_SSE_STREAM]!.stream as AsyncIterable<VisitEvent>) {
+      openEvents.push(ev);
+    }
+    const visitEv = openEvents.find(
+      (e): e is Extract<VisitEvent, { type: "visit" }> => e.type === "visit",
+    );
+    expect(visitEv?.visit_id).toBeTruthy();
+    expect(openEvents.some((e) => e.type === "memo")).toBe(true);
+    expect(openEvents[openEvents.length - 1]).toEqual({ type: "waiting" });
+
+    // 3. Broken drink returns 422 broken_drink synchronously
+    const brokenServe = await barRouter.handle(
+      `/api/bar/visits/${encodeURIComponent(visitEv!.visit_id)}/serves`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          method: "mix",
+          adelhyde: 9,
+          bronson_extract: 9,
+          powdered_delta: 9,
+          flanergide: 0,
+          karmotrine: 0,
+          ice: false,
+          aged: false,
+        }),
+      },
+    );
+    expect(brokenServe.status).toBe(422);
+    expect(await brokenServe.json()).toMatchObject({ code: "broken_drink" });
+
+    // 4. Retry while waiting returns 409 not_failed
+    const badRetry = await barRouter.handle(
+      `/api/bar/visits/${encodeURIComponent(visitEv!.visit_id)}/retry`,
+      { method: "POST" },
+    );
+    expect(badRetry.status).toBe(409);
+    expect(await badRetry.json()).toMatchObject({ code: "not_failed" });
+
+    // 5. Valid bottle serve streams SSE
+    const serveRes = await barRouter.handle(
+      `/api/bar/visits/${encodeURIComponent(visitEv!.visit_id)}/serves`,
+      {
+        method: "POST",
+        body: JSON.stringify({ method: "bottle", bottle: "mulan-tea" }),
+      },
+    );
+    expect(serveRes.status).toBe(200);
+    expect(isLocalSseResponse<VisitEvent>(serveRes)).toBe(true);
+    const serveEvents: VisitEvent[] = [];
+    for await (const ev of serveRes[LOCAL_SSE_STREAM]!.stream as AsyncIterable<VisitEvent>) {
+      serveEvents.push(ev);
+    }
+    expect(serveEvents[0]).toMatchObject({ type: "line", speaker: "producer" });
+    expect(
+      serveEvents.some((e) => e.type === "waiting" || e.type === "done"),
+    ).toBe(true);
+
+    // 6. Failed visit -> retry succeeds -> DELETE leaves visit (204) and second DELETE returns 410
+    failFirstVisitCall = true;
+    const failRes = await barRouter.handle("/api/bar/visits", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    expect(failRes.status).toBe(200);
+    const failEvents: VisitEvent[] = [];
+    for await (const ev of failRes[LOCAL_SSE_STREAM]!.stream as AsyncIterable<VisitEvent>) {
+      failEvents.push(ev);
+    }
+    const failedVisitId = failEvents.find(
+      (e): e is Extract<VisitEvent, { type: "visit" }> => e.type === "visit",
+    )!.visit_id;
+    expect(failEvents[failEvents.length - 1]?.type).toBe("failed");
+
+    failFirstVisitCall = false;
+    const retryRes = await barRouter.handle(
+      `/api/bar/visits/${encodeURIComponent(failedVisitId)}/retry`,
+      { method: "POST" },
+    );
+    expect(retryRes.status).toBe(200);
+    expect(isLocalSseResponse<VisitEvent>(retryRes)).toBe(true);
+    const retryEvents: VisitEvent[] = [];
+    for await (const ev of retryRes[LOCAL_SSE_STREAM]!.stream as AsyncIterable<VisitEvent>) {
+      retryEvents.push(ev);
+    }
+    expect(retryEvents[retryEvents.length - 1]).toEqual({ type: "waiting" });
+
+    const delOk = await barRouter.handle(
+      `/api/bar/visits/${encodeURIComponent(failedVisitId)}`,
+      { method: "DELETE" },
+    );
+    expect(delOk.status).toBe(204);
+
+    const delGone = await barRouter.handle(
+      `/api/bar/visits/${encodeURIComponent(failedVisitId)}`,
+      { method: "DELETE" },
+    );
+    expect(delGone.status).toBe(410);
+    expect(await delGone.json()).toMatchObject({ code: "visit_gone" });
   });
 });

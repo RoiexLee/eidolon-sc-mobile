@@ -114,16 +114,15 @@ export class PcmChunker {
   }
 }
 
-/** Maps call quality presets to Fish Audio synthesis sample rates (Hz). */
+/** Maps call quality presets to Fish Audio MP3-supported sample rates (32000 or 44100 Hz). */
 export function sampleRateForCallQuality(quality: Quality): number {
   switch (quality) {
-    case "low":
-      return 16000;
     case "high":
       return 44100;
+    case "low":
     case "standard":
     default:
-      return 24000;
+      return 32000;
   }
 }
 

@@ -1,9 +1,11 @@
 // Lazy runtime container for the on-device Local engine (SQLite store + conversation engine + router)
 // and runtime epoch lifecycle coordination across Local <-> Remote mode switches.
 
+import { localOwnKeys, type LocalOwnKeys } from "@/lib/localOwnKeys";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openExpoSqlite } from "@mobile/engine/db/expoSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
+import { failStaleGeneratingPhotos } from "@mobile/engine/photos/photos";
 import { LocalRouter, type AssetUrlMapper } from "@mobile/engine/router/localRouter";
 import type { LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
 import {
@@ -11,9 +13,12 @@ import {
   type ServiceStatusTracker,
 } from "@mobile/engine/serviceStatus";
 import {
+  getLocalAssetSourceUrl,
   getLocalEnhancementKeys,
   getLocalLlmSettings,
+  LOCAL_USER_ID,
   setAppMode,
+  setLocalAssetSourceUrl,
   setLocalEnhancementKeys,
   type AppMode,
 } from "@mobile/runtime/storage";
@@ -41,12 +46,21 @@ function registerAbort(controller: AbortController): () => void {
   };
 }
 
+function readLocalOwnKeysSafe(): LocalOwnKeys | null {
+  try {
+    return localOwnKeys(LOCAL_USER_ID);
+  } catch {
+    return null;
+  }
+}
+
 function ensureRouter(): LocalRouter {
   if (router) return router;
 
   const db = openExpoSqlite("eidolon_user.db");
   try {
     const nextStore = new LocalStore(db);
+    void failStaleGeneratingPhotos(nextStore).catch(() => {});
     const nextEngine = new LocalConversationEngine({
       store: nextStore,
       getSettings: getLocalLlmSettings,
@@ -62,6 +76,9 @@ function ensureRouter(): LocalRouter {
       statusTracker: serviceStatusTracker,
       getEnhancementKeys: getLocalEnhancementKeys,
       setEnhancementKeys: setLocalEnhancementKeys,
+      getOwnKeys: readLocalOwnKeysSafe,
+      getAssetSourceUrl: getLocalAssetSourceUrl,
+      setAssetSourceUrl: setLocalAssetSourceUrl,
       registerAbort,
       assetUrlMapper: (bundleUrl) =>
         assetUrlMapper ? assetUrlMapper(bundleUrl) : bundleUrl,

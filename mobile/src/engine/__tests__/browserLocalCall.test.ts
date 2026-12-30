@@ -512,8 +512,8 @@ describe("TurnSegmentTracker & protocol helpers", () => {
   });
 
   it("maps call quality presets to expected Fish Audio sample rates", () => {
-    expect(sampleRateForCallQuality("low")).toBe(16000);
-    expect(sampleRateForCallQuality("standard")).toBe(24000);
+    expect(sampleRateForCallQuality("low")).toBe(32000);
+    expect(sampleRateForCallQuality("standard")).toBe(32000);
     expect(sampleRateForCallQuality("high")).toBe(44100);
   });
 });

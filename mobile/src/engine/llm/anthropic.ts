@@ -8,6 +8,7 @@ import {
   type LlmMessage,
   type LlmStreamEvent,
   type LlmStreamOptions,
+  type LlmToolCall,
   type LlmUsage,
 } from "@mobile/engine/llm/types";
 import { IncrementalUtf8Decoder } from "@mobile/runtime/utf8Stream";
@@ -31,10 +32,41 @@ type AnthropicSystemBlock = {
   cache_control?: { type: "ephemeral" };
 };
 
+type AnthropicContentBlock =
+  | { type: "text"; text: string }
+  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
+  | { type: "tool_result"; tool_use_id: string; content: string };
+
 type AnthropicChatMessage = {
   role: "user" | "assistant";
-  content: string;
+  content: string | AnthropicContentBlock[];
 };
+
+interface PendingAnthropicToolCall {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+  json: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseAnthropicToolInput(
+  rawJson: string,
+  fallbackInput: Record<string, unknown>,
+): Record<string, unknown> {
+  const trimmed = rawJson.trim();
+  if (!trimmed) return fallbackInput;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (isPlainRecord(parsed)) return parsed;
+  } catch {
+    // Fall back to initial block input if partial JSON is invalid.
+  }
+  return fallbackInput;
+}
 
 async function resolveFetch(fetchImpl?: typeof fetch): Promise<typeof fetch> {
   if (fetchImpl) return fetchImpl;
@@ -80,10 +112,10 @@ function extractAnthropicErrorMessage(rawBody: string): string | null {
 
 function mapHttpStatusToError(status: number, rawBody: string): LlmClientError {
   if (status === 401 || status === 403) {
-    return new LlmClientError("API Key 无效或权限不足，请检查设置", 422, "own_key");
+    return new LlmClientError("API Key 无效或权限不足，请检查设置", 422, "own_key", status);
   }
   if (status === 429) {
-    return new LlmClientError("API 触发限流，请稍后再试", 429, "rate_limit");
+    return new LlmClientError("API 触发限流，请稍后再试", 429, "rate_limit", status);
   }
   const detail = extractAnthropicErrorMessage(rawBody);
   if (status >= 400 && status < 500) {
@@ -91,12 +123,14 @@ function mapHttpStatusToError(status: number, rawBody: string): LlmClientError {
       detail ? `Anthropic 接口拒绝了请求（${status}）：${detail}` : `Anthropic 接口拒绝了请求（${status}）`,
       422,
       "own_key",
+      status,
     );
   }
   return new LlmClientError(
     detail ? `Anthropic 服务暂时不可用（${status}）：${detail}` : `Anthropic 服务暂时不可用（${status}）`,
     502,
     "upstream",
+    status,
   );
 }
 
@@ -119,9 +153,15 @@ function buildModelsUrl(baseUrl: string): string {
   return root.endsWith("/models") ? root : `${root}/models`;
 }
 
+function toContentBlocks(content: string | AnthropicContentBlock[]): AnthropicContentBlock[] {
+  if (Array.isArray(content)) return content;
+  return content ? [{ type: "text", text: content }] : [];
+}
+
 /**
  * Splits `LlmMessage[]` into Anthropic `system` content blocks (preserving prompt-cache hints)
- * and strictly alternating `user` / `assistant` messages (merging consecutive same-role entries).
+ * and strictly alternating `user` / `assistant` messages (merging consecutive same-role entries
+ * and formatting tool calls / tool results into Anthropic content blocks).
  */
 function prepareAnthropicMessages(input: readonly LlmMessage[]): {
   system: AnthropicSystemBlock[];
@@ -141,10 +181,51 @@ function prepareAnthropicMessages(input: readonly LlmMessage[]): {
       continue;
     }
 
+    if (msg.role === "tool") {
+      const toolBlock: AnthropicContentBlock = {
+        type: "tool_result",
+        tool_use_id: msg.toolCallId ?? "",
+        content: msg.content,
+      };
+      const last = merged[merged.length - 1];
+      if (last && last.role === "user") {
+        last.content = [...toContentBlocks(last.content), toolBlock];
+      } else {
+        merged.push({ role: "user", content: [toolBlock] });
+      }
+      continue;
+    }
+
+    if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
+      const blocks: AnthropicContentBlock[] = [];
+      if (msg.content) {
+        blocks.push({ type: "text", text: msg.content });
+      }
+      for (const call of msg.toolCalls) {
+        blocks.push({
+          type: "tool_use",
+          id: call.id,
+          name: call.name,
+          input: call.arguments ?? {},
+        });
+      }
+      const last = merged[merged.length - 1];
+      if (last && last.role === "assistant") {
+        last.content = [...toContentBlocks(last.content), ...blocks];
+      } else {
+        merged.push({ role: "assistant", content: blocks });
+      }
+      continue;
+    }
+
     const role: "user" | "assistant" = msg.role === "assistant" ? "assistant" : "user";
     const last = merged[merged.length - 1];
     if (last && last.role === role) {
-      last.content = last.content ? `${last.content}\n\n${msg.content}` : msg.content;
+      if (typeof last.content === "string") {
+        last.content = last.content ? `${last.content}\n\n${msg.content}` : msg.content;
+      } else if (msg.content) {
+        last.content = [...last.content, { type: "text", text: msg.content }];
+      }
     } else {
       merged.push({ role, content: msg.content });
     }
@@ -206,6 +287,18 @@ export async function* streamAnthropicChat(
     basePayload.thinking = { type: "adaptive", display: "omitted" };
     basePayload.output_config = { effort: config.reasoningEffort };
   }
+  if (opts.tools && opts.tools.length > 0) {
+    basePayload.tools = opts.tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.parameters,
+    }));
+    if (opts.toolChoice === "none") {
+      basePayload.tool_choice = { type: "none" };
+    } else if (opts.toolChoice === "auto") {
+      basePayload.tool_choice = { type: "auto" };
+    }
+  }
   const payload = mergeExtraBody(basePayload, config.extraBody);
 
   let res: Response;
@@ -244,7 +337,13 @@ export async function* streamAnthropicChat(
     let parsed: {
       type?: string;
       error?: { type?: string; message?: string };
-      content?: Array<{ type?: string; text?: unknown }>;
+      content?: Array<{
+        type?: string;
+        text?: unknown;
+        id?: unknown;
+        name?: unknown;
+        input?: unknown;
+      }>;
       usage?: {
         input_tokens?: number;
         output_tokens?: number;
@@ -268,9 +367,18 @@ export async function* streamAnthropicChat(
       }
       throw new LlmClientError(errMsg, 502, "upstream");
     }
+    let toolIdx = 0;
     for (const block of parsed.content ?? []) {
       if (block.type === "text" && typeof block.text === "string" && block.text) {
         yield { type: "text", text: block.text };
+      } else if (block.type === "tool_use" && typeof block.name === "string" && block.name) {
+        const call: LlmToolCall = {
+          id: typeof block.id === "string" && block.id ? block.id : `call_${toolIdx}`,
+          name: block.name,
+          arguments: isPlainRecord(block.input) ? block.input : {},
+        };
+        toolIdx += 1;
+        yield { type: "tool_call", call };
       }
     }
     if (parsed.usage) {
@@ -293,6 +401,7 @@ export async function* streamAnthropicChat(
 
   const reader = body.getReader();
   const decoder = new IncrementalUtf8Decoder();
+  const pendingToolCalls = new Map<number, PendingAnthropicToolCall>();
   let buffer = "";
   let hasUsage = false;
   let inputTokens = 0;
@@ -305,6 +414,13 @@ export async function* streamAnthropicChat(
 
     let parsed: {
       type?: string;
+      index?: unknown;
+      content_block?: {
+        type?: unknown;
+        id?: unknown;
+        name?: unknown;
+        input?: unknown;
+      };
       message?: {
         usage?: {
           input_tokens?: number;
@@ -313,7 +429,7 @@ export async function* streamAnthropicChat(
           cache_read_input_tokens?: number;
         };
       };
-      delta?: { type?: string; text?: unknown };
+      delta?: { type?: string; text?: unknown; partial_json?: unknown };
       usage?: { input_tokens?: number; output_tokens?: number };
       error?: { type?: string; message?: string };
     };
@@ -352,13 +468,36 @@ export async function* streamAnthropicChat(
       return [];
     }
 
-    if (
-      kind === "content_block_delta" &&
-      parsed.delta?.type === "text_delta" &&
-      typeof parsed.delta.text === "string" &&
-      parsed.delta.text.length > 0
-    ) {
-      return [{ type: "text", text: parsed.delta.text }];
+    if (kind === "content_block_start" && parsed.content_block?.type === "tool_use") {
+      const idx = typeof parsed.index === "number" ? parsed.index : pendingToolCalls.size;
+      pendingToolCalls.set(idx, {
+        id: typeof parsed.content_block.id === "string" ? parsed.content_block.id : "",
+        name: typeof parsed.content_block.name === "string" ? parsed.content_block.name : "",
+        input: isPlainRecord(parsed.content_block.input) ? parsed.content_block.input : {},
+        json: "",
+      });
+      return [];
+    }
+
+    if (kind === "content_block_delta") {
+      if (
+        parsed.delta?.type === "text_delta" &&
+        typeof parsed.delta.text === "string" &&
+        parsed.delta.text.length > 0
+      ) {
+        return [{ type: "text", text: parsed.delta.text }];
+      }
+      if (
+        parsed.delta?.type === "input_json_delta" &&
+        typeof parsed.delta.partial_json === "string"
+      ) {
+        const idx = typeof parsed.index === "number" ? parsed.index : -1;
+        const call = pendingToolCalls.get(idx);
+        if (call) {
+          call.json += parsed.delta.partial_json;
+        }
+      }
+      return [];
     }
 
     if (kind === "message_delta" && parsed.usage) {
@@ -413,6 +552,21 @@ export async function* streamAnthropicChat(
 
     if (buffer.trim()) {
       for (const ev of handleFrame(buffer.trimEnd())) yield ev;
+    }
+
+    if (pendingToolCalls.size > 0) {
+      const sorted = Array.from(pendingToolCalls.entries()).sort((a, b) => a[0] - b[0]);
+      for (const [index, entry] of sorted) {
+        if (!entry.name) continue;
+        yield {
+          type: "tool_call",
+          call: {
+            id: entry.id || `call_${index}`,
+            name: entry.name,
+            arguments: parseAnthropicToolInput(entry.json, entry.input),
+          },
+        };
+      }
     }
 
     if (hasUsage) {

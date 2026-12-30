@@ -9,12 +9,17 @@ import {
 import { normalizeLlmBaseUrl } from "@mobile/engine/llm/presets";
 import {
   LlmClientError,
+  type LlmChatRequest,
   type LlmEndpointConfig,
   type LlmProtocol,
   type LlmStreamEvent,
   type LlmStreamOptions,
+  type LlmToolCall,
+  type LlmToolDefinition,
   type LlmUsage,
 } from "@mobile/engine/llm/types";
+
+export type { LlmChatRequest, LlmToolCall, LlmToolDefinition };
 
 function validateConfig(config: LlmEndpointConfig): { baseUrl: string; model: string } {
   const checked = normalizeLlmBaseUrl(config.baseUrl);

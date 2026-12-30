@@ -4,8 +4,10 @@ import { normalizeLlmBaseUrl } from "@mobile/engine/llm/presets";
 import {
   LlmClientError,
   type LlmEndpointConfig,
+  type LlmMessage,
   type LlmStreamEvent,
   type LlmStreamOptions,
+  type LlmToolCall,
   type LlmUsage,
 } from "@mobile/engine/llm/types";
 import { IncrementalUtf8Decoder } from "@mobile/runtime/utf8Stream";
@@ -67,10 +69,10 @@ function extractUpstreamErrorMessage(rawBody: string): string | null {
 
 function mapHttpStatusToError(status: number, rawBody: string): LlmClientError {
   if (status === 401 || status === 403) {
-    return new LlmClientError("API Key 无效或权限不足，请检查设置", 422, "own_key");
+    return new LlmClientError("API Key 无效或权限不足，请检查设置", 422, "own_key", status);
   }
   if (status === 429) {
-    return new LlmClientError("API 触发限流，请稍后再试", 429, "rate_limit");
+    return new LlmClientError("API 触发限流，请稍后再试", 429, "rate_limit", status);
   }
   const detail = extractUpstreamErrorMessage(rawBody);
   if (status >= 400 && status < 500) {
@@ -78,13 +80,119 @@ function mapHttpStatusToError(status: number, rawBody: string): LlmClientError {
       detail ? `模型接口拒绝了请求（${status}）：${detail}` : `模型接口拒绝了请求（${status}）`,
       422,
       "own_key",
+      status,
     );
   }
   return new LlmClientError(
     detail ? `模型服务暂时不可用（${status}）：${detail}` : `模型服务暂时不可用（${status}）`,
     502,
     "upstream",
+    status,
   );
+}
+
+function parseToolArguments(raw: unknown): Record<string, unknown> {
+  if (isPlainObject(raw)) {
+    return raw;
+  }
+  if (typeof raw !== "string") {
+    return {};
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (isPlainObject(parsed)) return parsed;
+  } catch {
+    // Ignore malformed tool JSON arguments and default to empty object.
+  }
+  return {};
+}
+
+interface PendingToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+  extraContent?: Record<string, unknown>;
+}
+
+function flushPendingToolCalls(pending: Map<number, PendingToolCall>): LlmStreamEvent[] {
+  if (pending.size === 0) return [];
+  const sorted = Array.from(pending.entries()).sort((a, b) => a[0] - b[0]);
+  const out: LlmStreamEvent[] = [];
+  for (const [index, entry] of sorted) {
+    if (!entry.name) continue;
+    const call: LlmToolCall = {
+      id: entry.id || `call_${index}`,
+      name: entry.name,
+      arguments: parseToolArguments(entry.arguments),
+      ...(entry.extraContent ? { extraContent: entry.extraContent } : {}),
+    };
+    out.push({ type: "tool_call", call });
+  }
+  return out;
+}
+
+function serializeOpenAiMessage(m: LlmMessage): Record<string, unknown> {
+  if (m.role === "tool") {
+    const out: Record<string, unknown> = {
+      role: "tool",
+      tool_call_id: m.toolCallId ?? "",
+      content: m.content,
+    };
+    if (m.name) out.name = m.name;
+    return out;
+  }
+  if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+    const out: Record<string, unknown> = {
+      role: "assistant",
+      content: m.content || null,
+      tool_calls: m.toolCalls.map((call) => ({
+        id: call.id,
+        type: "function",
+        function: {
+          name: call.name,
+          arguments: JSON.stringify(call.arguments ?? {}),
+        },
+        ...(call.extraContent ? { extra_content: call.extraContent } : {}),
+      })),
+    };
+    if (m.reasoningContent) {
+      out.reasoning_content = m.reasoningContent;
+    }
+    return out;
+  }
+  return { role: m.role, content: m.content };
+}
+
+function serializeResponsesInput(messages: readonly LlmMessage[]): Record<string, unknown>[] {
+  const items: Record<string, unknown>[] = [];
+  for (const m of messages) {
+    if (m.role === "tool") {
+      items.push({
+        type: "function_call_output",
+        call_id: m.toolCallId ?? "",
+        output: m.content,
+      });
+      continue;
+    }
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+      if (m.content) {
+        items.push({ role: "assistant", content: m.content });
+      }
+      for (const call of m.toolCalls) {
+        items.push({
+          type: "function_call",
+          call_id: call.id,
+          name: call.name,
+          arguments: JSON.stringify(call.arguments ?? {}),
+        });
+      }
+      continue;
+    }
+    items.push({ role: m.role, content: m.content });
+  }
+  return items;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -183,7 +291,10 @@ function parseUsage(raw: unknown): LlmUsage | undefined {
     : { inputTokens, outputTokens };
 }
 
-function parseOpenAiSseFrame(data: string): {
+function parseOpenAiSseFrame(
+  data: string,
+  pendingToolCalls: Map<number, PendingToolCall>,
+): {
   done: boolean;
   events: LlmStreamEvent[];
 } {
@@ -192,7 +303,17 @@ function parseOpenAiSseFrame(data: string): {
 
   let parsed: {
     error?: { message?: unknown; code?: unknown; type?: unknown } | string;
-    choices?: Array<{ delta?: { content?: unknown } }>;
+    choices?: Array<{
+      delta?: {
+        content?: unknown;
+        tool_calls?: Array<{
+          index?: unknown;
+          id?: unknown;
+          function?: { name?: unknown; arguments?: unknown };
+          extra_content?: unknown;
+        }>;
+      };
+    }>;
     usage?: unknown;
   };
   try {
@@ -216,9 +337,37 @@ function parseOpenAiSseFrame(data: string): {
   }
 
   const events: LlmStreamEvent[] = [];
-  const content = parsed.choices?.[0]?.delta?.content;
+  const delta = parsed.choices?.[0]?.delta;
+  const content = delta?.content;
   if (typeof content === "string" && content.length > 0) {
     events.push({ type: "text", text: content });
+  }
+  if (Array.isArray(delta?.tool_calls)) {
+    for (const fragment of delta.tool_calls) {
+      const idx = typeof fragment.index === "number" ? fragment.index : 0;
+      let existing = pendingToolCalls.get(idx);
+      if (!existing) {
+        existing = { id: "", name: "", arguments: "" };
+        pendingToolCalls.set(idx, existing);
+      }
+      if (typeof fragment.id === "string" && fragment.id) {
+        existing.id = fragment.id;
+      }
+      const fn = fragment.function;
+      if (fn) {
+        if (typeof fn.name === "string" && fn.name) {
+          existing.name = fn.name;
+        }
+        if (typeof fn.arguments === "string") {
+          existing.arguments += fn.arguments;
+        } else if (isPlainObject(fn.arguments)) {
+          existing.arguments += JSON.stringify(fn.arguments);
+        }
+      }
+      if (isPlainObject(fragment.extra_content)) {
+        existing.extraContent = fragment.extra_content;
+      }
+    }
   }
   const usage = parseUsage(parsed.usage);
   if (usage) {
@@ -248,13 +397,26 @@ export async function* streamOpenAiChat(
 
   const basePayload: Record<string, unknown> = {
     model,
-    messages: opts.messages.map((m) => ({ role: m.role, content: m.content })),
+    messages: opts.messages.map(serializeOpenAiMessage),
     stream: true,
   };
   if (opts.maxTokens !== undefined) basePayload.max_tokens = opts.maxTokens;
   if (opts.temperature !== undefined) basePayload.temperature = opts.temperature;
   if (config.reasoningEffort && config.reasoningEffort !== "none") {
     basePayload.reasoning_effort = config.reasoningEffort;
+  }
+  if (opts.tools && opts.tools.length > 0) {
+    basePayload.tools = opts.tools.map((t) => ({
+      type: "function",
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      },
+    }));
+    if (opts.toolChoice) {
+      basePayload.tool_choice = opts.toolChoice;
+    }
   }
 
   const headers: Record<string, string> = {
@@ -307,7 +469,16 @@ export async function* streamOpenAiChat(
   if (contentType.includes("application/json") || !body || typeof body.getReader !== "function") {
     const raw = await res.text().catch(() => "");
     let parsed: {
-      choices?: Array<{ message?: { content?: unknown } }>;
+      choices?: Array<{
+        message?: {
+          content?: unknown;
+          tool_calls?: Array<{
+            id?: unknown;
+            function?: { name?: unknown; arguments?: unknown };
+            extra_content?: unknown;
+          }>;
+        };
+      }>;
       usage?: unknown;
       error?: { message?: unknown; code?: unknown };
     };
@@ -323,9 +494,28 @@ export async function* streamOpenAiChat(
           : "大语言模型服务返回错误";
       throw new LlmClientError(msg, 502, "upstream");
     }
-    const text = parsed.choices?.[0]?.message?.content;
+    const msg = parsed.choices?.[0]?.message;
+    const text = msg?.content;
     if (typeof text === "string" && text.length > 0) {
       yield { type: "text", text };
+    }
+    if (Array.isArray(msg?.tool_calls)) {
+      for (let idx = 0; idx < msg.tool_calls.length; idx += 1) {
+        const rawCall = msg.tool_calls[idx];
+        const name = typeof rawCall.function?.name === "string" ? rawCall.function.name : "";
+        if (!name) continue;
+        yield {
+          type: "tool_call",
+          call: {
+            id: typeof rawCall.id === "string" && rawCall.id ? rawCall.id : `call_${idx}`,
+            name,
+            arguments: parseToolArguments(rawCall.function?.arguments),
+            ...(isPlainObject(rawCall.extra_content)
+              ? { extraContent: rawCall.extra_content }
+              : {}),
+          },
+        };
+      }
     }
     const usage = parseUsage(parsed.usage);
     if (usage) yield { type: "usage", usage };
@@ -334,6 +524,7 @@ export async function* streamOpenAiChat(
 
   const reader = body.getReader();
   const decoder = new IncrementalUtf8Decoder();
+  const pendingToolCalls = new Map<number, PendingToolCall>();
   let buffer = "";
   let streamEnded = false;
 
@@ -361,7 +552,10 @@ export async function* streamOpenAiChat(
       while ((sep = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, sep);
         buffer = buffer.slice(sep + 2);
-        const { done: isDone, events } = parseOpenAiSseFrame(extractSseData(frame));
+        const { done: isDone, events } = parseOpenAiSseFrame(
+          extractSseData(frame),
+          pendingToolCalls,
+        );
         for (const ev of events) yield ev;
         if (isDone) {
           streamEnded = true;
@@ -377,7 +571,10 @@ export async function* streamOpenAiChat(
       while ((sep = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, sep);
         buffer = buffer.slice(sep + 2);
-        const { done: isDone, events } = parseOpenAiSseFrame(extractSseData(frame));
+        const { done: isDone, events } = parseOpenAiSseFrame(
+          extractSseData(frame),
+          pendingToolCalls,
+        );
         for (const ev of events) yield ev;
         if (isDone) {
           streamEnded = true;
@@ -387,8 +584,15 @@ export async function* streamOpenAiChat(
     }
 
     if (!streamEnded && buffer.trim()) {
-      const { events } = parseOpenAiSseFrame(extractSseData(buffer.trimEnd()));
+      const { events } = parseOpenAiSseFrame(
+        extractSseData(buffer.trimEnd()),
+        pendingToolCalls,
+      );
       for (const ev of events) yield ev;
+    }
+
+    for (const ev of flushPendingToolCalls(pendingToolCalls)) {
+      yield ev;
     }
   } finally {
     try {
@@ -425,7 +629,10 @@ function parseResponsesUsage(raw: unknown): LlmUsage | undefined {
     : { inputTokens, outputTokens };
 }
 
-function parseResponsesSseFrame(data: string): {
+function parseResponsesSseFrame(
+  data: string,
+  pendingToolCalls: Map<number, PendingToolCall>,
+): {
   done: boolean;
   events: LlmStreamEvent[];
 } {
@@ -435,6 +642,13 @@ function parseResponsesSseFrame(data: string): {
   let parsed: {
     type?: unknown;
     delta?: unknown;
+    output_index?: unknown;
+    item?: {
+      type?: unknown;
+      call_id?: unknown;
+      name?: unknown;
+      arguments?: unknown;
+    };
     message?: unknown;
     error?: { message?: unknown; type?: unknown } | string;
     response?: {
@@ -479,6 +693,32 @@ function parseResponsesSseFrame(data: string): {
   const events: LlmStreamEvent[] = [];
   if (kind === "response.output_text.delta" && typeof parsed.delta === "string" && parsed.delta.length > 0) {
     events.push({ type: "text", text: parsed.delta });
+  } else if (kind === "response.output_item.added" || kind === "response.output_item.done") {
+    const item = parsed.item;
+    if (item && item.type === "function_call") {
+      const idx =
+        typeof parsed.output_index === "number" ? parsed.output_index : pendingToolCalls.size;
+      let existing = pendingToolCalls.get(idx);
+      if (!existing) {
+        existing = { id: "", name: "", arguments: "" };
+        pendingToolCalls.set(idx, existing);
+      }
+      if (typeof item.call_id === "string" && item.call_id) {
+        existing.id = item.call_id;
+      }
+      if (typeof item.name === "string" && item.name) {
+        existing.name = item.name;
+      }
+      if (typeof item.arguments === "string" && item.arguments) {
+        existing.arguments = item.arguments;
+      }
+    }
+  } else if (kind === "response.function_call_arguments.delta") {
+    const idx = typeof parsed.output_index === "number" ? parsed.output_index : -1;
+    const existing = pendingToolCalls.get(idx);
+    if (existing && typeof parsed.delta === "string") {
+      existing.arguments += parsed.delta;
+    }
   }
   if (kind === "response.completed" || kind === "response.incomplete") {
     const usage = parseResponsesUsage(parsed.response?.usage);
@@ -517,7 +757,7 @@ export async function* streamOpenAiResponses(
     model,
     stream: true,
     store: false,
-    input: restMessages.map((m) => ({ role: m.role, content: m.content })),
+    input: serializeResponsesInput(restMessages),
   };
   const instructions = openingSystem
     .map((m) => m.content)
@@ -534,6 +774,17 @@ export async function* streamOpenAiResponses(
   }
   if (config.reasoningEffort) {
     basePayload.reasoning = { effort: config.reasoningEffort };
+  }
+  if (opts.tools && opts.tools.length > 0) {
+    basePayload.tools = opts.tools.map((t) => ({
+      type: "function",
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    }));
+    if (opts.toolChoice) {
+      basePayload.tool_choice = opts.toolChoice;
+    }
   }
 
   const payload = mergeExtraBody(basePayload, config.extraBody);
@@ -572,7 +823,13 @@ export async function* streamOpenAiResponses(
     const raw = await res.text().catch(() => "");
     let parsed: {
       output_text?: unknown;
-      output?: Array<{ content?: Array<{ type?: unknown; text?: unknown }> }>;
+      output?: Array<{
+        type?: unknown;
+        call_id?: unknown;
+        name?: unknown;
+        arguments?: unknown;
+        content?: Array<{ type?: unknown; text?: unknown }>;
+      }>;
       usage?: unknown;
       error?: { message?: unknown } | string;
     };
@@ -601,6 +858,21 @@ export async function* streamOpenAiResponses(
         }
       }
     }
+    if (Array.isArray(parsed.output)) {
+      for (let idx = 0; idx < parsed.output.length; idx += 1) {
+        const item = parsed.output[idx];
+        if (item.type === "function_call" && typeof item.name === "string" && item.name) {
+          yield {
+            type: "tool_call",
+            call: {
+              id: typeof item.call_id === "string" && item.call_id ? item.call_id : `call_${idx}`,
+              name: item.name,
+              arguments: parseToolArguments(item.arguments),
+            },
+          };
+        }
+      }
+    }
     const usage = parseResponsesUsage(parsed.usage);
     if (usage) yield { type: "usage", usage };
     return;
@@ -608,6 +880,7 @@ export async function* streamOpenAiResponses(
 
   const reader = body.getReader();
   const decoder = new IncrementalUtf8Decoder();
+  const pendingToolCalls = new Map<number, PendingToolCall>();
   let buffer = "";
   let streamEnded = false;
 
@@ -635,7 +908,10 @@ export async function* streamOpenAiResponses(
       while ((sep = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, sep);
         buffer = buffer.slice(sep + 2);
-        const { done: isDone, events } = parseResponsesSseFrame(extractSseData(frame));
+        const { done: isDone, events } = parseResponsesSseFrame(
+          extractSseData(frame),
+          pendingToolCalls,
+        );
         for (const ev of events) yield ev;
         if (isDone) {
           streamEnded = true;
@@ -651,7 +927,10 @@ export async function* streamOpenAiResponses(
       while ((sep = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, sep);
         buffer = buffer.slice(sep + 2);
-        const { done: isDone, events } = parseResponsesSseFrame(extractSseData(frame));
+        const { done: isDone, events } = parseResponsesSseFrame(
+          extractSseData(frame),
+          pendingToolCalls,
+        );
         for (const ev of events) yield ev;
         if (isDone) {
           streamEnded = true;
@@ -661,8 +940,15 @@ export async function* streamOpenAiResponses(
     }
 
     if (!streamEnded && buffer.trim()) {
-      const { events } = parseResponsesSseFrame(extractSseData(buffer.trimEnd()));
+      const { events } = parseResponsesSseFrame(
+        extractSseData(buffer.trimEnd()),
+        pendingToolCalls,
+      );
       for (const ev of events) yield ev;
+    }
+
+    for (const ev of flushPendingToolCalls(pendingToolCalls)) {
+      yield ev;
     }
   } finally {
     try {

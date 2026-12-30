@@ -29,6 +29,7 @@ import {
   type LocalLlmSettings,
   type ReasoningEffort,
 } from "@mobile/engine/llm/types";
+import { failStaleGeneratingPhotos } from "@mobile/engine/photos/photos";
 import { getBundledCharacter, getPublicCatalog } from "@mobile/engine/prompt/catalog";
 import { LocalRouter } from "@mobile/engine/router/localRouter";
 import { isLocalSseResponse, LOCAL_SSE_STREAM } from "@mobile/engine/router/sseSymbol";
@@ -43,6 +44,7 @@ import {
 
 const DEV_ENHANCEMENT_KEYS_PREF = "dev_enhancement_keys";
 const DEV_OWN_KEYS_PREF = "dev_own_keys";
+const DEV_ASSET_SOURCE_URL_PREF = "dev_asset_source_url";
 
 interface DevRuntime {
   router: LocalRouter;
@@ -262,6 +264,7 @@ async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
 function createRuntime(dbPath: string): DevRuntime {
   const db = openNodeSqlite(dbPath);
   const store = new LocalStore(db);
+  void failStaleGeneratingPhotos(store).catch(() => {});
   const statusTracker = createServiceStatusTracker();
   const envDefaults = readEnvDefaultSettings();
 
@@ -272,6 +275,8 @@ function createRuntime(dbPath: string): DevRuntime {
     DEV_ENHANCEMENT_KEYS_PREF,
     {},
   );
+  let cachedAssetSourceUrl: string | null =
+    store.getLocalPref(DEV_ASSET_SOURCE_URL_PREF)?.trim() || null;
 
   const activeAborts = new Set<AbortController>();
   const registerAbort = (controller: AbortController) => {
@@ -285,6 +290,11 @@ function createRuntime(dbPath: string): DevRuntime {
   const setEnhancementKeys = async (keys: LocalEnhancementKeys) => {
     cachedEnhancementKeys = keys;
     await store.setLocalPref(DEV_ENHANCEMENT_KEYS_PREF, JSON.stringify(keys));
+  };
+  const getAssetSourceUrl = () => cachedAssetSourceUrl;
+  const setAssetSourceUrl = async (url: string | null) => {
+    cachedAssetSourceUrl = url;
+    await store.setLocalPref(DEV_ASSET_SOURCE_URL_PREF, url ?? "");
   };
 
   const updateOwnKeysFromBody = async (bodyText: string | undefined) => {
@@ -319,6 +329,8 @@ function createRuntime(dbPath: string): DevRuntime {
     getEnhancementKeys,
     setEnhancementKeys,
     getOwnKeys,
+    getAssetSourceUrl,
+    setAssetSourceUrl,
     registerAbort,
     webSocketImpl: NodeWebSocketAdapter as unknown as typeof WebSocket,
   });
@@ -454,9 +466,7 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
       : DEFAULT_FISH_AUDIO_MODEL;
     const rawSampleRate = Number(parsed.sample_rate);
     const sampleRate =
-      Number.isFinite(rawSampleRate) && rawSampleRate >= 8000 && rawSampleRate <= 48000
-        ? Math.round(rawSampleRate)
-        : 24000;
+      Number.isFinite(rawSampleRate) && rawSampleRate >= 44100 ? 44100 : 32000;
     const latency = parsed.latency === "normal" ? "normal" : "balanced";
 
     try {
@@ -588,7 +598,7 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
         return;
       }
 
-      const contentType = localRes.headers.get("content-type") ?? "";
+      const contentType = (localRes.headers.get("content-type") ?? "").toLowerCase();
       if (contentType.includes("application/json")) {
         const text = await localRes.text();
         res.end(rewriteBundleUris(text));
@@ -600,6 +610,7 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
         return;
       }
 
+      // Binary payloads (image/*, audio/*, application/zip, etc.) bypass rewriteBundleUris verbatim.
       const buf = Buffer.from(await localRes.arrayBuffer());
       res.end(buf);
     } catch (err) {

@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, type ReactNode } from "react";
+import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import NavLayout from "@/app/(app)/(nav)/layout";
 import ConversationsLayout from "@/app/(app)/(nav)/(conversations)/layout";
@@ -10,6 +10,7 @@ import LoginPage from "@/app/(app)/login/page";
 import PrivacyPage from "@/app/(app)/privacy/page";
 import TermsPage from "@/app/(app)/terms/page";
 import { AdminEntry } from "@/components/AdminEntry";
+import { AppearanceSettings } from "@/components/AppearanceSettings";
 import { DeleteAccount } from "@/components/DeleteAccount";
 import { LegalFooter } from "@/components/LegalFooter";
 import { MomentsPage } from "@/components/moments/MomentsPage";
@@ -36,12 +37,22 @@ import { calendarWho } from "@/lib/schedule";
 import { settingsCategory, type SettingsCategory } from "@/lib/settingsCategory";
 
 import {
+  pushAssetSourceUrlToBackend,
+  readLocalAssetSourceUrl,
+} from "./bridge/localAssetSource";
+import {
   hasLocalEnhancementKeys,
   pushEnhancementKeysToBackend,
   readLocalEnhancementKeys,
 } from "./bridge/localEnhancementKeys";
 import { syncAllStoredOwnKeys } from "./bridge/ownKeysSync";
-import { getRuntimeMode, isNativeWebView } from "./bridge/transportClient";
+import {
+  getRuntimeMode,
+  isNativeWebView,
+  onNativeMessageType,
+  type RuntimeModeKind,
+} from "./bridge/transportClient";
+import { ExternalAssetSourceSection } from "./components/ExternalAssetSourceSection";
 import { LocalEnhancementKeysSection } from "./components/LocalEnhancementKeysSection";
 import { RuntimeModeSection } from "./components/RuntimeModeSection";
 import {
@@ -121,7 +132,45 @@ function AboutPage() {
   );
 }
 
+function useRuntimeModeKind(): RuntimeModeKind {
+  const inWebView = isNativeWebView();
+  const [mode, setMode] = useState<RuntimeModeKind>("local");
+
+  useEffect(() => {
+    if (!inWebView) {
+      setMode("local");
+      return;
+    }
+    let active = true;
+    const off = onNativeMessageType("runtime.mode", (msg) => {
+      if (active) setMode(msg.mode);
+    });
+    getRuntimeMode().then(
+      (snapshot) => {
+        if (active) setMode(snapshot.mode);
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+      off();
+    };
+  }, [inWebView]);
+
+  return mode;
+}
+
 function SettingsRouteContent({ category }: { category: SettingsCategory }) {
+  const runtimeMode = useRuntimeModeKind();
+
+  if (category === "appearance") {
+    return (
+      <SettingsPane category="appearance">
+        <AppearanceSettings />
+        {runtimeMode === "local" && <ExternalAssetSourceSection />}
+      </SettingsPane>
+    );
+  }
   if (category === "own-keys") {
     return (
       <SettingsPane category="own-keys">
@@ -133,9 +182,13 @@ function SettingsRouteContent({ category }: { category: SettingsCategory }) {
   if (category === "sign-in") {
     return (
       <SettingsPane category="sign-in">
-        <SignInSettings />
-        <AdminEntry />
-        <SignOutSettings />
+        {runtimeMode === "remote" && (
+          <>
+            <SignInSettings />
+            <AdminEntry />
+            <SignOutSettings />
+          </>
+        )}
         <DeleteAccount />
         <RuntimeModeSection />
       </SettingsPane>
@@ -176,12 +229,14 @@ function ShellRoutes() {
         return <CalendarSubpage who={calendarWho(search)} />;
       case "cycles":
         return <CyclesSubpage who={calendarWho(search)} />;
-      case "bar":
+      case "bar": {
+        const assetSourceUrl = readLocalAssetSourceUrl();
         return (
           <NotFoundBoundary resetKey={pathname}>
-            <BarSubpage audioBase={null} />
+            <BarSubpage audioBase={assetSourceUrl ? `${assetSourceUrl}/bar` : null} />
           </NotFoundBoundary>
         );
+      }
     }
   }
 
@@ -230,21 +285,28 @@ export function App() {
     syncAllStoredOwnKeys();
 
     const storedEnhancement = readLocalEnhancementKeys();
-    if (!hasLocalEnhancementKeys(storedEnhancement)) return;
+    const hasEnhancement = hasLocalEnhancementKeys(storedEnhancement);
+    const storedAssetSource = readLocalAssetSourceUrl();
+    if (!hasEnhancement && !storedAssetSource) return;
 
     let active = true;
-    const syncEnhancement = async () => {
+    const syncLocalConfig = async () => {
       try {
         if (isNativeWebView()) {
           const snapshot = await getRuntimeMode();
           if (!active || snapshot.mode !== "local") return;
         }
-        await pushEnhancementKeysToBackend(storedEnhancement);
+        if (hasEnhancement) {
+          await pushEnhancementKeysToBackend(storedEnhancement);
+        }
+        if (storedAssetSource) {
+          await pushAssetSourceUrlToBackend(storedAssetSource);
+        }
       } catch {
         // Ignore silent startup sync failures.
       }
     };
-    void syncEnhancement();
+    void syncLocalConfig();
     return () => {
       active = false;
     };
