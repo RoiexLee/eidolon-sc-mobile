@@ -700,4 +700,114 @@ describe("NativeBridgeHost", () => {
 
     host.dispose();
   });
+
+  it("decodes bodyBase64 into Uint8Array on api.request and handles native.saveDownload", async () => {
+    const sent: NativeToWebMessage[] = [];
+    let receivedBody: unknown = null;
+    const savedDownloads: Array<{ filename: string; bytes: Uint8Array }> = [];
+
+    const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]);
+    const handleLocalApiRequest = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/account/data-package") && init?.method === "POST") {
+        receivedBody = init.body;
+        return makeJsonResponse(200, { conversations: 1, profile: true });
+      }
+      if (path === "/api/account/data-package?include=profile" && init?.method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: new Headers({
+            "content-type": "application/zip",
+            "content-disposition": 'attachment; filename="eidolon-data-package-2026-10-19.zip"',
+          }),
+          async json() {
+            throw new Error("binary");
+          },
+          async text() {
+            return "";
+          },
+          async arrayBuffer() {
+            return zipBytes.slice().buffer;
+          },
+        } satisfies LocalTransportResponse;
+      }
+      if (path === "/api/account/data-package?include=bad") {
+        return makeJsonResponse(422, { detail: "没有这一类：bad" });
+      }
+      return makeJsonResponse(404, { detail: "not found" });
+    });
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      getAppMode: () => "local",
+      handleLocalApiRequest,
+      saveDownloadFile: async (filename, bytes) => {
+        savedDownloads.push({ filename, bytes });
+      },
+    });
+
+    // 1. POST api.request with bodyBase64 ("UEsDBAI=" = [0x50, 0x4b, 0x03, 0x04, 0x02])
+    host.handleMessage({
+      type: "api.request",
+      id: "req_import_zip",
+      path: "/api/account/data-package?include=profile",
+      method: "POST",
+      headers: { "content-type": "application/zip" },
+      body: null,
+      bodyBase64: "UEsDBAI=",
+      binary: false,
+    });
+
+    // 2. native.saveDownload success
+    host.handleMessage({
+      type: "native.saveDownload",
+      id: "dl_ok",
+      path: "/api/account/data-package?include=profile",
+    });
+
+    // 3. native.saveDownload server refusal & unsafe path refusal
+    host.handleMessage({
+      type: "native.saveDownload",
+      id: "dl_err",
+      path: "/api/account/data-package?include=bad",
+    });
+    host.handleMessage({
+      type: "native.saveDownload",
+      id: "dl_unsafe",
+      path: "javascript:alert(1)",
+    });
+
+    await flushMicrotasks();
+
+    expect(receivedBody).toBeInstanceOf(Uint8Array);
+    expect(Array.from(receivedBody as Uint8Array)).toEqual([0x50, 0x4b, 0x03, 0x04, 0x02]);
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "api.response",
+        id: "req_import_zip",
+        status: 200,
+      }),
+    );
+
+    expect(savedDownloads).toHaveLength(1);
+    expect(savedDownloads[0].filename).toBe("eidolon-data-package-2026-10-19.zip");
+    expect(Array.from(savedDownloads[0].bytes)).toEqual(Array.from(zipBytes));
+
+    expect(sent).toContainEqual({ type: "native.downloadResult", id: "dl_ok", ok: true });
+    expect(sent).toContainEqual({
+      type: "native.downloadResult",
+      id: "dl_err",
+      ok: false,
+      error: "没有这一类：bad",
+    });
+    expect(sent).toContainEqual({
+      type: "native.downloadResult",
+      id: "dl_unsafe",
+      ok: false,
+      error: "无效的下载路径",
+    });
+
+    host.dispose();
+  });
 });

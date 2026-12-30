@@ -107,21 +107,26 @@ function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-async function serializeBody(body: BodyInit | null | undefined): Promise<string | null> {
-  if (body == null) return null;
-  if (typeof body === "string") return body;
-  if (body instanceof URLSearchParams) return body.toString();
+async function serializeBody(
+  body: BodyInit | null | undefined,
+): Promise<{ body: string | null; bodyBase64: string | null }> {
+  if (body == null) return { body: null, bodyBase64: null };
+  if (typeof body === "string") return { body, bodyBase64: null };
+  if (body instanceof URLSearchParams) return { body: body.toString(), bodyBase64: null };
   if (body instanceof Blob) {
     const buf = await body.arrayBuffer();
-    return bytesToBase64(new Uint8Array(buf));
+    return { body: null, bodyBase64: bytesToBase64(new Uint8Array(buf)) };
   }
   if (body instanceof ArrayBuffer) {
-    return bytesToBase64(new Uint8Array(body));
+    return { body: null, bodyBase64: bytesToBase64(new Uint8Array(body)) };
   }
   if (ArrayBuffer.isView(body)) {
-    return bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+    return {
+      body: null,
+      bodyBase64: bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)),
+    };
   }
-  return String(body);
+  return { body: String(body), bodyBase64: null };
 }
 
 function createAbortError(): Error {
@@ -230,7 +235,7 @@ async function nativeApi(path: string, init: RequestInit): Promise<Response> {
   const headers = apiHeaders(init.headers);
   const stream = isSseEndpoint(path, method);
   const binary = isBinaryEndpoint(path);
-  const body = await serializeBody(init.body);
+  const { body, bodyBase64 } = await serializeBody(init.body);
   if (signal?.aborted) {
     throw createAbortError();
   }
@@ -274,6 +279,7 @@ async function nativeApi(path: string, init: RequestInit): Promise<Response> {
         method,
         headers: headersToRecord(headers),
         body,
+        ...(bodyBase64 !== null ? { bodyBase64 } : {}),
         stream: false,
         binary,
       });
@@ -366,6 +372,7 @@ async function nativeApi(path: string, init: RequestInit): Promise<Response> {
       method,
       headers: headersToRecord(headers),
       body,
+      ...(bodyBase64 !== null ? { bodyBase64 } : {}),
       stream: true,
       binary: false,
     });

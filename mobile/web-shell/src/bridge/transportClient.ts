@@ -224,3 +224,32 @@ export function shareNativeImage(filename: string, base64: string): boolean {
 export function syncEnhancementKeys(keys: LocalEnhancementKeys): boolean {
   return postToNative({ type: "enhancementKeys.sync", keys });
 }
+
+/** Triggers a native download & system share/save flow for a binary API endpoint inside WebView. */
+export function saveNativeDownload(
+  path: string,
+  filename?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isNativeWebView()) {
+    return Promise.resolve({ ok: false, error: "Not inside native WebView" });
+  }
+  const id = nextRequestId("dl");
+  return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    const timer = setTimeout(() => {
+      off();
+      resolve({ ok: false, error: "导出数据包超时" });
+    }, 60_000);
+    const off = onNativeMessageType("native.downloadResult", (msg) => {
+      if (msg.id !== id) return;
+      clearTimeout(timer);
+      off();
+      resolve({ ok: msg.ok, ...(msg.error ? { error: msg.error } : {}) });
+    });
+    postToNative({
+      type: "native.saveDownload",
+      id,
+      path,
+      ...(filename ? { filename } : {}),
+    });
+  });
+}

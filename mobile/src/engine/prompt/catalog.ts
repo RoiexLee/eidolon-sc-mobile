@@ -2,7 +2,7 @@
 
 import type { Character, Greeting } from "@/lib/api";
 import rawPublicCatalog from "../../generated/publicCatalog.json";
-import type { BundledCharacter, BundledJob, BundledWorld, PublicCatalog } from "../catalogTypes";
+import type { BundledCharacter, BundledGift, BundledJob, BundledWorld, PublicCatalog } from "../catalogTypes";
 
 let testCatalogOverride: PublicCatalog | null = null;
 let loadedCatalog: PublicCatalog | null = null;
@@ -54,6 +54,10 @@ export function listBundledJobs(): readonly BundledJob[] {
 
 export function getBundledJob(id: string): BundledJob | undefined {
   return listBundledJobs().find((j) => j.id === id);
+}
+
+export function getBundledGift(id: string): BundledGift | undefined {
+  return (getPublicCatalog().gifts ?? []).find((g) => g.id === id);
 }
 
 export function toApiCharacter(char: BundledCharacter, world: BundledWorld): Character {

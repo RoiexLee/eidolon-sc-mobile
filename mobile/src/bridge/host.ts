@@ -145,6 +145,49 @@ function sanitizeImageFilename(raw: string): string {
   return /\.(png|jpe?g|webp)$/i.test(name) ? name : `${name}.png`;
 }
 
+function sanitizeDownloadFilename(raw: string | null | undefined, fallback: string): string {
+  const base = (raw ?? "").split(/[\\/]/).pop() ?? "";
+  const cleaned = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
+  return cleaned || fallback;
+}
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const starMatch = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i.exec(header);
+  if (starMatch) {
+    try {
+      return decodeURIComponent(starMatch[1].trim().replace(/^"|"$/g, ""));
+    } catch {
+      return starMatch[1].trim().replace(/^"|"$/g, "");
+    }
+  }
+  const plainMatch = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(header);
+  if (plainMatch) {
+    return (plainMatch[1] ?? plainMatch[2] ?? "").trim();
+  }
+  return null;
+}
+
+function isSafeDownloadPath(raw: string): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  return trimmed.startsWith("/") && !trimmed.startsWith("//");
+}
+
+async function defaultSaveDownloadFile(filename: string, bytes: Uint8Array): Promise<void> {
+  const safeName = sanitizeDownloadFilename(filename, `eidolon-data-package-${Date.now()}.zip`);
+  const file = new File(Paths.cache, safeName);
+  file.create({ intermediates: true, overwrite: true });
+  await file.write(bytes);
+
+  if (Platform.OS === "ios") {
+    await Share.share({ url: file.uri, title: safeName });
+    return;
+  }
+
+  await Share.share({ title: safeName, message: file.uri, url: file.uri });
+}
+
 /** Validates that a URL uses an explicit `http:` or `https:` scheme before opening externally. */
 export function parseSafeExternalUrl(raw: string): string | null {
   if (typeof raw !== "string") return null;
@@ -215,6 +258,7 @@ export interface NativeBridgeHostDeps {
   resolveAssetDataUri?: (bundleUrl: string) => Promise<string | null>;
   openUrl?: (url: string) => Promise<void>;
   shareImage?: (filename: string, base64: string) => Promise<void>;
+  saveDownloadFile?: (filename: string, bytes: Uint8Array) => Promise<void>;
 }
 
 export interface NativeBridgeHost {
@@ -247,6 +291,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
   const resolveAssetDataUri = deps.resolveAssetDataUri ?? defaultResolveAssetDataUri;
   const openUrl = deps.openUrl ?? defaultOpenUrl;
   const shareImage = deps.shareImage ?? defaultShareImage;
+  const saveDownloadFile = deps.saveDownloadFile ?? defaultSaveDownloadFile;
 
   let disposed = false;
 
@@ -341,8 +386,12 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
       headers: msg.headers,
       signal: controller.signal,
     };
-    if (msg.body !== undefined && msg.body !== null && msg.method !== "GET" && msg.method !== "HEAD") {
-      requestInit.body = msg.body;
+    if (msg.method !== "GET" && msg.method !== "HEAD") {
+      if (typeof msg.bodyBase64 === "string") {
+        requestInit.body = base64ToBytes(msg.bodyBase64) as unknown as BodyInit;
+      } else if (msg.body !== undefined && msg.body !== null) {
+        requestInit.body = msg.body;
+      }
     }
 
     let sseOpened = false;
@@ -471,6 +520,86 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
       } else {
         send({ type: "api.error", id: msg.id, message });
       }
+    } finally {
+      if (inflight.get(msg.id) === entry) {
+        inflight.delete(msg.id);
+      }
+    }
+  };
+
+  const handleSaveDownload = async (
+    msg: Extract<WebToNativeMessage, { type: "native.saveDownload" }>,
+  ): Promise<void> => {
+    if (!isSafeDownloadPath(msg.path)) {
+      send({
+        type: "native.downloadResult",
+        id: msg.id,
+        ok: false,
+        error: "无效的下载路径",
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    const entry: InflightRequest = { controller };
+    inflight.set(msg.id, entry);
+
+    try {
+      const requestInit: RequestInit = {
+        method: "GET",
+        signal: controller.signal,
+      };
+      const useLocal = getAppMode() === "local";
+      const res = useLocal
+        ? await handleLocalApiRequest(msg.path, requestInit)
+        : await remoteApi(msg.path, requestInit);
+
+      if (controller.signal.aborted || disposed) {
+        return;
+      }
+
+      if (!res.ok) {
+        let error = `导出失败（${res.status}）`;
+        try {
+          const text = await res.text();
+          const parsed = JSON.parse(text) as { detail?: unknown };
+          if (typeof parsed?.detail === "string" && parsed.detail.trim()) {
+            error = parsed.detail.trim();
+          }
+        } catch {
+          // Keep default status error message.
+        }
+        send({ type: "native.downloadResult", id: msg.id, ok: false, error });
+        return;
+      }
+
+      const buf = await res.arrayBuffer();
+      if (controller.signal.aborted || disposed) {
+        return;
+      }
+      const bytes = new Uint8Array(buf);
+      const headerFilename = parseContentDispositionFilename(
+        res.headers.get("content-disposition"),
+      );
+      const fallbackName = `eidolon-data-package-${new Date().toISOString().slice(0, 10)}.zip`;
+      const filename = sanitizeDownloadFilename(
+        headerFilename || msg.filename,
+        fallbackName,
+      );
+
+      await saveDownloadFile(filename, bytes);
+      if (disposed) return;
+      send({ type: "native.downloadResult", id: msg.id, ok: true });
+    } catch (err) {
+      if (controller.signal.aborted || disposed || isAbortError(err)) {
+        return;
+      }
+      send({
+        type: "native.downloadResult",
+        id: msg.id,
+        ok: false,
+        error: err instanceof Error ? err.message : "导出数据包失败",
+      });
     } finally {
       if (inflight.get(msg.id) === entry) {
         inflight.delete(msg.id);
@@ -775,6 +904,10 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
 
       case "native.shareImage":
         void shareImage(msg.filename, msg.base64).catch(() => {});
+        return;
+
+      case "native.saveDownload":
+        void handleSaveDownload(msg);
         return;
     }
   };

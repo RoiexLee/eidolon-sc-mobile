@@ -830,12 +830,35 @@ describe("LocalRouter", () => {
     expect(imgCheck.status).toBe(422);
     expect(((await imgCheck.json()) as { detail: string }).detail).toContain("纯本地模式");
 
-    // 8. Data package export-check returns clear 422 instead of 404
+    // 8. Data package export-check, export, and import work end-to-end in standalone local mode
     const dpCheck = await router.handle(
       "/api/account/data-package/export-check?include=conversations,profile",
     );
-    expect(dpCheck.status).toBe(422);
-    expect(((await dpCheck.json()) as { detail: string }).detail).toContain("纯本地模式");
+    expect(dpCheck.status).toBe(204);
+
+    const dpExport = await router.handle(
+      "/api/account/data-package?include=conversations,profile",
+    );
+    expect(dpExport.status).toBe(200);
+    expect(dpExport.headers.get("content-type")).toBe("application/zip");
+    expect(dpExport.headers.get("content-disposition")).toContain("eidolon-data-package-");
+    const zipBytes = new Uint8Array(await dpExport.arrayBuffer());
+    expect(zipBytes[0]).toBe(0x50);
+    expect(zipBytes[1]).toBe(0x4b);
+
+    const dpImport = await router.handle(
+      "/api/account/data-package?include=conversations,profile",
+      {
+        method: "POST",
+        headers: { "content-type": "application/zip" },
+        body: zipBytes as unknown as BodyInit,
+      },
+    );
+    expect(dpImport.status).toBe(200);
+    expect(await dpImport.json()).toMatchObject({
+      conversations: 0,
+      profile: false,
+    });
   });
 
   it("maps character asset URLs through optional assetUrlMapper while defaulting to identity", async () => {

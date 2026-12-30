@@ -237,6 +237,11 @@ export class LocalStore {
     });
   }
 
+  /** Serializes a synchronous SQLite write transaction through this store's FIFO write queue. */
+  runWriteTransaction<T>(fn: (db: SqlDatabase) => T): Promise<T> {
+    return this.enqueueWrite(() => this.db.transaction(() => fn(this.db)));
+  }
+
   getLocalPref(key: string): string | null {
     this.assertOpen();
     const row = this.db.get<{ value: string }>(

@@ -39,6 +39,15 @@ import {
   MAX_INPUT_LENGTH,
 } from "@mobile/engine/conversation/engine";
 import { ReplyStreamParser } from "@mobile/engine/conversation/replyFormat";
+import {
+  busyPackageError,
+  DataPackageHttpError,
+  exportLocalDataPackage,
+  importLocalDataPackage,
+  MAX_PACKAGE_BYTES,
+  parseIncludeParam,
+  tooLargePackageError,
+} from "@mobile/engine/dataPackage/dataPackage";
 import type { LocalStore } from "@mobile/engine/db/store";
 import {
   DEFAULT_GEMINI_EMBEDDING_MODEL,
@@ -139,7 +148,7 @@ import {
   toApiCharacter,
 } from "@mobile/engine/prompt/catalog";
 import { japanHolidayName } from "@mobile/engine/prompt/holidays";
-import { effectiveTimeZone } from "@mobile/engine/prompt/producer";
+import { DEFAULT_TIMEZONE, effectiveTimeZone } from "@mobile/engine/prompt/producer";
 import {
   nearestCityOpenMeteo,
   searchCitiesOpenMeteo,
@@ -255,6 +264,8 @@ function statusTextFor(status: number): string {
       return "Method Not Allowed";
     case 409:
       return "Conflict";
+    case 413:
+      return "Payload Too Large";
     case 422:
       return "Unprocessable Entity";
     case 429:
@@ -294,10 +305,12 @@ function binaryResponse(
   status: number,
   buffer: ArrayBuffer,
   contentType: string,
+  extraHeaders?: Record<string, string>,
 ): LocalTransportResponse {
   const headers = new Headers({
     "content-type": contentType,
     "cache-control": "no-store",
+    ...(extraHeaders ?? {}),
   });
   return {
     ok: status >= 200 && status < 300,
@@ -314,6 +327,29 @@ function binaryResponse(
       return buffer.slice(0);
     },
   };
+}
+
+async function extractBinaryBody(body: RequestInit["body"]): Promise<Uint8Array> {
+  if (body == null) return new Uint8Array(0);
+  if (body instanceof Uint8Array) return body;
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  }
+  if (typeof Blob !== "undefined" && body instanceof Blob) {
+    return new Uint8Array(await body.arrayBuffer());
+  }
+  if (typeof body === "string") {
+    return new Uint8Array(encodeUtf8(body));
+  }
+  return new Uint8Array(0);
+}
+
+function dataPackageErrorResponse(err: DataPackageHttpError): LocalTransportResponse {
+  const body: Record<string, unknown> = { detail: err.message };
+  if (err.code) body.code = err.code;
+  if (err.retryAt) body.retry_at = err.retryAt;
+  return jsonResponse(err.status, body);
 }
 
 function noContentResponse(): LocalTransportResponse {
@@ -1270,6 +1306,7 @@ export class LocalRouter {
   private readonly now: () => Date;
   private readonly assetUrlMapper: AssetUrlMapper;
   private readonly activeTurnConversations = new Set<string>();
+  private dataPackageBusy = false;
   private fallbackEnhancementKeys: LocalEnhancementKeys | null = null;
 
   constructor(opts: LocalRouterOptions) {
@@ -1393,15 +1430,87 @@ export class LocalRouter {
     }
 
     if (pathname === "/api/account/data-package/export-check" && method === "GET") {
-      return jsonResponse(422, {
-        detail: "纯本地模式暂不支持数据包导出，如需导出请连接自托管服务器。",
-      });
+      try {
+        parseIncludeParam(query.get("include"));
+        if (this.dataPackageBusy) {
+          throw busyPackageError();
+        }
+        return noContentResponse();
+      } catch (err) {
+        if (err instanceof DataPackageHttpError) {
+          return dataPackageErrorResponse(err);
+        }
+        throw err;
+      }
+    }
+
+    if (pathname === "/api/account/data-package" && method === "GET") {
+      try {
+        const categories = parseIncludeParam(query.get("include"));
+        if (this.dataPackageBusy) {
+          throw busyPackageError();
+        }
+        this.dataPackageBusy = true;
+        try {
+          const { bytes, filename } = exportLocalDataPackage(
+            this.store,
+            categories,
+            this.now(),
+          );
+          const buffer = bytes.slice().buffer;
+          return binaryResponse(200, buffer, "application/zip", {
+            "content-disposition": `attachment; filename="${filename}"`,
+          });
+        } finally {
+          this.dataPackageBusy = false;
+        }
+      } catch (err) {
+        if (err instanceof DataPackageHttpError) {
+          return dataPackageErrorResponse(err);
+        }
+        throw err;
+      }
     }
 
     if (pathname === "/api/account/data-package" && method === "POST") {
-      return jsonResponse(422, {
-        detail: "纯本地模式暂不支持数据包导入，如需迁移数据请连接自托管服务器。",
-      });
+      try {
+        const categories = parseIncludeParam(query.get("include"));
+        const rawLength = readHeader(init.headers, "content-length");
+        if (rawLength) {
+          const declared = Number.parseInt(rawLength, 10);
+          if (Number.isFinite(declared) && declared > MAX_PACKAGE_BYTES) {
+            throw tooLargePackageError();
+          }
+        }
+        if (this.dataPackageBusy) {
+          throw busyPackageError();
+        }
+        this.dataPackageBusy = true;
+        try {
+          const bytes = await extractBinaryBody(init.body);
+          const imported = await importLocalDataPackage(this.store, bytes, categories, {
+            deviceTimeZone: deviceTimeZone ?? DEFAULT_TIMEZONE,
+            now: this.now(),
+          });
+          if (imported.memories > 0 && !this.store.isClosed) {
+            const emb = this.readEnhancementKeys()?.embedding;
+            if (hasUsableEmbeddingConfig(emb)) {
+              void reembedAllMemories(this.store, emb, {
+                fetchImpl: this.fetchImpl,
+                statusTracker: this.statusTracker,
+              }).catch(() => {});
+            }
+          }
+          return jsonResponse(200, imported);
+        } finally {
+          this.dataPackageBusy = false;
+        }
+      } catch (err) {
+        if (err instanceof DataPackageHttpError) {
+          return dataPackageErrorResponse(err);
+        }
+        throw err;
+      }
     }
 
     if (pathname === "/api/account/keys/exemption" && method === "GET") {

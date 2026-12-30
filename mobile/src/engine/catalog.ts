@@ -16,6 +16,7 @@ export type {
 
 export {
   getBundledCharacter,
+  getBundledGift,
   getBundledJob,
   getPublicCatalog,
   listBundledCharacters,

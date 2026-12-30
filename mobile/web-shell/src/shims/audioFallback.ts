@@ -7,7 +7,11 @@
 //    in memory by `transportClient`). Desktop HTTP preview (`http://localhost:*` / LAN Vite)
 //    is untouched and continues serving static paths over HTTP.
 
-import { isNativeWebView, readBundledAsset } from "../bridge/transportClient";
+import {
+  isNativeWebView,
+  readBundledAsset,
+  saveNativeDownload,
+} from "../bridge/transportClient";
 
 const OFFLINE_ORIGIN = "https://eidolon.local";
 
@@ -301,9 +305,58 @@ function installBundleImageResolver(): void {
   }
 }
 
+const DATA_PACKAGE_PATH = "/api/account/data-package";
+
+function extractDataPackageDownloadPath(rawHref: string | null | undefined): string | null {
+  if (!rawHref) return null;
+  try {
+    const parsed = new URL(rawHref, OFFLINE_ORIGIN);
+    if (parsed.origin !== OFFLINE_ORIGIN) return null;
+    if (parsed.pathname !== DATA_PACKAGE_PATH) return null;
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function installOfflineDownloadShim(): void {
+  if (typeof window === "undefined" || !isOfflineNativeWebView()) return;
+
+  const originalClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function patchedAnchorClick(this: HTMLAnchorElement): void {
+    const rawHref = this.getAttribute("href") ?? this.href;
+    const path = extractDataPackageDownloadPath(rawHref);
+    if (path) {
+      const filename = this.download?.trim() || undefined;
+      void saveNativeDownload(path, filename);
+      return;
+    }
+    originalClick.call(this);
+  };
+
+  document.addEventListener(
+    "click",
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const anchor = target.closest("a");
+      if (!(anchor instanceof HTMLAnchorElement)) return;
+      const rawHref = anchor.getAttribute("href") ?? anchor.href;
+      const path = extractDataPackageDownloadPath(rawHref);
+      if (!path) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const filename = anchor.download?.trim() || undefined;
+      void saveNativeDownload(path, filename);
+    },
+    true,
+  );
+}
+
 export function installWebViewCompatShims(): void {
   if (installed) return;
   installed = true;
   installAudioShims();
   installBundleImageResolver();
+  installOfflineDownloadShim();
 }

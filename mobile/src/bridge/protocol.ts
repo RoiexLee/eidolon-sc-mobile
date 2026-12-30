@@ -25,6 +25,7 @@ export type WebToNativeMessage =
       method: string;
       headers: Record<string, string>;
       body?: string | null;
+      bodyBase64?: string | null;
       stream?: boolean;
       binary?: boolean;
     }
@@ -108,6 +109,12 @@ export type WebToNativeMessage =
       type: "native.shareImage";
       filename: string;
       base64: string;
+    }
+  | {
+      type: "native.saveDownload";
+      id: string;
+      path: string;
+      filename?: string;
     };
 
 /** Messages sent from the React Native host back to the WebView. */
@@ -190,6 +197,12 @@ export type NativeToWebMessage =
       type: "asset.data";
       id: string;
       dataUri: string | null;
+    }
+  | {
+      type: "native.downloadResult";
+      id: string;
+      ok: boolean;
+      error?: string;
     };
 
 export const NATIVE_BRIDGE_CALLBACK = "__EIDOLON_ON_NATIVE_MESSAGE__";

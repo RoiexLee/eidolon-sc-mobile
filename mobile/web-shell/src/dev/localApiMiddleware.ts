@@ -380,19 +380,30 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
         else if (Array.isArray(value)) headers.set(key, value.join(", "));
       }
 
-      let bodyText: string | undefined;
+      let requestBody: BodyInit | undefined;
       if (method !== "GET" && method !== "HEAD") {
         const raw = await readRequestBody(req);
         if (raw.length > 0) {
-          bodyText = raw.toString("utf8");
-          await runtime.updateOwnKeysFromBody(bodyText);
+          const contentType = (headers.get("content-type") ?? "").toLowerCase();
+          if (
+            contentType.includes("application/zip") ||
+            contentType.includes("application/octet-stream")
+          ) {
+            const bytes = new Uint8Array(raw.byteLength);
+            bytes.set(raw);
+            requestBody = bytes;
+          } else {
+            const bodyText = raw.toString("utf8");
+            requestBody = bodyText;
+            await runtime.updateOwnKeysFromBody(bodyText);
+          }
         }
       }
 
       const localRes = await runtime.router.handle(reqUrl, {
         method,
         headers,
-        body: bodyText,
+        body: requestBody,
         signal: controller.signal,
       });
 
