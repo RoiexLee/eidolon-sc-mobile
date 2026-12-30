@@ -1021,16 +1021,41 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
 
     expect(imported).toEqual({
       conversations: 1,
-      photos: 0,
+      photos: 1,
       memories: 0,
       profile: true,
       skipped: [],
       cycles: 0,
       cycles_skipped: 0,
-      letters: 0,
+      letters: 1,
       letters_skipped: 0,
     });
     expect(targetStore.listConversations("mano")).toHaveLength(1);
+    const importedPhotos = targetStore.getDatabase().all<{
+      id: string;
+      status: string;
+      tag: string;
+      image_blob: Uint8Array | null;
+    }>(`SELECT id, status, tag, image_blob FROM photos`);
+    expect(importedPhotos).toHaveLength(1);
+    expect(importedPhotos[0].id).not.toBe(photoId); // remapped to a fresh local photo ID
+    expect(importedPhotos[0].status).toBe("ready");
+    expect(importedPhotos[0].tag).toBe("shot: selfie");
+    expect(new Uint8Array(importedPhotos[0].image_blob!)).toEqual(fakeWebpBytes());
+
+    const importedLetters = targetStore.getDatabase().all<{
+      character_id: string;
+      day: string;
+      salutation: string;
+      read_at: string | null;
+      popped_at: string | null;
+    }>(`SELECT character_id, day, salutation, read_at, popped_at FROM letters`);
+    expect(importedLetters).toHaveLength(1);
+    expect(importedLetters[0].character_id).toBe("mano");
+    expect(importedLetters[0].day).toBe("2026-09-25");
+    expect(importedLetters[0].salutation).toBe("[softly] プロデューサーさんへ");
+    expect(importedLetters[0].read_at).not.toBeNull();
+    expect(importedLetters[0].popped_at).not.toBeNull();
 
     // Missing ready photo file in zip -> broken
     const missingPhotoPkg = makePackageZip(
@@ -1374,5 +1399,239 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     // Lock released -> export-check succeeds with 204 again
     const afterCheck = await router.handle("/api/account/data-package/export-check?include=profile");
     expect(afterCheck.status).toBe(204);
+  });
+
+  it("round-trips photos (ready PNG/WebP, failed, pending->timeout), calls (with conversation_id), and letters (dedupe + unknown skip)", async () => {
+    const fixedNow = new Date("2026-10-25T06:00:00.000Z");
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+    const webpBytes = fakeWebpBytes();
+
+    const srcDb = sourceStore.getDatabase();
+    const convId = "conv_full_media_1";
+    srcDb.run(
+      `INSERT INTO conversations (id, character_id, title, ended, created_at, updated_at)
+       VALUES (?, 'mano', '拍照与通话', 0, '2026-10-01T10:00:00.000000+00:00', '2026-10-01T12:00:00.000000+00:00')`,
+      [convId],
+    );
+    const msg1 = srcDb.run(
+      `INSERT INTO messages (conversation_id, role, text, ja, zh, segments_json, raw_content, created_at)
+       VALUES (?, 'character', NULL, 'はい、自撮りです', '给你自拍', ?, '<ja>はい、自撮りです</ja><zh>给你自拍</zh>', '2026-10-01T10:01:00.000000+00:00')`,
+      [convId, JSON.stringify([{ ja: "はい、自撮りです", zh: "给你自拍" }])],
+    ).lastInsertRowid;
+    const msg2 = srcDb.run(
+      `INSERT INTO messages (conversation_id, role, text, ja, zh, segments_json, raw_content, created_at)
+       VALUES (?, 'character', NULL, 'もう一枚！', '再来一张！', ?, '<ja>もう一枚！</ja><zh>再来一张！</zh>', '2026-10-01T10:02:00.000000+00:00')`,
+      [convId, JSON.stringify([{ ja: "もう一枚！", zh: "再来一张！" }])],
+    ).lastInsertRowid;
+    const msg3 = srcDb.run(
+      `INSERT INTO messages (conversation_id, role, text, ja, zh, segments_json, raw_content, created_at)
+       VALUES (?, 'character', NULL, '今撮ってます', '正在拍', ?, '<ja>今撮ってます</ja><zh>正在拍</zh>', '2026-10-01T10:03:00.000000+00:00')`,
+      [convId, JSON.stringify([{ ja: "今撮ってます", zh: "正在拍" }])],
+    ).lastInsertRowid;
+    const msg4 = srcDb.run(
+      `INSERT INTO messages (conversation_id, role, text, ja, zh, segments_json, raw_content, created_at)
+       VALUES (?, 'character', NULL, '送れなかった', '没发出去', ?, '<ja>送れなかった</ja><zh>没发出去</zh>', '2026-10-01T10:04:00.000000+00:00')`,
+      [convId, JSON.stringify([{ ja: "送れなかった", zh: "没发出去" }])],
+    ).lastInsertRowid;
+
+    // 4 photos: ready WebP, ready PNG, pending (exports as failed/timeout), failed (own_key_failed)
+    srcDb.run(
+      `INSERT INTO photos (id, conversation_id, message_id, character_id, tag, status, reason, image_blob, created_at, updated_at)
+       VALUES ('src_webp_photo_1', ?, ?, 'mano', 'shot: selfie', 'ready', NULL, ?, '2026-10-01T10:01:00.000000+00:00', '2026-10-01T10:01:15.000000+00:00'),
+              ('src_png_photo_2', ?, ?, 'mano', 'shot: other', 'ready', NULL, ?, '2026-10-01T10:02:00.000000+00:00', '2026-10-01T10:02:15.000000+00:00'),
+              ('src_pending_photo_3', ?, ?, 'mano', 'shot: selfie', 'pending', NULL, NULL, '2026-10-01T10:03:00.000000+00:00', '2026-10-01T10:03:00.000000+00:00'),
+              ('src_failed_photo_4', ?, ?, 'mano', 'shot: selfie', 'failed', 'own_key_failed', NULL, '2026-10-01T10:04:00.000000+00:00', '2026-10-01T10:04:10.000000+00:00')`,
+      [convId, msg1, webpBytes, convId, msg2, pngBytes, convId, msg3, convId, msg4],
+    );
+
+    // 2 calls bound to this conversation
+    await sourceStore.recordCallSession("mano", 76, "2026-10-01T11:00:00.000000+00:00", convId);
+    await sourceStore.recordCallSession("mano", 185, "2026-10-01T11:30:00.000000+00:00", convId);
+
+    // 2 letters: one known character (mano), one unknown character (ghost_idol -> skipped on import)
+    srcDb.run(
+      `INSERT INTO letters (character_id, occasions_json, day, written_at, salutation, paragraphs_json, read_at, popped_at)
+       VALUES ('mano', '["close","her_birthday"]', '2026-04-25', '2026-04-25T04:00:00.000000+00:00', '[softly] プロデューサーさんへ', ?, NULL, NULL),
+              ('ghost_idol', '["anniversary"]', '2026-05-01', '2026-05-01T04:00:00.000000+00:00', 'プロデューサーさんへ', ?, NULL, NULL)`,
+      [
+        JSON.stringify([{ ja: "[smiling] ありがとうございます。", zh: "非常感谢。" }]),
+        JSON.stringify([{ ja: "またね。", zh: "再见。" }]),
+      ],
+    );
+
+    const exported = exportLocalDataPackage(
+      sourceStore,
+      ["conversations", "photos", "letters"],
+      fixedNow,
+    );
+
+    // Inspect ZIP entries & manifest counts
+    const zipEntries = unzipSync(exported.bytes);
+    expect(Object.keys(zipEntries)).toEqual([
+      "manifest.json",
+      "photos/src_webp_photo_1.webp",
+      "photos/src_png_photo_2.webp",
+      "data.json",
+    ]);
+    const manifest = JSON.parse(new TextDecoder().decode(zipEntries["manifest.json"]));
+    expect(manifest.counts).toEqual({
+      conversations: 1,
+      photos: 2,
+      letters: 2,
+    });
+    const exportedData = JSON.parse(new TextDecoder().decode(zipEntries["data.json"]));
+    expect(exportedData.conversations[0].calls).toEqual([
+      { connected_at: "2026-10-01T11:00:00.000000+00:00", duration_s: 76 },
+      { connected_at: "2026-10-01T11:30:00.000000+00:00", duration_s: 185 },
+    ]);
+    expect(exportedData.conversations[0].messages[0].photo.status).toBe("ready");
+    expect(exportedData.conversations[0].messages[1].photo.status).toBe("ready");
+    expect(exportedData.conversations[0].messages[2].photo).toMatchObject({
+      status: "failed",
+      reason: "timeout",
+    });
+    expect(exportedData.conversations[0].messages[3].photo).toMatchObject({
+      status: "failed",
+      reason: "own_key_failed",
+    });
+    expect(exportedData.letters).toHaveLength(2);
+    expect(exportedData.letters[0].character_name).toBe("櫻木真乃");
+    expect(exportedData.letters[1].character_name).toBeNull();
+
+    // Import into clean targetStore (verifying insertImportedCallSession is called)
+    const callInsertSpy = vi.spyOn(targetStore, "insertImportedCallSession");
+    const firstImport = await importLocalDataPackage(
+      targetStore,
+      exported.bytes,
+      ["conversations", "photos", "letters"],
+      { deviceTimeZone: "Asia/Shanghai", now: fixedNow },
+    );
+
+    expect(firstImport).toEqual({
+      conversations: 1,
+      photos: 2,
+      memories: 0,
+      profile: false,
+      skipped: [],
+      cycles: 0,
+      cycles_skipped: 0,
+      letters: 1,
+      letters_skipped: 1,
+    });
+    expect(callInsertSpy).toHaveBeenCalledTimes(2);
+
+    // Verify imported conversation's calls via listCallsForConversation
+    const newConvId = targetStore.listConversations("mano")[0].id;
+    expect(targetStore.listCallsForConversation(newConvId)).toEqual([
+      { connected_at: "2026-10-01T11:00:00.000000+00:00", duration_s: 76 },
+      { connected_at: "2026-10-01T11:30:00.000000+00:00", duration_s: 185 },
+    ]);
+
+    // Verify all 4 photo metadata rows persisted with new IDs & intact blobs on ready ones
+    const tgtPhotos = targetStore.getDatabase().all<{
+      id: string;
+      conversation_id: string;
+      message_id: number;
+      status: string;
+      reason: string | null;
+      image_blob: Uint8Array | null;
+    }>(`SELECT id, conversation_id, message_id, status, reason, image_blob FROM photos ORDER BY rowid ASC`);
+    expect(tgtPhotos).toHaveLength(4);
+    expect(tgtPhotos.every((p) => p.conversation_id === newConvId)).toBe(true);
+    expect(tgtPhotos[0].id).not.toBe("src_webp_photo_1");
+    expect(new Uint8Array(tgtPhotos[0].image_blob!)).toEqual(webpBytes);
+    expect(tgtPhotos[1].id).not.toBe("src_png_photo_2");
+    expect(new Uint8Array(tgtPhotos[1].image_blob!)).toEqual(pngBytes);
+    expect(tgtPhotos[2]).toMatchObject({ status: "failed", reason: "timeout", image_blob: null });
+    expect(tgtPhotos[3]).toMatchObject({ status: "failed", reason: "own_key_failed", image_blob: null });
+
+    // Verify imported letter marked read & popped
+    const tgtLetters = targetStore.getDatabase().all<{
+      character_id: string;
+      occasions_json: string;
+      day: string;
+      salutation: string;
+      paragraphs_json: string;
+      read_at: string | null;
+      popped_at: string | null;
+    }>(`SELECT character_id, occasions_json, day, salutation, paragraphs_json, read_at, popped_at FROM letters`);
+    expect(tgtLetters).toHaveLength(1);
+    expect(JSON.parse(tgtLetters[0].occasions_json)).toEqual(["close", "her_birthday"]);
+    expect(tgtLetters[0].read_at).toBe("2026-10-25T06:00:00.000000+00:00");
+    expect(tgtLetters[0].popped_at).toBe("2026-10-25T06:00:00.000000+00:00");
+
+    // Re-importing the exact same package is 100% idempotent (0 new convs, 0 photos, 0 letters)
+    const secondImport = await importLocalDataPackage(
+      targetStore,
+      exported.bytes,
+      ["conversations", "photos", "letters"],
+      { deviceTimeZone: "Asia/Shanghai", now: fixedNow },
+    );
+    expect(secondImport).toEqual({
+      conversations: 0,
+      photos: 0,
+      memories: 0,
+      profile: false,
+      skipped: [],
+      cycles: 0,
+      cycles_skipped: 0,
+      letters: 0,
+      letters_skipped: 1,
+    });
+    expect(targetStore.listCallsForConversation(newConvId)).toHaveLength(2);
+    expect(targetStore.getDatabase().all(`SELECT id FROM photos`)).toHaveLength(4);
+
+    // Optional exportLetters / importLetters delegates work when provided
+    const customExport = exportLocalDataPackage(sourceStore, ["letters"], fixedNow, {
+      exportLetters: () => [
+        {
+          character_id: "kogane",
+          character_name: "月岡恋鐘",
+          occasions: ["close"],
+          day: "2026-08-08",
+          written_at: "2026-08-08T04:00:00.000000+00:00",
+          salutation: "プロデューサーへ",
+          paragraphs: [{ ja: "ばっちり！", zh: "没问题！" }],
+        },
+      ],
+    });
+    const importDelegate = vi.fn(() => ({ letters: 1, letters_skipped: 0 }));
+    const delegatedImport = await importLocalDataPackage(
+      targetStore,
+      customExport.bytes,
+      ["letters"],
+      { deviceTimeZone: "Asia/Shanghai", now: fixedNow, importLetters: importDelegate },
+    );
+    expect(importDelegate).toHaveBeenCalledTimes(1);
+    expect(delegatedImport.letters).toBe(1);
+  });
+
+  it("omits photo persistence when importing a package with photos unchecked", async () => {
+    const conv = await sourceStore.createConversation("mano");
+    const { replyMessage } = await sourceStore.appendTurnMessages(conv.id, {
+      userText: "拍张照",
+      reply: {
+        ja: "はい",
+        zh: "好",
+        segments: [{ ja: "はい", zh: "好" }],
+        rawContent: "<ja>はい</ja><zh>好</zh>",
+      },
+    });
+    sourceStore.getDatabase().run(
+      `INSERT INTO photos (id, conversation_id, message_id, character_id, tag, status, reason, image_blob, created_at, updated_at)
+       VALUES ('p_opt_out_1', ?, ?, 'mano', 'shot: selfie', 'ready', NULL, ?, '2026-10-01T10:00:00Z', '2026-10-01T10:00:05Z')`,
+      [conv.id, replyMessage.id, fakeWebpBytes()],
+    );
+
+    const exported = exportLocalDataPackage(sourceStore, ["conversations", "photos"]);
+    const imported = await importLocalDataPackage(targetStore, exported.bytes, ["conversations"], {
+      deviceTimeZone: "Asia/Shanghai",
+    });
+    expect(imported.conversations).toBe(1);
+    expect(imported.photos).toBe(0);
+    expect(targetStore.getDatabase().all(`SELECT id FROM photos`)).toHaveLength(0);
   });
 });

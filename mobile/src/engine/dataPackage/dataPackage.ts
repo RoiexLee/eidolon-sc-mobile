@@ -17,7 +17,7 @@ import type {
 import type { Category } from "@/lib/dataPackage";
 import { stripDeliveryCues } from "@mobile/engine/conversation/deliveryCues";
 import { formatReply, ReplyStreamParser } from "@mobile/engine/conversation/replyFormat";
-import type { LocalStore } from "@mobile/engine/db/store";
+import type { ImportedCallSessionInput, LocalStore } from "@mobile/engine/db/store";
 import type { SqlDatabase } from "@mobile/engine/db/types";
 import {
   hasMemoriesFtsTable,
@@ -26,6 +26,8 @@ import {
 } from "@mobile/engine/enhancement/memory";
 import { beijingDayOf } from "@mobile/engine/gameplay/affinity";
 import { FEWEST_DAYS, isValidIsoDay, MOST_DAYS } from "@mobile/engine/gameplay/cycles";
+import { detectImageMime } from "@mobile/engine/photos/imageGeneration";
+import { generatePhotoId } from "@mobile/engine/photos/photos";
 import { getBundledCharacter, getBundledGift } from "@mobile/engine/prompt/catalog";
 import { DEFAULT_TIMEZONE, effectiveTimeZone } from "@mobile/engine/prompt/producer";
 import { getZonedDateTimeParts } from "@mobile/engine/prompt/today";
@@ -330,7 +332,7 @@ interface PackagedSegment {
   zh: string;
 }
 
-interface PackagedPhoto {
+export interface PackagedPhoto {
   id: string;
   tag: string;
   status: "ready" | "failed";
@@ -402,7 +404,7 @@ interface PackagedCycle {
   days: number;
 }
 
-interface PackagedLetter {
+export interface PackagedLetter {
   character_id: string;
   character_name: string | null;
   occasions: string[];
@@ -410,6 +412,22 @@ interface PackagedLetter {
   written_at: string;
   salutation: string;
   paragraphs: PackagedSegment[];
+}
+
+export interface ExportDataPackageOptions {
+  /** Optional delegate overriding how `letters` are read for export. */
+  exportLetters?: (db: SqlDatabase) => PackagedLetter[];
+}
+
+export interface ImportDataPackageOptions {
+  deviceTimeZone: string;
+  now?: Date;
+  /** Optional delegate overriding how `letters` are persisted inside the import transaction. */
+  importLetters?: (
+    db: SqlDatabase,
+    letters: readonly PackagedLetter[],
+    nowIso: string,
+  ) => { letters: number; letters_skipped: number };
 }
 
 interface PackagedData {
@@ -497,6 +515,40 @@ interface DbCycleRow extends Record<string, unknown> {
   days: number;
 }
 
+interface DbPhotoRow extends Record<string, unknown> {
+  id: string;
+  message_id: number | null;
+  tag: string;
+  status: string;
+  reason: string | null;
+  image_blob: unknown;
+  created_at: string;
+  updated_at: string;
+}
+
+interface DbLetterRow extends Record<string, unknown> {
+  id: number;
+  character_id: string;
+  occasions_json: string;
+  day: string;
+  written_at: string;
+  salutation: string;
+  paragraphs_json: string;
+}
+
+function toBlobBytes(blob: unknown): Uint8Array | null {
+  if (blob instanceof Uint8Array) {
+    return blob.slice();
+  }
+  if (blob instanceof ArrayBuffer) {
+    return new Uint8Array(blob.slice(0));
+  }
+  if (ArrayBuffer.isView(blob)) {
+    return new Uint8Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+  }
+  return null;
+}
+
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -555,9 +607,14 @@ function extractRawSegmentsFromMarkup(rawContent: string | null | undefined): Pa
     .map((s) => ({ ja: s.ja, zh: s.zh }));
 }
 
-function exportConversations(db: SqlDatabase): {
+function exportConversations(
+  db: SqlDatabase,
+  store: LocalStore,
+  withPhotos: boolean,
+): {
   list: PackagedConversation[];
   ids: Set<string>;
+  photoFiles: Map<string, Uint8Array>;
 } {
   const convRows = db.all<DbConversationRow>(
     `SELECT id, character_id, title, ended, created_at, updated_at
@@ -567,6 +624,8 @@ function exportConversations(db: SqlDatabase): {
 
   const ids = new Set<string>();
   const list: PackagedConversation[] = [];
+  const photoFiles = new Map<string, Uint8Array>();
+  const usedPhotoIds = new Set<string>();
 
   for (const conv of convRows) {
     ids.add(conv.id);
@@ -585,6 +644,22 @@ function exportConversations(db: SqlDatabase): {
       const bucket = hurtsByTime.get(key);
       if (bucket) bucket.push(h);
       else hurtsByTime.set(key, [h]);
+    }
+
+    const photosByMessageId = new Map<number, DbPhotoRow>();
+    if (withPhotos) {
+      const photoRows = db.all<DbPhotoRow>(
+        `SELECT id, message_id, tag, status, reason, image_blob, created_at, updated_at
+         FROM photos
+         WHERE conversation_id = ? AND message_id IS NOT NULL
+         ORDER BY rowid ASC`,
+        [conv.id],
+      );
+      for (const p of photoRows) {
+        if (p.message_id != null) {
+          photosByMessageId.set(Number(p.message_id), p);
+        }
+      }
     }
 
     const msgRows = db.all<DbMessageRow>(
@@ -628,6 +703,72 @@ function exportConversations(db: SqlDatabase): {
           ? rawSegs.map((s) => s.zh).join("")
           : (row.zh ?? (segments.length > 0 ? segments.map((s) => s.zh).join("") : ""));
 
+      let packagedPhoto: PackagedPhoto | undefined;
+      if (withPhotos) {
+        const photoRow = photosByMessageId.get(Number(row.id));
+        if (photoRow) {
+          let exportPhotoId =
+            PHOTO_ID_RE.test(photoRow.id) && !usedPhotoIds.has(photoRow.id)
+              ? photoRow.id
+              : generatePhotoId();
+          while (usedPhotoIds.has(exportPhotoId)) {
+            exportPhotoId = generatePhotoId();
+          }
+          usedPhotoIds.add(exportPhotoId);
+
+          const photoCreatedAt = formatExportTime(photoRow.created_at);
+          const photoUpdatedAt = formatExportTime(photoRow.updated_at);
+
+          if (photoRow.status === "ready") {
+            const bytes = toBlobBytes(photoRow.image_blob);
+            if (bytes && bytes.byteLength > 0 && detectImageMime(bytes) !== null) {
+              photoFiles.set(exportPhotoId, bytes);
+              packagedPhoto = {
+                id: exportPhotoId,
+                tag: photoRow.tag,
+                status: "ready",
+                reason: null,
+                created_at: photoCreatedAt,
+                updated_at: photoUpdatedAt,
+              };
+            } else {
+              // Matches upstream `_write_pictures`: missing/corrupt picture exports as timeout failure.
+              packagedPhoto = {
+                id: exportPhotoId,
+                tag: photoRow.tag,
+                status: "failed",
+                reason: "timeout",
+                created_at: photoCreatedAt,
+                updated_at: photoUpdatedAt,
+              };
+            }
+          } else if (photoRow.status === "pending" || photoRow.status === "generating") {
+            // In-flight photos export as failed/timeout (`docs/data-package-format.md`).
+            packagedPhoto = {
+              id: exportPhotoId,
+              tag: photoRow.tag,
+              status: "failed",
+              reason: "timeout",
+              created_at: photoCreatedAt,
+              updated_at: photoUpdatedAt,
+            };
+          } else {
+            const safeReason =
+              photoRow.reason && VALID_PHOTO_REASONS.has(photoRow.reason)
+                ? photoRow.reason
+                : "service_error";
+            packagedPhoto = {
+              id: exportPhotoId,
+              tag: photoRow.tag,
+              status: "failed",
+              reason: safeReason,
+              created_at: photoCreatedAt,
+              updated_at: photoUpdatedAt,
+            };
+          }
+        }
+      }
+
       return {
         role: "character",
         text: null,
@@ -638,6 +779,7 @@ function exportConversations(db: SqlDatabase): {
         affinity,
         hurt: null,
         out_of_line: null,
+        ...(packagedPhoto ? { photo: packagedPhoto } : {}),
       };
     });
 
@@ -723,6 +865,11 @@ function exportConversations(db: SqlDatabase): {
       };
     });
 
+    const calls: PackagedCall[] = store.listCallsForConversation(conv.id).map((call) => ({
+      connected_at: formatExportTime(call.connected_at),
+      duration_s: Math.max(0, Number(call.duration_s) || 0),
+    }));
+
     list.push({
       id: conv.id,
       character_id: conv.character_id,
@@ -731,12 +878,12 @@ function exportConversations(db: SqlDatabase): {
       title: conv.title ?? null,
       messages,
       events,
-      calls: [],
+      calls,
       reach_outs,
     });
   }
 
-  return { list, ids };
+  return { list, ids, photoFiles };
 }
 
 function exportMemories(
@@ -790,15 +937,52 @@ function exportCycles(db: SqlDatabase): PackagedCycle[] {
   }));
 }
 
+function exportLetters(db: SqlDatabase): PackagedLetter[] {
+  const rows = db.all<DbLetterRow>(
+    `SELECT id, character_id, occasions_json, day, written_at, salutation, paragraphs_json
+     FROM letters
+     ORDER BY written_at ASC, id ASC`,
+  );
+  const out: PackagedLetter[] = [];
+  for (const row of rows) {
+    if (!isValidIsoDay(row.day)) continue;
+    const rawOccasions = safeJsonParse<unknown>(row.occasions_json, []);
+    const occasions: string[] = [];
+    const seenOcc = new Set<string>();
+    if (Array.isArray(rawOccasions)) {
+      for (const occ of rawOccasions) {
+        if (typeof occ === "string" && VALID_LETTER_OCCASIONS.has(occ) && !seenOcc.has(occ)) {
+          seenOcc.add(occ);
+          occasions.push(occ);
+        }
+      }
+    }
+    const paragraphs = parseStoredSegments(row.paragraphs_json);
+    if (occasions.length === 0 || paragraphs.length === 0) continue;
+
+    out.push({
+      character_id: row.character_id,
+      character_name: getBundledCharacter(row.character_id)?.name ?? null,
+      occasions,
+      day: row.day,
+      written_at: formatExportTime(row.written_at),
+      salutation: row.salutation,
+      paragraphs,
+    });
+  }
+  return out;
+}
+
 /**
  * Exports selected categories from the local SQLite store into an upstream-compatible
  * FORMAT 5 `.zip` archive (`manifest.json` first and stored uncompressed, followed by
- * deflated 2-space indented `data.json`).
+ * uncompressed `photos/<id>.webp` entries, then deflated 2-space indented `data.json`).
  */
 export function exportLocalDataPackage(
   store: LocalStore,
   include: readonly Category[],
   now: Date = new Date(),
+  opts?: ExportDataPackageOptions,
 ): { bytes: Uint8Array; filename: string } {
   const categories = normalizeChosenCategories(include);
   const db = store.getDatabase();
@@ -807,6 +991,7 @@ export function exportLocalDataPackage(
 
   const includeSet = new Set(categories);
   let exportedConvIds = new Set<string>();
+  let exportedPhotos = new Map<string, Uint8Array>();
 
   if (includeSet.has("profile")) {
     const profile = store.getProfile();
@@ -831,15 +1016,15 @@ export function exportLocalDataPackage(
   }
 
   if (includeSet.has("conversations")) {
-    const exported = exportConversations(db);
+    const exported = exportConversations(db, store, includeSet.has("photos"));
     data.conversations = exported.list;
     exportedConvIds = exported.ids;
+    exportedPhotos = exported.photoFiles;
     counts.conversations = exported.list.length;
   }
 
   if (includeSet.has("photos")) {
-    // Standalone local mode does not generate or store photos.
-    counts.photos = 0;
+    counts.photos = exportedPhotos.size;
   }
 
   if (includeSet.has("memories")) {
@@ -855,8 +1040,9 @@ export function exportLocalDataPackage(
   }
 
   if (includeSet.has("letters")) {
-    data.letters = [];
-    counts.letters = 0;
+    const letters = opts?.exportLetters ? opts.exportLetters(db) : exportLetters(db);
+    data.letters = letters;
+    counts.letters = letters.length;
   }
 
   const manifest: PackagedManifest = {
@@ -871,10 +1057,15 @@ export function exportLocalDataPackage(
 
   // `manifest.json` MUST be the first entry and stored uncompressed (level 0) so
   // `frontend/src/lib/dataPackage.ts:readManifest()` can stream it from the file start.
-  const bytes = zipSync({
+  const zipEntries: Record<string, [Uint8Array, { level: 0 | 6; mtime: Date }]> = {
     [MANIFEST_ENTRY]: [manifestBytes, { level: 0, mtime: now }],
-    [DATA_ENTRY]: [dataBytes, { level: 6, mtime: now }],
-  });
+  };
+  for (const [photoId, photoBytes] of exportedPhotos.entries()) {
+    zipEntries[`photos/${photoId}.webp`] = [photoBytes, { level: 0, mtime: now }];
+  }
+  zipEntries[DATA_ENTRY] = [dataBytes, { level: 6, mtime: now }];
+
+  const bytes = zipSync(zipEntries);
 
   const filename = `eidolon-data-package-${beijingDayOf(now)}.zip`;
   return { bytes, filename };
@@ -1376,20 +1567,6 @@ function hasZipLocalHeader(bytes: Uint8Array): boolean {
   );
 }
 
-function hasValidWebpHeader(bytes: Uint8Array): boolean {
-  return (
-    bytes.byteLength >= 12 &&
-    bytes[0] === 0x52 && // R
-    bytes[1] === 0x49 && // I
-    bytes[2] === 0x46 && // F
-    bytes[3] === 0x46 && // F
-    bytes[8] === 0x57 && // W
-    bytes[9] === 0x45 && // E
-    bytes[10] === 0x42 && // B
-    bytes[11] === 0x50 // P
-  );
-}
-
 function concatChunks(chunks: readonly Uint8Array[], totalSize: number): Uint8Array {
   const out = new Uint8Array(totalSize);
   let offset = 0;
@@ -1586,7 +1763,7 @@ function readAndValidateZip(zipBytes: Uint8Array): ParsedZipContents {
     const match = PHOTO_ENTRY_RE.exec(rec.name);
     if (!match) throw brokenPackageError();
     const bytes = concatChunks(rec.chunks, rec.size);
-    if (!hasValidWebpHeader(bytes)) {
+    if (detectImageMime(bytes) === null) {
       throw brokenPackageError();
     }
     photoEntries.set(match[1], bytes);
@@ -1606,6 +1783,7 @@ interface ValidatedPackage {
   memories: PackagedMemory[] | null;
   cycles: PackagedCycle[] | null;
   letters: PackagedLetter[] | null;
+  photoEntries: Map<string, Uint8Array>;
 }
 
 function parseAndValidatePackage(zipBytes: Uint8Array): ValidatedPackage {
@@ -1727,7 +1905,7 @@ function parseAndValidatePackage(zipBytes: Uint8Array): ValidatedPackage {
     }
   }
 
-  return { manifest, profile, conversations, memories, cycles, letters };
+  return { manifest, profile, conversations, memories, cycles, letters, photoEntries };
 }
 
 function profilesEqual(a: ProducerProfile, b: ProducerProfile): boolean {
@@ -1809,7 +1987,7 @@ export async function importLocalDataPackage(
   store: LocalStore,
   zipBytes: Uint8Array,
   include: readonly Category[],
-  opts: { deviceTimeZone: string; now?: Date },
+  opts: ImportDataPackageOptions,
 ): Promise<DataPackageImported> {
   const parsed = parseAndValidatePackage(zipBytes);
   const requested = new Set(normalizeChosenCategories(include));
@@ -1819,13 +1997,17 @@ export async function importLocalDataPackage(
   const now = opts.now ?? new Date();
   const nowIso = formatDateAsUtcMicros(now);
 
-  return store.runWriteTransaction((db) => {
+  const { result, importedCalls } = await store.runWriteTransaction((db) => {
     let profileUpdated = false;
     let conversationsAdded = 0;
+    let photosAdded = 0;
     let memoriesAdded = 0;
     let cyclesAdded = 0;
     let cyclesSkipped = 0;
+    let lettersAdded = 0;
+    let lettersSkipped = 0;
     const skippedByName = new Map<string, number>();
+    const callsToInsert: ImportedCallSessionInput[] = [];
 
     // 1. Producer profile
     let activeProfile = store.getProfile();
@@ -1859,7 +2041,7 @@ export async function importLocalDataPackage(
       }
     }
 
-    // 2. Conversations (+ messages, events, reach-outs seen=1, calls)
+    // 2. Conversations (+ messages, photos, events, reach-outs seen=1, calls)
     const convIdMap = new Map<string, string>();
     if (target.has("conversations") && parsed.conversations !== null) {
       const existingByChar = new Map<string, Array<{ id: string; micros: bigint | null }>>();
@@ -1944,7 +2126,7 @@ export async function importLocalDataPackage(
             const displayJa = msg.ja !== null ? stripDeliveryCues(msg.ja) : null;
             const displayZh = msg.zh !== null ? stripDeliveryCues(msg.zh) : null;
 
-            db.run(
+            const msgRes = db.run(
               `INSERT INTO messages (
                  conversation_id, role, text, ja, zh, segments_json, raw_content, affinity_json, created_at
                ) VALUES (?, 'character', NULL, ?, ?, ?, ?, ?, ?)`,
@@ -1958,6 +2140,35 @@ export async function importLocalDataPackage(
                 msg.created_at,
               ],
             );
+
+            if (target.has("photos") && msg.photo) {
+              const newPhotoId = generatePhotoId();
+              const blob =
+                msg.photo.status === "ready"
+                  ? (parsed.photoEntries.get(msg.photo.id) ?? null)
+                  : null;
+              db.run(
+                `INSERT INTO photos (
+                   id, conversation_id, message_id, character_id, tag, prompt,
+                   status, reason, image_blob, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+                [
+                  newPhotoId,
+                  newConvId,
+                  Number(msgRes.lastInsertRowid),
+                  conv.character_id,
+                  msg.photo.tag,
+                  msg.photo.status,
+                  msg.photo.reason,
+                  blob,
+                  msg.photo.created_at,
+                  msg.photo.updated_at,
+                ],
+              );
+              if (msg.photo.status === "ready") {
+                photosAdded += 1;
+              }
+            }
           }
         }
 
@@ -2001,11 +2212,12 @@ export async function importLocalDataPackage(
         }
 
         for (const call of conv.calls) {
-          db.run(
-            `INSERT INTO local_call_log (character_id, seconds, created_at)
-             VALUES (?, ?, ?)`,
-            [conv.character_id, Math.max(0, Math.round(call.duration_s)), call.connected_at],
-          );
+          callsToInsert.push({
+            characterId: conv.character_id,
+            conversationId: newConvId,
+            connectedAt: call.connected_at,
+            durationS: call.duration_s,
+          });
         }
 
         charConvs.push({ id: newConvId, micros: convMicros });
@@ -2097,21 +2309,77 @@ export async function importLocalDataPackage(
       }
     }
 
-    // 5. Photos & Letters are validated above; standalone local mode does not persist them.
+    // 5. Letters (persisted into v4 `letters` table or delegated via `opts.importLetters`)
+    if (target.has("letters") && parsed.letters !== null) {
+      if (opts.importLetters) {
+        const delegated = opts.importLetters(db, parsed.letters, nowIso);
+        lettersAdded = delegated.letters;
+        lettersSkipped = delegated.letters_skipped;
+      } else {
+        const existingLetterKeys = new Set<string>();
+        const existingLetters = db.all<{ character_id: string; day: string }>(
+          `SELECT character_id, day FROM letters`,
+        );
+        for (const row of existingLetters) {
+          existingLetterKeys.add(`${row.character_id}\u0000${row.day}`);
+        }
+
+        for (const letter of parsed.letters) {
+          if (!getBundledCharacter(letter.character_id)) {
+            lettersSkipped += 1;
+            continue;
+          }
+          const dedupeKey = `${letter.character_id}\u0000${letter.day}`;
+          if (existingLetterKeys.has(dedupeKey)) {
+            continue;
+          }
+          db.run(
+            `INSERT INTO letters (
+               character_id, occasions_json, day, written_at, salutation, paragraphs_json, read_at, popped_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              letter.character_id,
+              JSON.stringify(letter.occasions),
+              letter.day,
+              letter.written_at,
+              letter.salutation,
+              JSON.stringify(letter.paragraphs),
+              nowIso,
+              nowIso,
+            ],
+          );
+          existingLetterKeys.add(dedupeKey);
+          lettersAdded += 1;
+        }
+      }
+    }
+
     const skipped = Array.from(skippedByName.entries()).map(
       ([character_name, conversations]) => ({ character_name, conversations }),
     );
 
     return {
-      conversations: conversationsAdded,
-      photos: 0,
-      memories: memoriesAdded,
-      profile: profileUpdated,
-      skipped,
-      cycles: cyclesAdded,
-      cycles_skipped: cyclesSkipped,
-      letters: 0,
-      letters_skipped: 0,
+      result: {
+        conversations: conversationsAdded,
+        photos: photosAdded,
+        memories: memoriesAdded,
+        profile: profileUpdated,
+        skipped,
+        cycles: cyclesAdded,
+        cycles_skipped: cyclesSkipped,
+        letters: lettersAdded,
+        letters_skipped: lettersSkipped,
+      },
+      importedCalls: callsToInsert,
     };
   });
+
+  // Persist imported call sessions through `LocalStore.insertImportedCallSession` outside the
+  // transaction callback so `SerialWriteQueue` stays deadlock-free while transaction aborts
+  // never reach this loop.
+  for (const call of importedCalls) {
+    await store.insertImportedCallSession(call);
+  }
+
+  return result;
 }
