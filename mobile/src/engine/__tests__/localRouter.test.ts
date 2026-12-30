@@ -139,7 +139,7 @@ describe("LocalRouter", () => {
       is_admin: false,
       exempting_keys: ["llm"],
       reach_outs: null,
-      cycles: null,
+      cycles: true,
       moments: null,
       letters: false,
       sponsor_version: null,
@@ -409,7 +409,11 @@ describe("LocalRouter", () => {
       code: "own_key",
     });
 
-    const unsupported = await router.handle("/api/bar");
+    const barDisabled = await router.handle("/api/bar");
+    expect(barDisabled.status).toBe(200);
+    expect(await barDisabled.json()).toEqual({ enabled: false });
+
+    const unsupported = await router.handle("/api/does-not-exist");
     expect(unsupported.status).toBe(404);
     expect(await unsupported.json()).toEqual({
       detail: "当前纯本地模式暂未开启此功能，可在设置中切换自托管服务器。",

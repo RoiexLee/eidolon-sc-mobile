@@ -1,5 +1,6 @@
 // Local SQLite store implementing producer profile, conversations, messages, events, and usage metrics.
 
+import type { AffinityChange } from "@/lib/affinity";
 import type {
   City,
   Conversation,
@@ -14,6 +15,7 @@ import type {
   Recorded,
   Segment,
 } from "@/lib/api";
+import { recordAchievementProgressInTx } from "@mobile/engine/gameplay/achievements";
 import { migrateUserDatabase } from "./migrations";
 import type { SqlDatabase } from "./types";
 import { SerialWriteQueue } from "./writeQueue";
@@ -45,6 +47,7 @@ interface MessageRow extends Record<string, unknown> {
   zh: string | null;
   segments_json: string;
   raw_content: string | null;
+  affinity_json?: string | null;
   created_at: string;
 }
 
@@ -120,6 +123,27 @@ function parseCity(raw: string | null | undefined): City | null {
   };
 }
 
+function parseAffinityChange(raw: unknown): AffinityChange | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.up !== "boolean" ||
+    typeof rec.tier_changed !== "boolean" ||
+    typeof rec.tier !== "string" ||
+    typeof rec.cooldown !== "boolean" ||
+    typeof rec.thawed !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    up: rec.up,
+    tier_changed: rec.tier_changed,
+    tier: rec.tier as AffinityChange["tier"],
+    cooldown: rec.cooldown,
+    thawed: rec.thawed,
+  };
+}
+
 function parseEventRow(row: EventRow): ConversationEvent {
   const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
   const event: ConversationEvent = {
@@ -127,7 +151,7 @@ function parseEventRow(row: EventRow): ConversationEvent {
     id: Number(row.id),
     kind: row.kind as EventKind,
     created_at: row.created_at,
-    affinity: null,
+    affinity: parseAffinityChange(payload.affinity),
   };
   if (typeof payload.gift_id === "string") {
     event.gift_id = payload.gift_id;
@@ -145,6 +169,9 @@ function parseEventRow(row: EventRow): ConversationEvent {
 }
 
 function parseMessageRow(row: MessageRow): Message {
+  const affinity = row.affinity_json
+    ? parseAffinityChange(safeJsonParse<unknown>(row.affinity_json, null))
+    : null;
   return {
     id: Number(row.id),
     role: row.role,
@@ -153,7 +180,7 @@ function parseMessageRow(row: MessageRow): Message {
     zh: row.zh ?? null,
     segments: parseSegments(row.segments_json),
     created_at: row.created_at,
-    affinity: null,
+    affinity,
   };
 }
 
@@ -193,6 +220,156 @@ export class LocalStore {
     if (this.closed) {
       throw new Error("LocalStore has been closed");
     }
+  }
+
+  /** Exposes the underlying synchronous SQLite handle for sibling engine modules (`gameplay/*`). */
+  getDatabase(): SqlDatabase {
+    this.assertOpen();
+    return this.db;
+  }
+
+  /** Serializes a write task through this store's FIFO write queue. */
+  enqueueWrite<T>(fn: () => T | Promise<T>): Promise<T> {
+    this.assertOpen();
+    return this.queue.enqueue(() => {
+      this.assertOpen();
+      return fn();
+    });
+  }
+
+  getLocalPref(key: string): string | null {
+    this.assertOpen();
+    const row = this.db.get<{ value: string }>(
+      `SELECT value FROM local_preferences WHERE key = ?`,
+      [key],
+    );
+    return row ? row.value : null;
+  }
+
+  async setLocalPref(key: string, value: string): Promise<void> {
+    await this.enqueueWrite(() => {
+      this.db.run(
+        `INSERT INTO local_preferences (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        [key, value],
+      );
+    });
+  }
+
+  getMessageForReadAloud(
+    conversationId: string,
+    messageId: number,
+  ): { characterId: string; rawContent: string } | null {
+    this.assertOpen();
+    const row = this.db.get<{
+      character_id: string;
+      raw_content: string | null;
+      segments_json: string;
+      ja: string | null;
+      zh: string | null;
+    }>(
+      `SELECT c.character_id, m.raw_content, m.segments_json, m.ja, m.zh
+       FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE m.id = ? AND m.conversation_id = ? AND m.role = 'character'`,
+      [messageId, conversationId],
+    );
+    if (!row) return null;
+    const rawContent =
+      row.raw_content && row.raw_content.length > 0
+        ? row.raw_content
+        : formatSegmentsAsRaw(parseSegments(row.segments_json), row.ja, row.zh);
+    return {
+      characterId: row.character_id,
+      rawContent,
+    };
+  }
+
+  async recordCallSession(
+    characterId: string,
+    seconds: number,
+    createdAt?: string,
+  ): Promise<void> {
+    const duration = Math.max(0, Math.round(seconds));
+    const ts = createdAt ?? new Date().toISOString();
+    const nowDate = Number.isNaN(Date.parse(ts)) ? new Date() : new Date(ts);
+    await this.enqueueWrite(() =>
+      this.db.transaction(() => {
+        this.db.run(
+          `INSERT INTO local_call_log (character_id, seconds, created_at)
+           VALUES (?, ?, ?)`,
+          [characterId, duration, ts],
+        );
+        if (duration > 0) {
+          recordAchievementProgressInTx(this.db, {
+            characterId,
+            now: nowDate,
+            callTime: duration,
+          });
+        }
+      }),
+    );
+  }
+
+  async appendConversationEvent(
+    conversationId: string,
+    kind: EventKind,
+    payload: Record<string, unknown>,
+    createdAt?: string,
+  ): Promise<ConversationEvent> {
+    const ts = createdAt ?? new Date().toISOString();
+    const payloadJson = JSON.stringify(payload ?? {});
+    return this.enqueueWrite(() =>
+      this.db.transaction(() => {
+        const res = this.db.run(
+          `INSERT INTO conversation_events (conversation_id, kind, payload_json, created_at)
+           VALUES (?, ?, ?, ?)`,
+          [conversationId, kind, payloadJson, ts],
+        );
+        this.db.run(
+          `UPDATE conversations SET updated_at = ? WHERE id = ?`,
+          [ts, conversationId],
+        );
+        return parseEventRow({
+          id: res.lastInsertRowid,
+          conversation_id: conversationId,
+          kind,
+          payload_json: payloadJson,
+          created_at: ts,
+        });
+      }),
+    );
+  }
+
+  /** Atomically wipes all local user business tables and restores default preferences. */
+  async resetAllUserData(): Promise<void> {
+    const nowIso = new Date().toISOString();
+    await this.enqueueWrite(() =>
+      this.db.transaction(() => {
+        this.db.run("DELETE FROM messages");
+        this.db.run("DELETE FROM conversation_events");
+        this.db.run("DELETE FROM conversations");
+        this.db.run("DELETE FROM local_activity");
+        this.db.run("DELETE FROM local_usage_ledger");
+        this.db.run("DELETE FROM producer_profiles");
+        this.db.run("DELETE FROM character_affinity");
+        this.db.run("DELETE FROM gift_inventory");
+        this.db.run("DELETE FROM gift_history");
+        this.db.run("DELETE FROM gift_wallet");
+        this.db.run("DELETE FROM achievement_progress");
+        this.db.run("DELETE FROM achievement_stages");
+        this.db.run("DELETE FROM cycle_records");
+        this.db.run("DELETE FROM local_call_log");
+        this.db.run("DELETE FROM local_preferences");
+        this.db.run(
+          "INSERT INTO local_preferences (key, value) VALUES ('cycles_enabled', '1')",
+        );
+        this.db.run(
+          "INSERT INTO local_preferences (key, value) VALUES ('first_seen_at', ?)",
+          [nowIso],
+        );
+      }),
+    );
   }
 
   async close(): Promise<void> {
@@ -245,7 +422,7 @@ export class LocalStore {
     const cityJson = profile.city ? JSON.stringify(profile.city) : null;
     const updatedAt = new Date().toISOString();
 
-    await this.queue.enqueue(() => {
+    await this.enqueueWrite(() => {
       this.db.run(
         `INSERT INTO producer_profiles (
            id, form_of_address, gender, timezone, birthday_month, birthday_day, city_json, updated_at
@@ -266,6 +443,7 @@ export class LocalStore {
   }
 
   listConversations(characterId: string): ListedConversation[] {
+    this.assertOpen();
     const rows = this.db.all<ConversationRow>(
       `SELECT id, character_id, title, ended, created_at, updated_at
        FROM conversations
@@ -285,6 +463,7 @@ export class LocalStore {
   }
 
   listLatestConversations(): LatestConversation[] {
+    this.assertOpen();
     const rows = this.db.all<ConversationRow>(
       `SELECT id, character_id, title, ended, created_at, updated_at
        FROM conversations
@@ -324,6 +503,7 @@ export class LocalStore {
   getConversation(
     conversationId: string,
   ): (Conversation & { title: string | null; ended: boolean }) | null {
+    this.assertOpen();
     const row = this.db.get<ConversationRow>(
       `SELECT id, character_id, title, ended, created_at, updated_at
        FROM conversations
@@ -344,7 +524,7 @@ export class LocalStore {
     const id = generateConversationId();
     const now = new Date().toISOString();
 
-    await this.queue.enqueue(() => {
+    await this.enqueueWrite(() => {
       this.db.run(
         `INSERT INTO conversations (id, character_id, title, ended, created_at, updated_at)
          VALUES (?, ?, NULL, 0, ?, ?)`,
@@ -362,7 +542,7 @@ export class LocalStore {
   async deleteConversation(
     conversationId: string,
   ): Promise<"deleted" | "not_found" | "is_current"> {
-    return this.queue.enqueue(() =>
+    return this.enqueueWrite(() =>
       this.db.transaction(() => {
         const target = this.db.get<{ id: string; character_id: string }>(
           `SELECT id, character_id FROM conversations WHERE id = ?`,
@@ -391,7 +571,7 @@ export class LocalStore {
 
   async updateConversationTitle(conversationId: string, title: string): Promise<void> {
     const now = new Date().toISOString();
-    await this.queue.enqueue(() => {
+    await this.enqueueWrite(() => {
       this.db.run(
         `UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?`,
         [title, now, conversationId],
@@ -400,8 +580,9 @@ export class LocalStore {
   }
 
   listMessages(conversationId: string): Recorded[] {
+    this.assertOpen();
     const messageRows = this.db.all<MessageRow>(
-      `SELECT id, conversation_id, role, text, ja, zh, segments_json, raw_content, created_at
+      `SELECT id, conversation_id, role, text, ja, zh, segments_json, raw_content, affinity_json, created_at
        FROM messages
        WHERE conversation_id = ?
        ORDER BY created_at ASC, id ASC`,
@@ -433,6 +614,7 @@ export class LocalStore {
     conversationId: string,
     limit = 60,
   ): Array<{ role: "user" | "assistant"; content: string }> {
+    this.assertOpen();
     if (limit <= 0) {
       return [];
     }
@@ -466,6 +648,7 @@ export class LocalStore {
   }
 
   countUserMessages(conversationId: string): number {
+    this.assertOpen();
     const row = this.db.get<{ count: number }>(
       `SELECT COUNT(*) AS count
        FROM messages
@@ -481,7 +664,7 @@ export class LocalStore {
     createdAt?: string,
   ): Promise<Message> {
     const ts = createdAt ?? new Date().toISOString();
-    return this.queue.enqueue(() =>
+    return this.enqueueWrite(() =>
       this.db.transaction(() => {
         const res = this.db.run(
           `INSERT INTO messages (
@@ -520,7 +703,7 @@ export class LocalStore {
     const ts = input.createdAt ?? new Date().toISOString();
     const segmentsJson = JSON.stringify(input.segments);
 
-    return this.queue.enqueue(() =>
+    return this.enqueueWrite(() =>
       this.db.transaction(() => {
         const res = this.db.run(
           `INSERT INTO messages (
@@ -569,11 +752,8 @@ export class LocalStore {
     const replyTs = compareTimestamps(rawReplyTs, userTs) < 0 ? userTs : rawReplyTs;
     const segmentsJson = JSON.stringify(input.reply.segments);
 
-    return this.queue.enqueue(() => {
-      if (this.closed) {
-        throw new Error("LocalStore has been closed");
-      }
-      return this.db.transaction(() => {
+    return this.enqueueWrite(() =>
+      this.db.transaction(() => {
         const userRes = this.db.run(
           `INSERT INTO messages (
              conversation_id, role, text, ja, zh, segments_json, raw_content, created_at
@@ -619,8 +799,8 @@ export class LocalStore {
             affinity: null,
           },
         };
-      });
-    });
+      }),
+    );
   }
 
   async recordTurnMetrics(input: {
@@ -641,7 +821,7 @@ export class LocalStore {
     // Background auxiliary calls (e.g. title generation) log tokens without inflating turn counts.
     const countsAsTurn = input.purpose === "chat" || input.purpose === "turn";
 
-    await this.queue.enqueue(() =>
+    await this.enqueueWrite(() =>
       this.db.transaction(() => {
         this.db.run(
           `INSERT INTO local_usage_ledger (
@@ -694,6 +874,7 @@ export class LocalStore {
     totalInputTokens: number;
     totalOutputTokens: number;
   } {
+    this.assertOpen();
     const turnsRow = this.db.get<{ total_turns: number }>(
       `SELECT COALESCE(SUM(turns), 0) AS total_turns FROM local_activity`,
     );

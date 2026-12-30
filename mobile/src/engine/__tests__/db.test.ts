@@ -113,9 +113,18 @@ describe("openNodeSqlite & migrations", () => {
         )
         .map((r) => r.name);
       expect(tables).toEqual([
+        "achievement_progress",
+        "achievement_stages",
+        "character_affinity",
         "conversation_events",
         "conversations",
+        "cycle_records",
+        "gift_history",
+        "gift_inventory",
+        "gift_wallet",
         "local_activity",
+        "local_call_log",
+        "local_preferences",
         "local_usage_ledger",
         "messages",
         "producer_profiles",

@@ -99,9 +99,23 @@ export interface ReadingEntry {
   phonemes?: string;
 }
 
+export type BundledGiftCategory = "food" | "drink" | "flower" | "trinket";
+export type BundledGiftRarity = "common" | "uncommon" | "rare";
+
+export interface BundledGift {
+  id: string;
+  name: string;
+  category: BundledGiftCategory;
+  rarity: BundledGiftRarity;
+  retired: boolean;
+  warm: boolean;
+  image_uri: string | null;
+}
+
 export interface PublicCatalog {
   generated_at: string;
   characters: BundledCharacter[];
   world: BundledWorld;
   readings: ReadingEntry[];
+  gifts?: BundledGift[];
 }

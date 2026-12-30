@@ -166,11 +166,46 @@ function main() {
     }
   }
 
+  const copyRepoAsset = (absSrc, bundleRel) => {
+    if (!existsSync(absSrc)) return null;
+    const normalized = bundleRel.replace(/\\/g, "/").replace(/^\/+/, "");
+    const dest = path.join(bundledAssetsDir, normalized);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    copyFileSync(absSrc, dest);
+    totalImageBytes += statSync(dest).size;
+    const bundleUri = `bundle://${normalized}`;
+    assetEntries.set(bundleUri, `../../assets/bundled/${normalized}`);
+    return bundleUri;
+  };
+
+  // Gift catalog (`characters/gifts.toml`) & illustrations (`frontend/public/gifts/*.webp`).
+  const giftsPath = path.join(charactersRoot, "gifts.toml");
+  const gifts = [];
+  if (existsSync(giftsPath)) {
+    const parsedGifts = parseToml(readFileSync(giftsPath, "utf8"));
+    const list = Array.isArray(parsedGifts.gifts) ? parsedGifts.gifts : [];
+    for (const g of list) {
+      if (!g || typeof g.id !== "string" || typeof g.name !== "string") continue;
+      const imgSrc = path.join(repoRoot, "frontend", "public", "gifts", `${g.id}.webp`);
+      const imageUri = copyRepoAsset(imgSrc, `gifts/${g.id}.webp`);
+      gifts.push({
+        id: g.id,
+        name: g.name,
+        category: String(g.category || "trinket"),
+        rarity: String(g.rarity || "common"),
+        retired: g.retired === true,
+        warm: g.warm === true,
+        image_uri: imageUri,
+      });
+    }
+  }
+
   const catalog = {
     generated_at: new Date().toISOString(),
     characters,
     world,
     readings,
+    gifts,
   };
 
   const catalogJsonPath = path.join(generatedDir, "publicCatalog.json");
@@ -196,6 +231,7 @@ function main() {
     JSON.stringify({
       characters: characters.length,
       readings: readings.length,
+      gifts: gifts.length,
       bundledImages: sortedAssets.length,
       catalogKB: Math.round(catalogBytes / 1024),
       imagesKB: Math.round(totalImageBytes / 1024),
