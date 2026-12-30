@@ -38,7 +38,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
 
       - uses: actions/setup-java@v4
         with:
@@ -75,6 +75,14 @@ jobs:
           else
             npm install --no-audit --no-fund
           fi
+
+      - name: Bundle public character and world assets
+        working-directory: mobile
+        run: npm run build:assets
+
+      - name: Typecheck and unit tests
+        working-directory: mobile
+        run: npm run typecheck && npm test
 
       - name: Expo prebuild (Android)
         working-directory: mobile
@@ -187,7 +195,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Resolve release version metadata
         id: meta
@@ -220,6 +228,14 @@ jobs:
           else
             npm install --no-audit --no-fund
           fi
+
+      - name: Bundle public character and world assets
+        working-directory: mobile
+        run: npm run build:assets
+
+      - name: Typecheck and unit tests
+        working-directory: mobile
+        run: npm run typecheck && npm test
 
       - name: Expo prebuild (iOS)
         working-directory: mobile

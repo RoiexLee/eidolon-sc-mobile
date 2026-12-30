@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - "mobile/**"
+      - "characters/**"
       - "frontend/src/lib/**"
       - "frontend/src/i18n/**"
       - "backend/tests/test_mobile_contract.py"
@@ -13,6 +14,7 @@ on:
     branches: [main]
     paths:
       - "mobile/**"
+      - "characters/**"
       - "frontend/src/lib/**"
       - "frontend/src/i18n/**"
       - "backend/tests/test_mobile_contract.py"
@@ -39,7 +41,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install mobile dependencies
         run: |
@@ -48,6 +50,9 @@ jobs:
           else
             npm install --no-audit --no-fund
           fi
+
+      - name: Bundle public character and world assets
+        run: npm run build:assets
 
       - name: TypeScript typecheck
         run: npm run typecheck
