@@ -6,7 +6,14 @@ const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
 export function isAllowedCleartextHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
-  if (lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "[::1]" || lower.endsWith(".local")) {
+  if (
+    lower === "localhost" ||
+    lower === "127.0.0.1" ||
+    lower === "::1" ||
+    lower === "[::1]" ||
+    lower === "host.docker.internal" ||
+    lower.endsWith(".local")
+  ) {
     return true;
   }
   const m = IPV4.exec(lower);

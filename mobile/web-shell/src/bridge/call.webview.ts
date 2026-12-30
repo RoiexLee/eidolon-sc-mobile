@@ -2,8 +2,8 @@
 //
 // - Inside React Native WebView: delegates calls to native `call.native.ts` (hardware AEC,
 //   native WebRTC / LocalCall, foreground service) via `protocol.ts`.
-// - In desktop browser preview: fails cleanly with a clear message instructing the developer
-//   to use the mobile dev client for native hardware-AEC calls.
+// - In desktop browser preview: runs pure local direct realtime voice calls via
+//   `browserLocalCall.ts` (browser AEC + `/__local_stt` WS proxy + `/api/local/dev-tts`).
 
 import { ApiError, type CallEvent } from "@/lib/api";
 import { MicUnavailable } from "@/lib/callEnd";
@@ -11,6 +11,7 @@ import type { CallPreferences } from "@/lib/callPreferences";
 import { callOwnKeys } from "@/lib/localOwnKeys";
 import type { MicInUse } from "@/lib/microphone";
 
+import { startBrowserLocalCall } from "./browserLocalCall";
 import { isNativeWebView, nextRequestId, onNativeMessage, postToNative } from "./transportClient";
 
 export type { MicInUse };
@@ -54,7 +55,7 @@ export async function startCall(
   userId: string,
 ): Promise<Call> {
   if (!isNativeWebView()) {
-    throw new ApiError("请使用手机开发壳测试原生硬件 AEC 语音通话", 503);
+    return startBrowserLocalCall(conversationId, preferences, handlers, userId);
   }
 
   const { ownKeys } = callOwnKeys(userId);

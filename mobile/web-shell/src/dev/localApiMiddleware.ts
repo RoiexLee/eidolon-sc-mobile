@@ -8,10 +8,12 @@ import path from "node:path";
 
 import {
   BAILIAN_REGIONS,
+  DEFAULT_FISH_AUDIO_MODEL,
   FISH_AUDIO_MODELS,
   IMAGE_FORMATS,
   LLM_PROTOCOLS,
   STT_PROVIDERS,
+  type FishAudioModel,
   type LocalOwnKeys,
 } from "@/lib/localOwnKeys";
 import { REASONING_EFFORTS } from "@/lib/reasoningEffort";
@@ -20,15 +22,24 @@ import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import { findProviderPresetByBaseUrl } from "@mobile/engine/llm/presets";
-import type {
-  LlmEndpointConfig,
-  LlmProtocol,
-  LocalLlmSettings,
-  ReasoningEffort,
+import {
+  LlmClientError,
+  type LlmEndpointConfig,
+  type LlmProtocol,
+  type LocalLlmSettings,
+  type ReasoningEffort,
 } from "@mobile/engine/llm/types";
+import { getBundledCharacter, getPublicCatalog } from "@mobile/engine/prompt/catalog";
 import { LocalRouter } from "@mobile/engine/router/localRouter";
 import { isLocalSseResponse, LOCAL_SSE_STREAM } from "@mobile/engine/router/sseSymbol";
-import { createServiceStatusTracker } from "@mobile/engine/serviceStatus";
+import { createServiceStatusTracker, type ServiceStatusTracker } from "@mobile/engine/serviceStatus";
+import { synthesizeFishTts } from "@mobile/engine/voice/fishTts";
+
+import {
+  createLocalSttWsProxy,
+  NodeWebSocketAdapter,
+  type LocalSttWsProxy,
+} from "./localSttWsProxy";
 
 const DEV_ENHANCEMENT_KEYS_PREF = "dev_enhancement_keys";
 const DEV_OWN_KEYS_PREF = "dev_own_keys";
@@ -36,6 +47,10 @@ const DEV_OWN_KEYS_PREF = "dev_own_keys";
 interface DevRuntime {
   router: LocalRouter;
   store: LocalStore;
+  statusTracker: ServiceStatusTracker;
+  sttProxy: LocalSttWsProxy;
+  getSettings: () => LocalLlmSettings | null;
+  getOwnKeys: () => LocalOwnKeys;
   updateOwnKeysFromBody: (bodyText: string | undefined) => Promise<void>;
   close: () => Promise<void>;
 }
@@ -294,6 +309,8 @@ function createRuntime(dbPath: string): DevRuntime {
     registerAbort,
   });
 
+  const sttProxy = createLocalSttWsProxy({ statusTracker });
+
   const router = new LocalRouter({
     store,
     engine,
@@ -303,17 +320,23 @@ function createRuntime(dbPath: string): DevRuntime {
     setEnhancementKeys,
     getOwnKeys,
     registerAbort,
+    webSocketImpl: NodeWebSocketAdapter as unknown as typeof WebSocket,
   });
 
   return {
     router,
     store,
+    statusTracker,
+    sttProxy,
+    getSettings,
+    getOwnKeys,
     updateOwnKeysFromBody,
     async close() {
       for (const ctrl of Array.from(activeAborts)) {
         ctrl.abort();
       }
       activeAborts.clear();
+      await sttProxy.close().catch(() => {});
       await engine.waitForPendingBackground().catch(() => {});
       await store.close().catch(() => {});
     },
@@ -357,6 +380,118 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     fs.createReadStream(resolved).pipe(res);
   };
 
+  const sendJsonError = (
+    res: ServerResponse,
+    status: number,
+    detail: string,
+    code?: string | null,
+  ): void => {
+    if (res.headersSent || res.writableEnded) return;
+    res.statusCode = status;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify(code ? { detail, code } : { detail }));
+  };
+
+  const handleDevTts = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const raw = await readRequestBody(req);
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const candidate = JSON.parse(raw.toString("utf8")) as unknown;
+      if (isRecord(candidate)) parsed = candidate;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      sendJsonError(res, 422, "请求体格式无效");
+      return;
+    }
+
+    const characterId =
+      typeof parsed.character_id === "string" ? parsed.character_id.trim() : "";
+    const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+    if (!characterId) {
+      sendJsonError(res, 422, "缺少 character_id");
+      return;
+    }
+    if (!text) {
+      sendJsonError(res, 422, "没有可合成的语音内容");
+      return;
+    }
+
+    const character = getBundledCharacter(characterId);
+    if (!character) {
+      sendJsonError(res, 404, "角色不存在");
+      return;
+    }
+
+    const voiceId =
+      runtime.getSettings()?.voiceOverrides?.[characterId]?.trim() ||
+      character.voice_id?.trim() ||
+      "";
+    if (!voiceId) {
+      sendJsonError(res, 422, "她还没有配置音色，暂时无法合成语音", "own_key");
+      return;
+    }
+
+    const ttsBody = isRecord(parsed.tts) ? parsed.tts : null;
+    const savedTts = runtime.getOwnKeys().tts;
+    const apiKey =
+      (typeof ttsBody?.api_key === "string" ? ttsBody.api_key.trim() : "") ||
+      savedTts?.api_key?.trim() ||
+      "";
+    if (!apiKey) {
+      sendJsonError(res, 422, "请先在「设置 → 自带密钥」填写 Fish Audio 密钥", "own_key");
+      return;
+    }
+
+    const rawModel = ttsBody?.model ?? savedTts?.model;
+    const model: FishAudioModel = isOneOf(rawModel, FISH_AUDIO_MODELS)
+      ? rawModel
+      : DEFAULT_FISH_AUDIO_MODEL;
+    const rawSampleRate = Number(parsed.sample_rate);
+    const sampleRate =
+      Number.isFinite(rawSampleRate) && rawSampleRate >= 8000 && rawSampleRate <= 48000
+        ? Math.round(rawSampleRate)
+        : 24000;
+    const latency = parsed.latency === "normal" ? "normal" : "balanced";
+
+    try {
+      const audio = await synthesizeFishTts({
+        apiKey,
+        model,
+        voiceId,
+        text,
+        sampleRate,
+        latency,
+        readings: getPublicCatalog().readings,
+        signal,
+      });
+      if (signal.aborted || res.writableEnded || res.destroyed) return;
+      runtime.statusTracker.record("tts", true);
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Cache-Control", "no-store");
+      res.end(Buffer.from(audio));
+    } catch (err) {
+      if (signal.aborted || res.writableEnded || res.destroyed) return;
+      runtime.statusTracker.record("tts", false);
+      if (err instanceof LlmClientError) {
+        sendJsonError(res, err.status, err.message, err.code);
+        return;
+      }
+      sendJsonError(
+        res,
+        502,
+        err instanceof Error ? err.message : "没能合成语音，请检查 Fish Audio 密钥或网络后再试",
+        "upstream",
+      );
+    }
+  };
+
   const handleApi = async (
     req: IncomingMessage,
     res: ServerResponse,
@@ -369,11 +504,20 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     }
 
     const method = (req.method ?? "GET").toUpperCase();
+    const pathname = new URL(reqUrl, "http://127.0.0.1").pathname;
     const controller = new AbortController();
-    const onClose = () => controller.abort();
-    req.on("close", onClose);
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    };
+    res.on("close", onClientClose);
 
     try {
+      if (pathname === "/api/local/dev-tts" && method === "POST") {
+        await handleDevTts(req, res, controller.signal);
+        return;
+      }
       const headers = new Headers();
       for (const [key, value] of Object.entries(req.headers)) {
         if (typeof value === "string") headers.set(key, value);
@@ -417,15 +561,17 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
 
         const { stream, abort } = localRes[LOCAL_SSE_STREAM];
 
-        const onClientDisconnect = () => abort();
-        req.on("close", onClientDisconnect);
+        const onClientDisconnect = () => {
+          if (!res.writableEnded) abort();
+        };
+        res.on("close", onClientDisconnect);
         try {
           for await (const event of stream) {
             if (res.writableEnded || res.destroyed) break;
             res.write(`data: ${JSON.stringify(event)}\n\n`);
           }
         } finally {
-          req.off("close", onClientDisconnect);
+          res.off("close", onClientDisconnect);
           abort();
           if (!res.writableEnded) res.end();
         }
@@ -469,13 +615,14 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
         res.end();
       }
     } finally {
-      req.off("close", onClose);
+      res.off("close", onClientClose);
     }
   };
 
   return {
     handleBundled,
     handleApi,
+    handleSttUpgrade: runtime.sttProxy.handleUpgrade,
     close: runtime.close,
   };
 }

@@ -23,6 +23,7 @@ function devLocalEnginePlugin(): Plugin {
         | Promise<{
             handleBundled: (req: any, res: any, next: () => void) => void;
             handleApi: (req: any, res: any, next: () => void) => Promise<void>;
+            handleSttUpgrade: (req: any, socket: any, head: any) => boolean;
             close: () => Promise<void>;
           }>
         | null = null;
@@ -54,6 +55,30 @@ function devLocalEnginePlugin(): Plugin {
           return;
         }
         next();
+      });
+
+      server.httpServer?.on("upgrade", (req, socket, head) => {
+        const reqUrl = req.url ?? "";
+        let pathname = "";
+        try {
+          pathname = new URL(reqUrl, "http://127.0.0.1").pathname;
+        } catch {
+          return;
+        }
+        if (pathname !== "/__local_stt") {
+          return;
+        }
+        void getHandlers()
+          .then((h) => {
+            h.handleSttUpgrade(req, socket, head);
+          })
+          .catch(() => {
+            try {
+              socket.destroy();
+            } catch {
+              // Ignore socket teardown failures.
+            }
+          });
       });
 
       server.httpServer?.once("close", () => {
