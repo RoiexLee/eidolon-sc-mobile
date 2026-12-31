@@ -126,6 +126,58 @@ export function sampleRateForCallQuality(quality: Quality): number {
   }
 }
 
+/** Maps call quality presets to Fish Audio live WebSocket PCM sample rates (`call.py:_SAMPLE_RATES`). */
+export function pcmSampleRateForCallQuality(quality: Quality): 16000 | 24000 | 44100 {
+  switch (quality) {
+    case "low":
+      return 16000;
+    case "high":
+      return 44100;
+    case "standard":
+    default:
+      return 24000;
+  }
+}
+
+export interface AudioBufferLike {
+  getChannelData(channel: number): Float32Array;
+}
+
+export interface AudioBufferFactory<TBuffer extends AudioBufferLike = AudioBufferLike> {
+  createBuffer(numberOfChannels: number, length: number, sampleRate: number): TBuffer;
+}
+
+/** Decodes mono 16-bit signed little-endian PCM chunks into an `AudioBuffer`. */
+export function pcmInt16ChunksToAudioBuffer<TBuffer extends AudioBufferLike>(
+  ctx: AudioBufferFactory<TBuffer>,
+  chunks: readonly Uint8Array[],
+  sampleRate: number,
+): TBuffer {
+  let totalBytes = 0;
+  for (const chunk of chunks) {
+    totalBytes += chunk.byteLength;
+  }
+  const usableBytes = totalBytes - (totalBytes % 2);
+  const frameCount = Math.max(1, usableBytes / 2);
+  const merged = new Uint8Array(usableBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    const remaining = usableBytes - offset;
+    if (remaining <= 0) break;
+    const take = Math.min(chunk.byteLength, remaining);
+    merged.set(chunk.subarray(0, take), offset);
+    offset += take;
+  }
+  const view = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
+  const buffer = ctx.createBuffer(1, frameCount, sampleRate);
+  const channel = buffer.getChannelData(0);
+  const samples = usableBytes / 2;
+  for (let i = 0; i < samples; i += 1) {
+    channel[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return buffer;
+}
+
 /**
  * Builds the `own_keys` payload for a voice call turn, overriding `llm.reasoning_effort` with
  * `call_reasoning_effort` when the user configured a dedicated call thinking effort.

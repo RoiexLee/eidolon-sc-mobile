@@ -990,4 +990,43 @@ describe("NativeBridgeHost", () => {
 
     host.dispose();
   });
+
+  it("handles audio.transcodeOgg requests for iOS bar audio fallback", async () => {
+    const sent: NativeToWebMessage[] = [];
+    const transcodeOgg = vi.fn(async (url: string) =>
+      url.endsWith("pour.ogg") ? "data:audio/wav;base64,UklGRg==" : null,
+    );
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      getAppMode: () => "local",
+      transcodeOggToDataUri: transcodeOgg,
+    });
+
+    host.handleMessage({
+      type: "audio.transcodeOgg",
+      id: "ogg_ok",
+      url: "https://cdn.example.com/bar/sfx/pour.ogg",
+    });
+    host.handleMessage({
+      type: "audio.transcodeOgg",
+      id: "ogg_miss",
+      url: "https://cdn.example.com/bar/sfx/missing.ogg",
+    });
+    await flushMicrotasks();
+
+    expect(transcodeOgg).toHaveBeenCalledTimes(2);
+    expect(sent).toContainEqual({
+      type: "audio.transcoded",
+      id: "ogg_ok",
+      dataUri: "data:audio/wav;base64,UklGRg==",
+    });
+    expect(sent).toContainEqual({
+      type: "audio.transcoded",
+      id: "ogg_miss",
+      dataUri: null,
+    });
+
+    host.dispose();
+  });
 });

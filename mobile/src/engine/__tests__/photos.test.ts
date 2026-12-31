@@ -19,14 +19,17 @@ import {
 import {
   buildCheckPrompt,
   buildGptPicturePrompt,
+  buildMomentImagePrompt,
   buildNovelAiPrompt,
   buildOpenAiImagePrompt,
   buildPhotoPromptLines,
   cleanPhotoTag,
   cleanSingleTagSyntax,
   findTagCrossing,
+  isGptImageModel,
   LANDSCAPE,
   NEGATIVE_PROMPT,
+  parsePictureTagFromText,
   PHOTO_CAN_SEND,
   PHOTO_CANNOT_SEND,
   PHOTO_JUDGE_QUESTIONS,
@@ -658,5 +661,51 @@ describe("photos SQLite lifecycle (createPendingPhoto, attach, status/image, tas
 
     expect(await dropPhoto(store, stalePending.id)).toBe(true);
     expect(getPhotoStatus(store, stalePending.id)).toBeNull();
+  });
+
+  it("routes unpeopled moment images to GPT Image natural-language prompts while keeping NovelAI relay tag prompts intact", () => {
+    expect(isGptImageModel("gpt-image-2")).toBe(true);
+    expect(isGptImageModel("gpt-image-1")).toBe(true);
+    expect(isGptImageModel("openai/gpt-image-1")).toBe(true);
+    expect(isGptImageModel("dall-e-3")).toBe(true);
+    expect(isGptImageModel("nai-diffusion-4-5-full")).toBe(false);
+    expect(isGptImageModel("nai-diffusion-5-curated")).toBe(false);
+
+    const mano = getBundledCharacter("mano")!;
+    const sceneryTag = parsePictureTagFromText(
+      "composition: scenery\nplace: park, cherry blossoms\naction: petals falling\nnote: 公园里的樱花",
+    );
+    expect(sceneryTag?.composition).toBe("scenery");
+
+    const gptRes = buildMomentImagePrompt({
+      apiFormat: "openai",
+      model: "gpt-image-2",
+      character: mano,
+      caption: "composition: scenery",
+      pictureTag: sceneryTag,
+      note: "公园里的樱花",
+      place: { name: "代々木公園", area: "渋谷区", note: "很大的公园" },
+      at: new Date("2026-04-05T03:00:00Z"), // 12:00 Tokyo -> midday
+      weather: { kind: "clear" },
+    });
+    expect(gptRes.size).toEqual(LANDSCAPE);
+    expect(gptRes.negative).toBe("");
+    expect(gptRes.positive).toContain("Flat cel-shaded anime background art");
+    expect(gptRes.positive).toContain("Subject: scenery");
+    expect(gptRes.positive).toContain("代々木公園, 渋谷区, Tokyo");
+    expect(gptRes.positive).toContain("What the picture shows (follow this): 公园里的樱花");
+    expect(gptRes.positive).toContain("When: April, midday, clear.");
+
+    // Same OpenAI format but NovelAI diffusion relay model stays on Danbooru tags
+    const naiRelayRes = buildMomentImagePrompt({
+      apiFormat: "openai",
+      model: "nai-diffusion-4-5-full",
+      character: mano,
+      caption: "shot: selfie\nplace: park",
+      pictureTag: sceneryTag,
+      note: "公园里的樱花",
+    });
+    expect(naiRelayRes.positive).toContain(WORK_TAG);
+    expect(naiRelayRes.negative).toBeTruthy();
   });
 });

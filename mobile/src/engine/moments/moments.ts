@@ -33,6 +33,7 @@ import { buildAffinityPromptLines } from "@mobile/engine/enhancement/affinityJud
 import { BELOW_TRUST, readAffinityInTx } from "@mobile/engine/gameplay/affinity";
 import { streamLlmChat } from "@mobile/engine/llm/client";
 import type { LlmMessage, LocalLlmSettings } from "@mobile/engine/llm/types";
+import { parsePictureTagFromText, type PictureTag } from "@mobile/engine/photos/photoPrompt";
 import { buildHerNowSection } from "@mobile/engine/prompt/herNow";
 import { buildProducerPrompt, effectiveTimeZone } from "@mobile/engine/prompt/producer";
 import {
@@ -244,9 +245,19 @@ export interface AddMomentCommentOptions {
   onReplyGenerated?: (reply: { ja: string; zh: string }) => void | Promise<void>;
 }
 
+export interface MomentImageContext {
+  rawImageTag: string | null;
+  pictureTag: PictureTag | null;
+  note: string | null;
+  place: BundledPlace | null;
+  at: Date;
+  weather: TokyoWeather | null;
+}
+
 export type MomentImageGenerator = (
   character: BundledCharacter,
   caption: string,
+  context?: MomentImageContext,
 ) => Promise<{ bytes: Uint8Array; mime: string } | null>;
 
 export interface MaybeTriggerLocalMomentOptions {
@@ -1284,6 +1295,7 @@ export interface ParsedMomentPost {
   comments: MomentComment[];
   imageCaption: string | null;
   imageNote: string | null;
+  pictureTag: PictureTag | null;
 }
 
 const POST_TAG_RE = /<post>\s*<ja>([\s\S]*?)<\/ja>\s*<zh>([\s\S]*?)<\/zh>\s*<\/post>/i;
@@ -1359,6 +1371,7 @@ export function parseMomentPost(
   const imageCaption = imageMatch ? imageMatch[1].trim() || null : null;
   const noteMatch = imageCaption ? NOTE_FIELD_RE.exec(imageCaption) : null;
   const imageNote = noteMatch ? noteMatch[1].trim() : null;
+  const pictureTag = imageCaption ? parsePictureTagFromText(imageCaption, opts.circle) : null;
 
   return {
     ja,
@@ -1368,6 +1381,7 @@ export function parseMomentPost(
     comments: comments.slice(0, maxComments),
     imageCaption,
     imageNote,
+    pictureTag,
   };
 }
 
@@ -1698,7 +1712,14 @@ export async function maybeTriggerLocalMoment(
     if (generateImage) {
       const caption = parsed.imageCaption ?? `${parsed.ja}\n${parsed.zh}`;
       try {
-        const generated = await generateImage(chosen.character, caption);
+        const generated = await generateImage(chosen.character, caption, {
+          rawImageTag: parsed.imageCaption,
+          pictureTag: parsed.pictureTag,
+          note: parsed.imageNote,
+          place: parsed.place,
+          at: now,
+          weather,
+        });
         if (generated && generated.bytes.byteLength > 0) {
           imageBytes = generated.bytes;
           imageMime = generated.mime || "image/webp";

@@ -119,6 +119,11 @@ export type WebToNativeMessage =
       id: string;
       path: string;
       filename?: string;
+    }
+  | {
+      type: "audio.transcodeOgg";
+      id: string;
+      url: string;
     };
 
 /** Messages sent from the React Native host back to the WebView. */
@@ -206,6 +211,12 @@ export type NativeToWebMessage =
       type: "native.downloadResult";
       id: string;
       ok: boolean;
+      error?: string;
+    }
+  | {
+      type: "audio.transcoded";
+      id: string;
+      dataUri: string | null;
       error?: string;
     };
 

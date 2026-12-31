@@ -179,8 +179,7 @@ import {
   ImageGenerationError,
 } from "@mobile/engine/photos/imageGeneration";
 import {
-  buildNovelAiPrompt,
-  buildOpenAiImagePrompt,
+  buildMomentImagePrompt,
 } from "@mobile/engine/photos/photoPrompt";
 import {
   getPhotoImage,
@@ -2198,13 +2197,28 @@ export class LocalRouter {
         const imageConfig = parseValidLocalImage(readSavedOwnKeys(this.getOwnKeys)?.image);
         const generateImage = imageConfig
           ? async (
-              character: Parameters<typeof buildNovelAiPrompt>[0],
+              character: Parameters<typeof buildMomentImagePrompt>[0]["character"],
               caption: string,
+              context?: {
+                rawImageTag: string | null;
+                pictureTag: Parameters<typeof buildMomentImagePrompt>[0]["pictureTag"];
+                note: string | null;
+                place: Parameters<typeof buildMomentImagePrompt>[0]["place"];
+                at: Date;
+                weather: Parameters<typeof buildMomentImagePrompt>[0]["weather"];
+              },
             ) => {
-              const prompt =
-                imageConfig.api_format === "openai"
-                  ? buildOpenAiImagePrompt(character, caption)
-                  : buildNovelAiPrompt(character, caption);
+              const prompt = buildMomentImagePrompt({
+                apiFormat: imageConfig.api_format,
+                model: imageConfig.model,
+                character,
+                caption,
+                pictureTag: context?.pictureTag ?? null,
+                note: context?.note ?? null,
+                place: context?.place ?? null,
+                at: context?.at ?? this.now(),
+                weather: context?.weather ?? null,
+              });
               const generated = await generateImageBytes(imageConfig, prompt, {
                 ownKey: true,
                 fetchImpl: this.fetchImpl,

@@ -4,10 +4,12 @@
 // Soniox) using Node's `ws` library so the browser preview can open authenticated upstream
 // WebSocket handshakes (custom `Authorization` headers) with zero extra npm dependencies.
 
-import type { IncomingMessage } from "node:http";
+import http, { type IncomingMessage } from "node:http";
+import https from "node:https";
 import { createRequire } from "node:module";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
+import tls from "node:tls";
 
 import type NodeWebSocket from "ws";
 
@@ -71,10 +73,117 @@ function isOneOf<T extends string>(value: unknown, known: readonly T[]): value i
   return typeof value === "string" && (known as readonly string[]).includes(value);
 }
 
+function shouldBypassEnvProxy(hostname: string): boolean {
+  const noProxyRaw = process.env.NO_PROXY || process.env.no_proxy || "";
+  if (!noProxyRaw.trim()) return false;
+  const host = hostname.toLowerCase();
+  for (const rawEntry of noProxyRaw.split(",")) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return true;
+    const clean = entry.replace(/^\./, "");
+    if (host === clean || host.endsWith(`.${clean}`)) return true;
+  }
+  return false;
+}
+
+function resolveEnvProxyForWs(wsUrl: string): URL | null {
+  let target: URL;
+  try {
+    target = new URL(wsUrl);
+  } catch {
+    return null;
+  }
+  if (shouldBypassEnvProxy(target.hostname)) return null;
+  const proxyRaw =
+    target.protocol === "wss:"
+      ? process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy
+      : process.env.HTTP_PROXY || process.env.http_proxy;
+  if (!proxyRaw || !proxyRaw.trim()) return null;
+  try {
+    const parsed = new URL(proxyRaw.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Zero-dependency HTTP CONNECT tunnel agent so Node `ws` connects to overseas WSS endpoints
+ * (such as `wss://api.fish.audio/v1/tts/live` or `wss://stt-rt.soniox.com`) via `HTTPS_PROXY`.
+ */
+class HttpConnectTunnelAgent extends https.Agent {
+  private readonly proxyUrl: URL;
+  private readonly targetIsTls: boolean;
+
+  constructor(proxyUrl: URL, targetIsTls: boolean) {
+    super({ keepAlive: false });
+    this.proxyUrl = proxyUrl;
+    this.targetIsTls = targetIsTls;
+  }
+
+  override createConnection(
+    options: https.RequestOptions,
+    callback?: (err: Error | null, stream: Duplex) => void,
+  ): Duplex {
+    const rawOpts = options as Record<string, unknown>;
+    const targetHost = String(rawOpts.host ?? rawOpts.hostname ?? "");
+    const targetPort = Number(rawOpts.port ?? (this.targetIsTls ? 443 : 80));
+    const proxyPort =
+      this.proxyUrl.port ? Number(this.proxyUrl.port) : this.proxyUrl.protocol === "https:" ? 443 : 80;
+    const headers: Record<string, string> = {
+      Host: `${targetHost}:${targetPort}`,
+    };
+    if (this.proxyUrl.username || this.proxyUrl.password) {
+      const creds = Buffer.from(
+        `${decodeURIComponent(this.proxyUrl.username)}:${decodeURIComponent(this.proxyUrl.password)}`,
+      ).toString("base64");
+      headers["Proxy-Authorization"] = `Basic ${creds}`;
+    }
+
+    const req = http.request({
+      host: this.proxyUrl.hostname,
+      port: proxyPort,
+      method: "CONNECT",
+      path: `${targetHost}:${targetPort}`,
+      headers,
+    });
+
+    req.once("connect", (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        callback?.(
+          new Error(`Proxy CONNECT ${targetHost}:${targetPort} failed (${res.statusCode})`),
+          socket,
+        );
+        return;
+      }
+      if (!this.targetIsTls) {
+        callback?.(null, socket);
+        return;
+      }
+      const tlsSocket = tls.connect({
+        socket,
+        servername: String(rawOpts.servername ?? targetHost),
+      });
+      callback?.(null, tlsSocket);
+    });
+
+    req.once("error", (err) => {
+      callback?.(err, undefined as unknown as Duplex);
+    });
+    req.end();
+    // Node's `http.ClientRequest` ignores the sync return when `callback` is supplied.
+    return undefined as unknown as Duplex;
+  }
+}
+
 /**
  * Thin compatibility adapter wrapping Node `ws.WebSocket` to match React Native's
  * 3-argument WebSocket constructor (`new WebSocket(url, protocols?, { headers })`) and
- * browser-like `onopen`/`onmessage`/`onerror`/`onclose` callbacks expected by `sttClient.ts`.
+ * browser-like `onopen`/`onmessage`/`onerror`/`onclose` callbacks expected by `sttClient.ts`
+ * and `fishWsTts.ts`, with automatic `HTTPS_PROXY`/`HTTP_PROXY` CONNECT tunneling.
  */
 export class NodeWebSocketAdapter {
   static readonly CONNECTING = 0;
@@ -100,12 +209,18 @@ export class NodeWebSocketAdapter {
     protocols?: string | string[] | null,
     options?: { headers?: Record<string, string> },
   ) {
-    const wsOptions = options?.headers ? { headers: options.headers } : undefined;
+    const proxyUrl = resolveEnvProxyForWs(url);
+    const wsOptions: NodeWebSocket.ClientOptions = {};
+    if (options?.headers) {
+      wsOptions.headers = options.headers;
+    }
+    if (proxyUrl) {
+      wsOptions.agent = new HttpConnectTunnelAgent(proxyUrl, url.startsWith("wss:"));
+    }
+    const hasOpts = Object.keys(wsOptions).length > 0;
     if (protocols !== undefined && protocols !== null) {
-      this.raw = wsOptions
-        ? new WsModule(url, protocols, wsOptions)
-        : new WsModule(url, protocols);
-    } else if (wsOptions) {
+      this.raw = hasOpts ? new WsModule(url, protocols, wsOptions) : new WsModule(url, protocols);
+    } else if (hasOpts) {
       this.raw = new WsModule(url, wsOptions);
     } else {
       this.raw = new WsModule(url);

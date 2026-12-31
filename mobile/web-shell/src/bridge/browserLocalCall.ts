@@ -15,6 +15,7 @@ import {
   json,
   type CallEvent,
   type Character,
+  type ConversationEvent,
   type LatestConversation,
   type ListedConversation,
   type TurnEvent,
@@ -36,6 +37,8 @@ import {
   isAbortError,
   OrderedBrowserTtsQueue,
   PcmChunker,
+  pcmInt16ChunksToAudioBuffer,
+  pcmSampleRateForCallQuality,
   sampleRateForCallQuality,
   STT_CHUNK_BYTES,
   STT_TARGET_SAMPLE_RATE,
@@ -57,7 +60,14 @@ interface SttProxyMessage {
 
 type TurnStreamEvent =
   | TurnEvent
-  | Extract<TrackableTurnEvent, { type: "segment" }>;
+  | CallEvent
+  | Extract<TrackableTurnEvent, { type: "segment" }>
+  | {
+      type: "call-hang-up";
+      reason: "she_hung_up" | "cooldown";
+      event: ConversationEvent;
+      cooldown_until?: string | null;
+    };
 
 const CAPTURE_WORKLET_CODE = `
 class LocalPcmCaptureProcessor extends AudioWorkletProcessor {
@@ -270,6 +280,8 @@ export async function startBrowserLocalCall(
   let micEnabled = true;
   let textOnly = preferences.muted;
   let replyCounter = 0;
+  let connectedAtMs: number | null = null;
+  let callRecorded = false;
   let activeTurnAbort: AbortController | null = null;
   let sttWs: WebSocket | null = null;
   let captureCtx: AudioContext | null = null;
@@ -281,9 +293,29 @@ export async function startBrowserLocalCall(
   let ttsQueue: OrderedBrowserTtsQueue<AudioBuffer> | null = null;
   const chunker = new PcmChunker(STT_CHUNK_BYTES);
 
+  const recordCallIfConnected = (): void => {
+    if (callRecorded || connectedAtMs === null) return;
+    callRecorded = true;
+    const elapsedSeconds = Math.max(0, Math.round((Date.now() - connectedAtMs) / 1000));
+    if (elapsedSeconds < 1) return;
+    const startedAt = new Date(connectedAtMs).toISOString();
+    void api("/api/local/call/record", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversation_id: conversationId,
+        character_id: characterId,
+        elapsed_seconds: elapsedSeconds,
+        started_at: startedAt,
+      }),
+      keepalive: true,
+    }).catch(() => {});
+  };
+
   const cleanup = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    recordCallIfConnected();
 
     if (activeTurnAbort) {
       try {
@@ -392,6 +424,7 @@ export async function startBrowserLocalCall(
     reason: "own_key" | "dropped" | "she_hung_up" | "cooldown",
     message: string,
     cooldownUntil?: string | null,
+    event?: ConversationEvent | null,
   ) => {
     if (hungUp || closed) return;
     hungUp = true;
@@ -400,6 +433,7 @@ export async function startBrowserLocalCall(
       reason,
       message,
       counts: false,
+      ...(event ? { event } : {}),
       ...(cooldownUntil ? { cooldown_until: cooldownUntil } : {}),
     });
     void cleanup().finally(() => {
@@ -438,11 +472,13 @@ export async function startBrowserLocalCall(
     });
 
     try {
-      const res = await api(`/api/conversations/${encodeURIComponent(conversationId)}/turns`, {
+      const res = await api("/api/local/call/turn", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          conversation_id: conversationId,
           text: trimmed,
+          reply: myReply,
           own_keys: turnKeys,
           read_aloud_model: readAloudModel(userId),
         }),
@@ -452,10 +488,22 @@ export async function startBrowserLocalCall(
       for await (const rawEvent of readServerSentEvents<TurnStreamEvent>(res, json)) {
         if (controller.signal.aborted || hungUp || closed) break;
 
-        tracker.feed(rawEvent);
+        tracker.feed(rawEvent as TrackableTurnEvent);
 
         if (rawEvent.type === "segment") {
           continue;
+        }
+        if (rawEvent.type === "call-hang-up") {
+          await ttsQueue?.waitForIdle(ENDED_DRAIN_TIMEOUT_MS);
+          if (!hungUp && !closed) {
+            failAndDrop(
+              rawEvent.reason,
+              "",
+              rawEvent.cooldown_until ?? null,
+              rawEvent.event,
+            );
+          }
+          break;
         }
         if (rawEvent.type === "user") {
           handlers.onEvent({ type: "user", text: rawEvent.text, reply: myReply });
@@ -479,7 +527,12 @@ export async function startBrowserLocalCall(
             await ttsQueue?.waitForIdle(ENDED_DRAIN_TIMEOUT_MS);
             if (!hungUp && !closed) {
               const cooldownUntil = rawEvent.affinity?.cooldown_until ?? null;
-              failAndDrop(cooldownUntil ? "cooldown" : "she_hung_up", "", cooldownUntil);
+              failAndDrop(
+                cooldownUntil ? "cooldown" : "she_hung_up",
+                "",
+                cooldownUntil,
+                rawEvent.ended,
+              );
             }
           }
           continue;
@@ -672,6 +725,124 @@ export async function startBrowserLocalCall(
 
     const activePlaybackTarget = playbackTarget;
     const ttsSampleRate = sampleRateForCallQuality(preferences.quality);
+    const ttsPcmSampleRate = pcmSampleRateForCallQuality(preferences.quality);
+    const ttsWsUrl = `${wsProtocol}//${window.location.host}/__local_tts_ws`;
+
+    const synthesizeViaWsProxy = (
+      text: string,
+      tts: { api_key: string; model?: string },
+      signal: AbortSignal,
+    ): Promise<AudioBuffer> =>
+      new Promise<AudioBuffer>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }));
+          return;
+        }
+        let settled = false;
+        const chunks: Uint8Array[] = [];
+        const ws = new WebSocket(ttsWsUrl);
+        ws.binaryType = "arraybuffer";
+
+        const doneCleanup = () => {
+          signal.removeEventListener("abort", onAbort);
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "close" }));
+            }
+            ws.close();
+          } catch {
+            // Ignore close failures.
+          }
+        };
+
+        const finishReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          doneCleanup();
+          reject(err);
+        };
+
+        const onAbort = () => {
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "abort" }));
+            }
+          } catch {
+            // Ignore abort send failure.
+          }
+          finishReject(
+            Object.assign(new Error("The operation was aborted."), { name: "AbortError" }),
+          );
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+
+        ws.onopen = () => {
+          if (settled) return;
+          try {
+            ws.send(
+              JSON.stringify({
+                type: "synthesize",
+                character_id: characterId,
+                text,
+                tts,
+                sample_rate: ttsPcmSampleRate,
+                latency: "balanced",
+              }),
+            );
+          } catch (err) {
+            finishReject(err instanceof Error ? err : new Error(String(err)));
+          }
+        };
+
+        ws.onmessage = (ev) => {
+          if (settled) return;
+          if (ev.data instanceof ArrayBuffer) {
+            if (ev.data.byteLength > 0) {
+              chunks.push(new Uint8Array(ev.data));
+            }
+            return;
+          }
+          if (typeof ev.data !== "string") return;
+          let msg: { type?: string; message?: string; code?: string; sample_rate?: number };
+          try {
+            msg = JSON.parse(ev.data) as typeof msg;
+          } catch {
+            return;
+          }
+          if (msg.type === "done") {
+            if (chunks.length === 0) {
+              finishReject(new Error("Fish Audio 实时语音未返回音频"));
+              return;
+            }
+            settled = true;
+            doneCleanup();
+            const rate =
+              typeof msg.sample_rate === "number" && msg.sample_rate > 0
+                ? msg.sample_rate
+                : ttsPcmSampleRate;
+            resolve(pcmInt16ChunksToAudioBuffer(activePlaybackCtx, chunks, rate));
+          } else if (msg.type === "error") {
+            finishReject(
+              new ApiError(
+                msg.message || "Fish Audio 实时语音合成失败",
+                msg.code === "own_key" ? 422 : 502,
+                { code: msg.code ?? null },
+              ),
+            );
+          }
+        };
+
+        ws.onerror = () => finishReject(new Error("本地流式 TTS 代理连接失败"));
+        ws.onclose = () => {
+          if (!settled) {
+            finishReject(new Error("本地流式 TTS 代理连接提前关闭"));
+          }
+        };
+      });
 
     ttsQueue = new OrderedBrowserTtsQueue<AudioBuffer>({
       textOnly,
@@ -680,16 +851,24 @@ export async function startBrowserLocalCall(
         if (!currentTts?.api_key?.trim()) {
           throw new ApiError("未填写 Fish Audio 语音合成密钥", 422, { code: "own_key" });
         }
+        const ttsPayload = {
+          api_key: currentTts.api_key,
+          ...(currentTts.model ? { model: currentTts.model } : {}),
+        };
+        try {
+          return await synthesizeViaWsProxy(text, ttsPayload, signal);
+        } catch (wsErr) {
+          if (isAbortError(wsErr, signal)) throw wsErr;
+          if (wsErr instanceof ApiError && wsErr.code === "own_key") throw wsErr;
+          // Transparently fall back to HTTP MP3 synthesis if WS proxy is unavailable.
+        }
         const res = await api("/api/local/dev-tts", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             character_id: characterId,
             text,
-            tts: {
-              api_key: currentTts.api_key,
-              ...(currentTts.model ? { model: currentTts.model } : {}),
-            },
+            tts: ttsPayload,
             sample_rate: ttsSampleRate,
             latency: "balanced",
           }),
@@ -867,6 +1046,7 @@ export async function startBrowserLocalCall(
       attachMicTrack(nextTrack);
     };
     microphone.onLost = handlers.onMicLost;
+    connectedAtMs = Date.now();
   } catch (err) {
     hungUp = true;
     await cleanup();

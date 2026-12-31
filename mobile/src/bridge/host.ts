@@ -24,6 +24,7 @@ import {
 } from "@mobile/adapters/readAloud.native";
 import { isLocalSseResponse, LOCAL_SSE_STREAM, type LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
+import { fetchAndTranscodeOggUrlToDataUri as defaultTranscodeOggToDataUri } from "@mobile/engine/voice/oggDecode";
 import {
   handleLocalApiRequest as defaultHandleLocalApiRequest,
   switchAppModeWithReset as defaultSwitchAppModeWithReset,
@@ -271,6 +272,7 @@ export interface NativeBridgeHostDeps {
   openUrl?: (url: string) => Promise<void>;
   shareImage?: (filename: string, base64: string) => Promise<void>;
   saveDownloadFile?: (filename: string, bytes: Uint8Array) => Promise<void>;
+  transcodeOggToDataUri?: (url: string) => Promise<string | null>;
 }
 
 export interface NativeBridgeHost {
@@ -309,6 +311,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
   const openUrl = deps.openUrl ?? defaultOpenUrl;
   const shareImage = deps.shareImage ?? defaultShareImage;
   const saveDownloadFile = deps.saveDownloadFile ?? defaultSaveDownloadFile;
+  const transcodeOggToDataUri = deps.transcodeOggToDataUri ?? defaultTranscodeOggToDataUri;
 
   let disposed = false;
 
@@ -950,6 +953,21 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
 
       case "native.saveDownload":
         void handleSaveDownload(msg);
+        return;
+
+      case "audio.transcodeOgg":
+        void transcodeOggToDataUri(msg.url)
+          .then((dataUri) => {
+            send({ type: "audio.transcoded", id: msg.id, dataUri });
+          })
+          .catch((err: unknown) => {
+            send({
+              type: "audio.transcoded",
+              id: msg.id,
+              dataUri: null,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
         return;
     }
   };

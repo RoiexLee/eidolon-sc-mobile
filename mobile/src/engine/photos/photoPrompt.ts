@@ -1068,3 +1068,100 @@ export function buildGptPicturePrompt(
     size: comp === "scenery" ? LANDSCAPE : PORTRAIT,
   };
 }
+
+const ALL_MOMENT_COMPOSITIONS: readonly Composition[] = [
+  "selfie",
+  "posed",
+  "candid",
+  "group",
+  "scenery",
+  "food",
+  "object",
+];
+
+/** Parses a raw `<image>` block string into a cleaned `PictureTag` if a valid composition is present. */
+export function parsePictureTagFromText(
+  rawText: string,
+  pictured: readonly PhotoCharacter[] = [],
+): PictureTag | null {
+  const fields = parseTagFields(rawText);
+  if (!fields.composition) return null;
+  return readPictureTag(fields, ALL_MOMENT_COMPOSITIONS, [], pictured);
+}
+
+/**
+ * Returns true when an OpenAI-format image model is a natural-language image generator
+ * (such as `gpt-image-1`, `gpt-image-2`, `chatgpt-image-*`, `dall-e-*`) rather than a
+ * NovelAI / Danbooru tag-based relay model (such as `nai-diffusion-4-5-full`).
+ */
+export function isGptImageModel(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  if (!lower) return false;
+  const bare = lower.split("/").pop() ?? lower;
+  if (bare.startsWith("nai-") || bare === "nai" || bare.includes("novelai")) return false;
+  return (
+    bare.startsWith("gpt-image") ||
+    bare.startsWith("chatgpt-image") ||
+    bare.startsWith("dall-e")
+  );
+}
+
+/**
+ * Selects the appropriate image prompt for a moment post:
+ * - When `apiFormat === "openai"`, `isGptImageModel(model)` is true, and the parsed picture tag
+ *   is an unpeopled composition (`scenery` / `food` / `object`), builds the upstream English
+ *   natural-language GPT Image prompt (`gpt_image_prompt.py:gpt_picture_prompt`).
+ * - Otherwise preserves NovelAI / OpenAI-relay Danbooru tag prompts (`buildNovelAiPrompt` /
+ *   `buildOpenAiImagePrompt`).
+ */
+export function buildMomentImagePrompt(params: {
+  apiFormat: "novelai" | "openai";
+  model: string;
+  character: PhotoCharacter;
+  caption: string;
+  pictureTag?: PictureTag | null;
+  note?: string | null;
+  place?: GptPicturePlace | BundledPlace | null;
+  at?: Date;
+  weather?: GptPictureWeather | null;
+  style?: string;
+}): ImagePrompt {
+  const {
+    apiFormat,
+    model,
+    character,
+    caption,
+    pictureTag,
+    note,
+    place = null,
+    at = new Date(),
+    weather = null,
+    style,
+  } = params;
+
+  if (
+    apiFormat === "openai" &&
+    isGptImageModel(model) &&
+    pictureTag &&
+    isUnpeopledComposition(pictureTag.composition)
+  ) {
+    const gpt = buildGptPicturePrompt(
+      pictureTag,
+      note ?? "",
+      place,
+      at,
+      weather,
+      style ?? DEFAULT_GPT_IMAGE_STYLE,
+    );
+    return {
+      positive: gpt.text,
+      negative: "",
+      size: gpt.size,
+      characters: [],
+    };
+  }
+
+  return apiFormat === "openai"
+    ? buildOpenAiImagePrompt(character, caption, style)
+    : buildNovelAiPrompt(character, caption, style);
+}

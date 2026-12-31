@@ -27,6 +27,8 @@ type NativeMessageListener = (msg: NativeToWebMessage) => void;
 const listeners = new Set<NativeMessageListener>();
 const assetCache = new Map<string, string | null>();
 const inflightAssets = new Map<string, Promise<string | null>>();
+const oggCache = new Map<string, string | null>();
+const inflightOgg = new Map<string, Promise<string | null>>();
 const pendingAccountDeleteIds = new Set<string>();
 
 const LOCAL_ENHANCEMENT_KEYS_STORAGE_KEY = "eidolon.enhancementKeys.local";
@@ -287,4 +289,44 @@ export function saveNativeDownload(
       ...(filename ? { filename } : {}),
     });
   });
+}
+
+/**
+ * Transcodes an Ogg Vorbis audio URL to a `data:audio/wav;base64,...` URI via native
+ * `react-native-audio-api` (used on iOS WKWebView where native Ogg Vorbis playback is missing).
+ */
+export function transcodeNativeOgg(url: string): Promise<string | null> {
+  if (!isNativeWebView()) {
+    return Promise.resolve(null);
+  }
+  const trimmed = url.trim();
+  if (!trimmed) return Promise.resolve(null);
+  if (oggCache.has(trimmed)) {
+    return Promise.resolve(oggCache.get(trimmed) ?? null);
+  }
+  const pending = inflightOgg.get(trimmed);
+  if (pending) return pending;
+
+  const id = nextRequestId("ogg");
+  const promise = new Promise<string | null>((resolve) => {
+    const timer = setTimeout(() => {
+      off();
+      inflightOgg.delete(trimmed);
+      resolve(null);
+    }, 30_000);
+    const off = onNativeMessageType("audio.transcoded", (msg) => {
+      if (msg.id !== id) return;
+      clearTimeout(timer);
+      off();
+      inflightOgg.delete(trimmed);
+      if (msg.dataUri) {
+        oggCache.set(trimmed, msg.dataUri);
+      }
+      resolve(msg.dataUri);
+    });
+    postToNative({ type: "audio.transcodeOgg", id, url: trimmed });
+  });
+
+  inflightOgg.set(trimmed, promise);
+  return promise;
 }

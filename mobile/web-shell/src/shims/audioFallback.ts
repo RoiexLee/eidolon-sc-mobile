@@ -16,10 +16,12 @@ import {
   readBundledAsset,
   saveNativeDownload,
   shareNativeImage,
+  transcodeNativeOgg,
 } from "../bridge/transportClient";
 
 const OFFLINE_ORIGIN = "https://eidolon.local";
 const API_IMAGE_PATH_RE = /^\/api\/(?:photos|moments)\/[^/?#]+\/image(?:\?.*)?$/;
+const BAR_OGG_PATH_RE = /\/bar\/(?:music|sfx)\/[^/?#]+\.ogg(?:\?.*)?$/i;
 
 let installed = false;
 const apiImageBlobCache = new Map<string, string>();
@@ -147,6 +149,30 @@ function toAudioBundleUrl(raw: string): string | null {
   return null;
 }
 
+function isBarOggAudioUrl(raw: string): boolean {
+  if (!raw) return false;
+  return BAR_OGG_PATH_RE.test(raw.trim());
+}
+
+function replaceOggWithM4a(raw: string): string {
+  return raw.replace(/\.ogg(\?.*)?$/i, ".m4a$1");
+}
+
+function decodeDataUriToBytes(dataUri: string): Uint8Array | null {
+  const comma = dataUri.indexOf(",");
+  if (comma < 0) return null;
+  try {
+    const bin = atob(dataUri.slice(comma + 1));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
 function supportsOggVorbis(): boolean {
   if (typeof Audio === "undefined") return true;
   try {
@@ -169,36 +195,111 @@ function installAudioShims(): void {
   if (typeof window === "undefined") return;
 
   const offline = isOfflineNativeWebView();
-  const needsOggFallback = offline || !supportsOggVorbis();
+  const nativeOggSupported = supportsOggVorbis();
+  const needsOggFallback = offline || !nativeOggSupported;
   if (!needsOggFallback) return;
 
+  const originalCanPlayType = HTMLMediaElement.prototype.canPlayType;
+  const originalFetch = window.fetch.bind(window);
   const srcDescriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
   const originalSrcSet = srcDescriptor?.set;
   const originalPlay = HTMLMediaElement.prototype.play;
   const originalPause = HTMLMediaElement.prototype.pause;
 
-  const assignOfflineAudio = (el: HTMLMediaElement, bundleUrl: string): void => {
+  // On iOS Safari/WKWebView (`!nativeOggSupported`), allow upstream `useBarSound.ts` to keep bar
+  // tracks & SFX enabled; actual `.ogg` loads are transparently resolved via `.m4a` sibling first,
+  // falling back to native Ogg->WAV transcoding inside WebView.
+  if (!nativeOggSupported && typeof originalCanPlayType === "function") {
+    HTMLMediaElement.prototype.canPlayType = function patchedCanPlayType(
+      this: HTMLMediaElement,
+      type: string,
+    ): CanPlayTypeResult {
+      if (typeof type === "string" && /^audio\/ogg\b/i.test(type.trim())) {
+        return "maybe";
+      }
+      return originalCanPlayType.call(this, type);
+    };
+  }
+
+  const resolveBarOggMediaUrl = async (oggUrl: string): Promise<string | null> => {
+    const m4aUrl = replaceOggWithM4a(oggUrl);
+    try {
+      const head = await originalFetch(m4aUrl, { method: "HEAD" });
+      if (head.ok) return m4aUrl;
+    } catch {
+      // Ignore HEAD failures (e.g., CORS / missing .m4a) and fall back to native transcode.
+    }
+    if (isNativeWebView()) {
+      return transcodeNativeOgg(oggUrl);
+    }
+    return null;
+  };
+
+  if (!nativeOggSupported) {
+    window.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      if (method === "GET" && isBarOggAudioUrl(rawUrl)) {
+        // 1. Prefer zero-cost sibling `.m4a` (hardware AAC decoded on iOS) when present.
+        try {
+          const m4aRes = await originalFetch(replaceOggWithM4a(rawUrl), init);
+          if (m4aRes.ok) {
+            return m4aRes;
+          }
+        } catch {
+          // Fall through to native Ogg transcoding.
+        }
+        // 2. Native WebView fallback: decode external Ogg Vorbis via react-native-audio-api -> WAV.
+        if (isNativeWebView()) {
+          const dataUri = await transcodeNativeOgg(rawUrl);
+          if (dataUri) {
+            const bytes = decodeDataUriToBytes(dataUri);
+            if (bytes) {
+              const copy = new ArrayBuffer(bytes.byteLength);
+              new Uint8Array(copy).set(bytes);
+              return new Response(copy, {
+                status: 200,
+                headers: { "content-type": "audio/wav" },
+              });
+            }
+          }
+        }
+      }
+      return originalFetch(input, init);
+    }) as typeof window.fetch;
+  }
+
+  const assignAsyncAudio = (
+    el: HTMLMediaElement,
+    key: string,
+    loader: () => Promise<string | null>,
+  ): void => {
     const state: PendingAudioState = {
-      requested: bundleUrl,
+      requested: key,
       playRequested: false,
       waiters: [],
     };
     pendingMedia.set(el, state);
 
-    void readBundledAsset(bundleUrl).then((dataUri) => {
+    void loader().then((resolvedSrc) => {
       const current = pendingMedia.get(el);
       if (current !== state) return;
       pendingMedia.delete(el);
 
-      if (!dataUri) {
-        for (const w of state.waiters) w.reject(new Error(`Unable to load offline audio: ${bundleUrl}`));
+      if (!resolvedSrc) {
+        for (const w of state.waiters) w.reject(new Error(`Unable to load audio: ${key}`));
         return;
       }
 
       if (originalSrcSet) {
-        originalSrcSet.call(el, dataUri);
+        originalSrcSet.call(el, resolvedSrc);
       } else {
-        el.setAttribute("src", dataUri);
+        el.setAttribute("src", resolvedSrc);
       }
 
       if (state.playRequested) {
@@ -216,6 +317,10 @@ function installAudioShims(): void {
     });
   };
 
+  const assignOfflineAudio = (el: HTMLMediaElement, bundleUrl: string): void => {
+    assignAsyncAudio(el, bundleUrl, () => readBundledAsset(bundleUrl));
+  };
+
   if (srcDescriptor?.set && srcDescriptor.configurable && originalSrcSet) {
     Object.defineProperty(HTMLMediaElement.prototype, "src", {
       ...srcDescriptor,
@@ -224,6 +329,10 @@ function installAudioShims(): void {
           const bundleUrl = toAudioBundleUrl(value);
           if (bundleUrl) {
             assignOfflineAudio(this, bundleUrl);
+            return;
+          }
+          if (!nativeOggSupported && isBarOggAudioUrl(value)) {
+            assignAsyncAudio(this, value, () => resolveBarOggMediaUrl(value));
             return;
           }
           pendingMedia.delete(this);
@@ -236,7 +345,7 @@ function installAudioShims(): void {
     });
   }
 
-  if (offline) {
+  if (offline || !nativeOggSupported) {
     HTMLMediaElement.prototype.play = function patchedPlay(this: HTMLMediaElement): Promise<void> {
       const pending = pendingMedia.get(this);
       if (pending) {
@@ -265,6 +374,11 @@ function installAudioShims(): void {
         if (bundleUrl) {
           const el = new NativeAudio();
           assignOfflineAudio(el, bundleUrl);
+          return el;
+        }
+        if (!nativeOggSupported && isBarOggAudioUrl(src)) {
+          const el = new NativeAudio();
+          assignAsyncAudio(el, src, () => resolveBarOggMediaUrl(src));
           return el;
         }
         return new NativeAudio(rewriteConnectOgg(src));

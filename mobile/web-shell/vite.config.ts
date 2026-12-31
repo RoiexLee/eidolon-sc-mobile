@@ -24,6 +24,7 @@ function devLocalEnginePlugin(): Plugin {
             handleBundled: (req: any, res: any, next: () => void) => void;
             handleApi: (req: any, res: any, next: () => void) => Promise<void>;
             handleSttUpgrade: (req: any, socket: any, head: any) => boolean;
+            handleTtsUpgrade: (req: any, socket: any, head: any) => boolean;
             close: () => Promise<void>;
           }>
         | null = null;
@@ -65,12 +66,16 @@ function devLocalEnginePlugin(): Plugin {
         } catch {
           return;
         }
-        if (pathname !== "/__local_stt") {
+        if (pathname !== "/__local_stt" && pathname !== "/__local_tts_ws") {
           return;
         }
         void getHandlers()
           .then((h) => {
-            h.handleSttUpgrade(req, socket, head);
+            if (pathname === "/__local_tts_ws") {
+              h.handleTtsUpgrade(req, socket, head);
+            } else {
+              h.handleSttUpgrade(req, socket, head);
+            }
           })
           .catch(() => {
             try {

@@ -17,10 +17,15 @@ import {
   type LocalOwnKeys,
 } from "@/lib/localOwnKeys";
 import { REASONING_EFFORTS } from "@/lib/reasoningEffort";
-import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
+import {
+  LocalConversationEngine,
+  MAX_INPUT_LENGTH,
+} from "@mobile/engine/conversation/engine";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
+import { recordAchievementProgressInTx } from "@mobile/engine/gameplay/achievements";
+import { applyTurnAffinityInTx, getAffinityStatus } from "@mobile/engine/gameplay/affinity";
 import { findProviderPresetByBaseUrl } from "@mobile/engine/llm/presets";
 import {
   LlmClientError,
@@ -34,8 +39,16 @@ import { getBundledCharacter, getPublicCatalog } from "@mobile/engine/prompt/cat
 import { LocalRouter } from "@mobile/engine/router/localRouter";
 import { isLocalSseResponse, LOCAL_SSE_STREAM } from "@mobile/engine/router/sseSymbol";
 import { createServiceStatusTracker, type ServiceStatusTracker } from "@mobile/engine/serviceStatus";
+import {
+  judgeCallSegmentEmotion,
+  type SaidSegment,
+} from "@mobile/engine/voice/callEmotion";
 import { synthesizeFishTts } from "@mobile/engine/voice/fishTts";
 
+import {
+  createLocalFishWsProxy,
+  type LocalFishWsProxy,
+} from "./localFishWsProxy";
 import {
   createLocalSttWsProxy,
   NodeWebSocketAdapter,
@@ -48,11 +61,14 @@ const DEV_ASSET_SOURCE_URL_PREF = "dev_asset_source_url";
 
 interface DevRuntime {
   router: LocalRouter;
+  engine: LocalConversationEngine;
   store: LocalStore;
   statusTracker: ServiceStatusTracker;
   sttProxy: LocalSttWsProxy;
+  ttsProxy: LocalFishWsProxy;
   getSettings: () => LocalLlmSettings | null;
   getOwnKeys: () => LocalOwnKeys;
+  getEnhancementKeys: () => LocalEnhancementKeys;
   updateOwnKeysFromBody: (bodyText: string | undefined) => Promise<void>;
   replaceOwnKeys: (incoming: Record<string, unknown>) => Promise<void>;
   close: () => Promise<void>;
@@ -327,6 +343,11 @@ function createRuntime(dbPath: string): DevRuntime {
   });
 
   const sttProxy = createLocalSttWsProxy({ statusTracker });
+  const ttsProxy = createLocalFishWsProxy({
+    statusTracker,
+    getSettings,
+    getOwnKeys,
+  });
 
   const router = new LocalRouter({
     store,
@@ -344,11 +365,14 @@ function createRuntime(dbPath: string): DevRuntime {
 
   return {
     router,
+    engine,
     store,
     statusTracker,
     sttProxy,
+    ttsProxy,
     getSettings,
     getOwnKeys,
+    getEnhancementKeys,
     updateOwnKeysFromBody,
     replaceOwnKeys,
     async close() {
@@ -356,7 +380,7 @@ function createRuntime(dbPath: string): DevRuntime {
         ctrl.abort();
       }
       activeAborts.clear();
-      await sttProxy.close().catch(() => {});
+      await Promise.allSettled([sttProxy.close(), ttsProxy.close()]);
       await engine.waitForPendingBackground().catch(() => {});
       await store.close().catch(() => {});
     },
@@ -510,6 +534,318 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     }
   };
 
+  const handleCallTurn = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const raw = await readRequestBody(req);
+    const bodyText = raw.toString("utf8");
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const candidate = JSON.parse(bodyText) as unknown;
+      if (isRecord(candidate)) parsed = candidate;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      sendJsonError(res, 422, "请求体格式无效");
+      return;
+    }
+
+    await runtime.updateOwnKeysFromBody(bodyText);
+
+    const conversationId =
+      typeof parsed.conversation_id === "string" ? parsed.conversation_id.trim() : "";
+    const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+    const replyNumber =
+      typeof parsed.reply === "number" && Number.isInteger(parsed.reply) && parsed.reply > 0
+        ? parsed.reply
+        : 1;
+
+    if (!conversationId) {
+      sendJsonError(res, 422, "缺少 conversation_id");
+      return;
+    }
+    if (!text) {
+      sendJsonError(res, 422, "没有收到要说的话。");
+      return;
+    }
+    if (text.length > MAX_INPUT_LENGTH) {
+      sendJsonError(res, 422, `这句话太长了，最多 ${MAX_INPUT_LENGTH} 字。`);
+      return;
+    }
+
+    const conversation = runtime.store.getConversation(conversationId);
+    if (!conversation) {
+      sendJsonError(res, 404, "对话不存在");
+      return;
+    }
+    if (conversation.ended) {
+      sendJsonError(res, 409, "她已经结束了对话", "conversation_ended");
+      return;
+    }
+
+    const character = getBundledCharacter(conversation.character_id);
+    if (!character) {
+      sendJsonError(res, 404, "角色不存在");
+      return;
+    }
+
+    const currentAffinity = getAffinityStatus(runtime.store, character.id, new Date());
+    if (currentAffinity.cooldown_until !== null) {
+      if (!res.headersSent && !res.writableEnded) {
+        res.statusCode = 409;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(
+          JSON.stringify({
+            detail: "她现在不太想说话",
+            cooldown_until: currentAffinity.cooldown_until,
+          }),
+        );
+      }
+      return;
+    }
+
+    const ownKeysRecord = isRecord(parsed.own_keys) ? parsed.own_keys : null;
+    const savedOwn = runtime.getOwnKeys();
+    const effectiveSettings = ownKeysToSettings(
+      mergeOwnKeys(savedOwn, ownKeysRecord ?? {}),
+      runtime.getSettings(),
+    );
+    if (
+      !effectiveSettings?.chat?.apiKey?.trim() ||
+      !effectiveSettings.chat.baseUrl.trim() ||
+      !effectiveSettings.chat.model.trim()
+    ) {
+      sendJsonError(res, 422, "请先在「设置 → 自带密钥」填写大语言模型 API Key", "own_key");
+      return;
+    }
+
+    const rawCallEffort = isRecord(ownKeysRecord?.llm)
+      ? ownKeysRecord.llm.call_reasoning_effort
+      : savedOwn.llm?.call_reasoning_effort;
+    const callReasoningEffort = isOneOf(rawCallEffort, REASONING_EFFORTS)
+      ? (rawCallEffort as ReasoningEffort)
+      : null;
+
+    const mergedOwn = mergeOwnKeys(savedOwn, ownKeysRecord ?? {});
+    const imageConfig = mergedOwn.image ?? null;
+    const rawReadAloudModel = parsed.read_aloud_model;
+    const ttsModel: FishAudioModel | null = isOneOf(rawReadAloudModel, FISH_AUDIO_MODELS)
+      ? rawReadAloudModel
+      : mergedOwn.tts?.model ?? (mergedOwn.tts?.api_key ? DEFAULT_FISH_AUDIO_MODEL : null);
+
+    const timeZoneHeader = req.headers["x-timezone"];
+    const timeZone = Array.isArray(timeZoneHeader) ? timeZoneHeader[0] : timeZoneHeader;
+
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const writeSse = (payload: unknown): void => {
+      if (signal.aborted || res.writableEnded || res.destroyed) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const completedSegments: SaidSegment[] = [];
+    const emotionTasks: Promise<void>[] = [];
+    const judgeConfig = runtime.getEnhancementKeys()?.judge ?? null;
+
+    try {
+      for await (const event of runtime.engine.runTurn(conversationId, text, {
+        signal,
+        timeZone,
+        forCall: true,
+        callReasoningEffort,
+        settingsOverride: effectiveSettings,
+        statusTracker: runtime.statusTracker,
+        getEnhancementKeys: runtime.getEnhancementKeys,
+        imageConfig,
+        ttsModel,
+        onSegmentComplete: (segIndex, voicedJa, segZh) => {
+          writeSse({
+            type: "segment",
+            reply: replyNumber,
+            segment: segIndex,
+            spoken: voicedJa,
+            ja: voicedJa,
+            zh: segZh ?? "",
+          });
+
+          const beforeSnapshot = completedSegments.slice();
+          const currentSeg: SaidSegment = { ja: voicedJa, zh: segZh ?? "" };
+          completedSegments.push(currentSeg);
+
+          if (judgeConfig?.apiKey?.trim()) {
+            const task = judgeCallSegmentEmotion(
+              judgeConfig,
+              {
+                characterName: character.name,
+                userSaid: text,
+                before: beforeSnapshot,
+                segment: currentSeg,
+              },
+              {
+                signal,
+                statusTracker: runtime.statusTracker,
+              },
+            )
+              .then((decision) => {
+                if (!decision || signal.aborted) return;
+                writeSse({
+                  type: "emotion",
+                  reply: replyNumber,
+                  segment: segIndex,
+                  emotion: decision.emotion,
+                  nod: decision.nod ? { kind: decision.nod } : null,
+                });
+              })
+              .catch(() => {});
+            emotionTasks.push(task);
+          }
+        },
+      })) {
+        if (signal.aborted || res.writableEnded || res.destroyed) break;
+
+        if (event.type === "done") {
+          const { hungUp, hungUpReason, ...wireDone } = event;
+          let finalDone = wireDone;
+          if (!runtime.store.isClosed) {
+            try {
+              const turnNow = new Date();
+              if (wireDone.affinity !== null) {
+                const rewarded = await runtime.store.enqueueWrite(() =>
+                  runtime.store.getDatabase().transaction(() =>
+                    recordAchievementProgressInTx(runtime.store.getDatabase(), {
+                      characterId: character.id,
+                      now: turnNow,
+                      turns: 1,
+                      tier: wireDone.affinity!.tier,
+                    }),
+                  ),
+                );
+                finalDone = { ...wireDone, rewarded };
+              } else {
+                const outcome = await runtime.store.enqueueWrite(() =>
+                  runtime.store.getDatabase().transaction(() => {
+                    const db = runtime.store.getDatabase();
+                    const { change, status } = applyTurnAffinityInTx(db, character.id, turnNow);
+                    if (change) {
+                      db.run(`UPDATE messages SET affinity_json = ? WHERE id = ?`, [
+                        JSON.stringify(change),
+                        wireDone.message.id,
+                      ]);
+                    }
+                    const rewarded = recordAchievementProgressInTx(db, {
+                      characterId: character.id,
+                      now: turnNow,
+                      turns: 1,
+                      tier: status.tier,
+                    });
+                    return { change, status, rewarded };
+                  }),
+                );
+                finalDone = {
+                  ...wireDone,
+                  message: { ...wireDone.message, affinity: outcome.change },
+                  affinity: {
+                    tier: outcome.status.tier,
+                    cooldown_until: outcome.status.cooldown_until,
+                  },
+                  rewarded: outcome.rewarded,
+                };
+              }
+            } catch {
+              // Keep base done payload if achievement progression fails.
+            }
+          }
+
+          // Give fast emotion judgements a brief grace window to arrive before closing SSE.
+          if (emotionTasks.length > 0 && !signal.aborted) {
+            await Promise.race([
+              Promise.allSettled(emotionTasks),
+              new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+            ]);
+          }
+
+          writeSse(finalDone);
+          if (hungUp) {
+            writeSse({
+              type: "call-hang-up",
+              reason: hungUpReason ?? (finalDone.affinity?.cooldown_until ? "cooldown" : "she_hung_up"),
+              event: hungUp,
+              cooldown_until: finalDone.affinity?.cooldown_until ?? null,
+            });
+          }
+          continue;
+        }
+
+        writeSse(event);
+      }
+    } catch (err) {
+      if (!signal.aborted) {
+        writeSse({
+          type: "error",
+          message: err instanceof Error ? err.message : "角色暂时无法回复，请稍后再试。",
+        });
+      }
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  };
+
+  const handleCallRecord = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> => {
+    const raw = await readRequestBody(req);
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const candidate = JSON.parse(raw.toString("utf8")) as unknown;
+      if (isRecord(candidate)) parsed = candidate;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      sendJsonError(res, 422, "请求体格式无效");
+      return;
+    }
+
+    const characterId =
+      typeof parsed.character_id === "string" ? parsed.character_id.trim() : "";
+    const conversationId =
+      typeof parsed.conversation_id === "string" ? parsed.conversation_id.trim() : null;
+    const elapsedSeconds = Math.max(0, Math.round(Number(parsed.elapsed_seconds) || 0));
+    const startedAt =
+      typeof parsed.started_at === "string" && parsed.started_at.trim()
+        ? parsed.started_at.trim()
+        : new Date().toISOString();
+
+    if (!characterId || !getBundledCharacter(characterId)) {
+      sendJsonError(res, 404, "角色不存在");
+      return;
+    }
+
+    if (elapsedSeconds > 0 && !runtime.store.isClosed) {
+      await runtime.store.recordCallSession(
+        characterId,
+        elapsedSeconds,
+        startedAt,
+        conversationId,
+      );
+    }
+
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify({ ok: true }));
+  };
+
   const handleApi = async (
     req: IncomingMessage,
     res: ServerResponse,
@@ -553,6 +889,14 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
       }
       if (pathname === "/api/local/dev-tts" && method === "POST") {
         await handleDevTts(req, res, controller.signal);
+        return;
+      }
+      if (pathname === "/api/local/call/turn" && method === "POST") {
+        await handleCallTurn(req, res, controller.signal);
+        return;
+      }
+      if (pathname === "/api/local/call/record" && method === "POST") {
+        await handleCallRecord(req, res);
         return;
       }
       const headers = new Headers();
@@ -661,6 +1005,7 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     handleBundled,
     handleApi,
     handleSttUpgrade: runtime.sttProxy.handleUpgrade,
+    handleTtsUpgrade: runtime.ttsProxy.handleUpgrade,
     close: runtime.close,
   };
 }

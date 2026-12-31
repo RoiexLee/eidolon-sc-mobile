@@ -1,9 +1,14 @@
 // Concurrent-prefetch, strictly-ordered streaming TTS player backed by `react-native-audio-api`.
 //
-// Each completed `<ja>` segment immediately triggers a Fish Audio HTTP synthesis + decode in
-// parallel, while `AudioBufferQueueSourceNode` enqueues decoded buffers strictly in segment order
-// (0, 1, 2, ...). Supports optional 4-stage phone-line bandpass filtering, instant GainNode muting
-// (`setTextOnly`), and <50 ms barge-in interruption (`interrupt`).
+// Matches upstream `backend/src/eidolon/call.py:FishTTS`:
+// - Streams raw PCM chunks over Fish Audio's live WebSocket (`wss://api.fish.audio/v1/tts/live`)
+//   with a pre-warmed spare connection so speech starts as soon as the first audio chunk arrives.
+// - Automatically falls back to HTTP MP3 synthesis (`synthesizeFishTts`) if the WebSocket handshake
+//   fails before any audio chunk is delivered (or when `transport: "http"` / custom `fetchImpl` test
+//   doubles are used).
+// - Enqueues buffers strictly in ascending segment order (0, 1, 2, ...), emits `onSegmentPlaying`
+//   once per segment, supports optional 4-stage phone-line bandpass filtering, instant GainNode
+//   muting (`setTextOnly`), and <50 ms barge-in interruption (`interrupt`).
 
 import type {
   AudioBuffer,
@@ -30,6 +35,10 @@ import {
 } from "@/lib/localOwnKeys";
 import type { ReadingEntry } from "@mobile/engine/catalogTypes";
 import { spokenByModel, synthesizeFishTts } from "@mobile/engine/voice/fishTts";
+import {
+  FishWsConnectionPool,
+  normalizeFishPcmSampleRate,
+} from "@mobile/engine/voice/fishWsTts";
 
 const PHONE_BAND_LOW_HZ = 300;
 const PHONE_BAND_HIGH_HZ = 3400;
@@ -50,7 +59,10 @@ export interface OrderedTtsPlayerOptions extends OrderedTtsPlayerCallbacks {
   readings?: readonly ReadingEntry[];
   phoneTexture: boolean;
   textOnly: boolean;
+  /** Transport preference: `"auto"` uses live WebSocket streaming when available (falling back to HTTP). */
+  transport?: "auto" | "ws" | "http";
   fetchImpl?: typeof fetch;
+  webSocketImpl?: typeof WebSocket;
   /** Optional AudioContext factory for unit tests without native audio modules. */
   createAudioContext?: (opts: {
     sampleRate: number;
@@ -59,6 +71,15 @@ export interface OrderedTtsPlayerOptions extends OrderedTtsPlayerCallbacks {
 }
 
 type PendingSegment =
+  | {
+      status: "streaming";
+      abort: AbortController;
+      chunks: AudioBuffer[];
+      done: boolean;
+      announced: boolean;
+      enqueuedAny: boolean;
+      pcmRemainder: Uint8Array | null;
+    }
   | { status: "fetching"; abort: AbortController }
   | { status: "ready"; buffer: AudioBuffer }
   | { status: "skipped" };
@@ -67,6 +88,7 @@ type QueuedBufferMeta = {
   bufferId: string;
   reply: number;
   segment: number;
+  announceOnPlay: boolean;
   trailingSkipped: Array<{ reply: number; segment: number }>;
 };
 
@@ -97,11 +119,44 @@ function buildPhoneTextureChain(context: AudioContext, input: AudioNode): AudioN
   return tail;
 }
 
+/** Converts mono 16-bit little-endian PCM bytes into an AudioBuffer on `context`. */
+export function pcm16ToAudioBuffer(
+  context: AudioContext,
+  pcmBytes: Uint8Array,
+  sampleRate: number,
+  remainder: Uint8Array | null,
+): { buffer: AudioBuffer | null; nextRemainder: Uint8Array | null } {
+  let combined = pcmBytes;
+  if (remainder && remainder.byteLength > 0) {
+    combined = new Uint8Array(remainder.byteLength + pcmBytes.byteLength);
+    combined.set(remainder, 0);
+    combined.set(pcmBytes, remainder.byteLength);
+  }
+  const usableBytes = combined.byteLength - (combined.byteLength % 2);
+  const nextRemainder =
+    usableBytes < combined.byteLength ? combined.slice(usableBytes) : null;
+  if (usableBytes === 0) {
+    return { buffer: null, nextRemainder };
+  }
+
+  const frameCount = usableBytes / 2;
+  const view = new DataView(combined.buffer, combined.byteOffset, usableBytes);
+  const floats = new Float32Array(frameCount);
+  for (let i = 0; i < frameCount; i += 1) {
+    floats[i] = view.getInt16(i * 2, true) / 32768;
+  }
+
+  const buffer = context.createBuffer(1, frameCount, sampleRate);
+  buffer.getChannelData(0).set(floats);
+  return { buffer, nextRemainder };
+}
+
 export class OrderedTtsPlayer {
   private readonly apiKey: string;
   private readonly model: FishAudioModel;
   private readonly voiceId: string;
   private readonly sampleRate: number;
+  private readonly pcmSampleRate: 16000 | 24000 | 44100;
   private readonly readings?: readonly ReadingEntry[];
   private readonly phoneTexture: boolean;
   private readonly onSegmentPlaying: (reply: number, segment: number) => void;
@@ -110,6 +165,8 @@ export class OrderedTtsPlayer {
   private readonly onBotStoppedSpeaking: () => void;
   private readonly onError: (err: Error) => void;
   private readonly fetchImpl?: typeof fetch;
+  private readonly useWebSocket: boolean;
+  private readonly wsPool: FishWsConnectionPool | null;
   private readonly createAudioContext: NonNullable<OrderedTtsPlayerOptions["createAudioContext"]>;
 
   private context: AudioContext | null = null;
@@ -130,6 +187,7 @@ export class OrderedTtsPlayer {
     this.model = opts.model ?? DEFAULT_FISH_AUDIO_MODEL;
     this.voiceId = opts.voiceId;
     this.sampleRate = opts.sampleRate;
+    this.pcmSampleRate = normalizeFishPcmSampleRate(opts.sampleRate);
     this.readings = opts.readings;
     this.phoneTexture = opts.phoneTexture;
     this.textOnly = opts.textOnly;
@@ -140,6 +198,25 @@ export class OrderedTtsPlayer {
     this.onError = opts.onError;
     this.fetchImpl = opts.fetchImpl;
     this.createAudioContext = opts.createAudioContext ?? createDefaultAudioContext;
+
+    const transport = opts.transport ?? "auto";
+    this.useWebSocket =
+      transport === "ws" ||
+      (transport === "auto" &&
+        (Boolean(opts.webSocketImpl) ||
+          (!opts.fetchImpl && typeof globalThis.WebSocket === "function")));
+
+    this.wsPool = this.useWebSocket
+      ? new FishWsConnectionPool({
+          apiKey: this.apiKey,
+          model: this.model,
+          voiceId: this.voiceId,
+          sampleRate: this.pcmSampleRate,
+          latency: "balanced",
+          readings: this.readings,
+          webSocketImpl: opts.webSocketImpl,
+        })
+      : null;
   }
 
   private ensureAudioGraph(): { context: AudioContext; queueSource: AudioBufferQueueSourceNode } {
@@ -175,8 +252,8 @@ export class OrderedTtsPlayer {
   }
 
   /**
-   * Immediately kicks off Fish Audio synthesis + audio decoding for `(reply, segment)` in parallel,
-   * while enqueuing decoded audio buffers strictly in ascending segment order (0, 1, 2, ...).
+   * Immediately kicks off Fish Audio synthesis for `(reply, segment)`, streaming PCM chunks
+   * directly into `AudioBufferQueueSourceNode` in ascending segment order (0, 1, 2, ...).
    */
   enqueueSegment(reply: number, segment: number, voicedJa: string): void {
     if (this.disposed) return;
@@ -201,45 +278,124 @@ export class OrderedTtsPlayer {
     const { context } = this.ensureAudioGraph();
     const abort = new AbortController();
     const myGen = this.generation;
-    this.pending.set(segment, { status: "fetching", abort });
 
-    void (async () => {
-      try {
-        const audioBytes = await synthesizeFishTts({
-          apiKey: this.apiKey,
-          model: this.model,
-          voiceId: this.voiceId,
-          text: preparedText,
-          sampleRate: this.sampleRate,
-          latency: "balanced",
-          readings: this.readings,
-          fetchImpl: this.fetchImpl,
-          signal: abort.signal,
-        });
+    if (this.wsPool && typeof context.createBuffer === "function") {
+      const entry: Extract<PendingSegment, { status: "streaming" }> = {
+        status: "streaming",
+        abort,
+        chunks: [],
+        done: false,
+        announced: false,
+        enqueuedAny: false,
+        pcmRemainder: null,
+      };
+      this.pending.set(segment, entry);
 
-        if (this.disposed || myGen !== this.generation || this.activeReply !== reply) {
-          return;
-        }
+      void (async () => {
+        let receivedAnyChunk = false;
+        try {
+          await this.wsPool!.synthesizeSegment(
+            preparedText,
+            (pcmBytes) => {
+              if (this.disposed || myGen !== this.generation || this.activeReply !== reply) {
+                return;
+              }
+              const { buffer, nextRemainder } = pcm16ToAudioBuffer(
+                context,
+                pcmBytes,
+                this.pcmSampleRate,
+                entry.pcmRemainder,
+              );
+              entry.pcmRemainder = nextRemainder;
+              if (!buffer) return;
+              receivedAnyChunk = true;
+              entry.chunks.push(buffer);
+              this.flushReadySegments(reply, myGen);
+            },
+            abort.signal,
+          );
 
-        const decoded = await context.decodeAudioData(audioBytes);
-
-        if (this.disposed || myGen !== this.generation || this.activeReply !== reply) {
-          return;
-        }
-
-        this.pending.set(segment, { status: "ready", buffer: decoded });
-        this.flushReadySegments(reply, myGen);
-      } catch (err) {
-        if (this.disposed || myGen !== this.generation || isAbortError(err, abort.signal)) {
-          return;
-        }
-        if (this.activeReply === reply) {
-          this.pending.set(segment, { status: "skipped" });
+          if (this.disposed || myGen !== this.generation || this.activeReply !== reply) {
+            return;
+          }
+          entry.done = true;
           this.flushReadySegments(reply, myGen);
+        } catch (err) {
+          if (this.disposed || myGen !== this.generation || isAbortError(err, abort.signal)) {
+            return;
+          }
+          // If WS failed before producing audio (and wasn't an explicit own_key refusal), transparently
+          // fall back to HTTP MP3 synthesis so calls stay resilient against WS proxies or hiccups.
+          const isOwnKeyError =
+            err &&
+            typeof err === "object" &&
+            "code" in err &&
+            (err as { code?: unknown }).code === "own_key";
+          if (!receivedAnyChunk && !isOwnKeyError) {
+            await this.synthesizeHttpFallback(context, reply, segment, preparedText, abort, myGen);
+            return;
+          }
+          if (this.activeReply === reply) {
+            if (receivedAnyChunk) {
+              entry.done = true;
+            } else {
+              this.pending.set(segment, { status: "skipped" });
+            }
+            this.flushReadySegments(reply, myGen);
+          }
+          this.onError(err instanceof Error ? err : new Error(String(err)));
         }
-        this.onError(err instanceof Error ? err : new Error(String(err)));
+      })();
+      return;
+    }
+
+    this.pending.set(segment, { status: "fetching", abort });
+    void this.synthesizeHttpFallback(context, reply, segment, preparedText, abort, myGen);
+  }
+
+  private async synthesizeHttpFallback(
+    context: AudioContext,
+    reply: number,
+    segment: number,
+    preparedText: string,
+    abort: AbortController,
+    myGen: number,
+  ): Promise<void> {
+    try {
+      const audioBytes = await synthesizeFishTts({
+        apiKey: this.apiKey,
+        model: this.model,
+        voiceId: this.voiceId,
+        text: preparedText,
+        sampleRate: this.sampleRate,
+        latency: "balanced",
+        readings: this.readings,
+        fetchImpl: this.fetchImpl,
+        signal: abort.signal,
+      });
+
+      if (this.disposed || myGen !== this.generation || this.activeReply !== reply) {
+        return;
       }
-    })();
+
+      const decoded = await context.decodeAudioData(audioBytes);
+
+      if (this.disposed || myGen !== this.generation || this.activeReply !== reply) {
+        return;
+      }
+
+      this.pending.set(segment, { status: "ready", buffer: decoded });
+      this.flushReadySegments(reply, myGen);
+    } catch (err) {
+      if (this.disposed || myGen !== this.generation || isAbortError(err, abort.signal)) {
+        return;
+      }
+      if (this.activeReply === reply) {
+        this.pending.set(segment, { status: "skipped" });
+        this.flushReadySegments(reply, myGen);
+      }
+      this.onError(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   /**
@@ -260,7 +416,7 @@ export class OrderedTtsPlayer {
     }
 
     const existing = this.pending.get(segment);
-    if (existing?.status === "fetching") {
+    if (existing && (existing.status === "fetching" || existing.status === "streaming")) {
       try {
         existing.abort.abort();
       } catch {
@@ -281,12 +437,14 @@ export class OrderedTtsPlayer {
   }
 
   /**
-   * Immediately interrupts playback (<50 ms): aborts all in-flight Fish Audio requests, bumps
-   * playback generation so late responses are discarded, and clears the native audio queue.
+   * Immediately interrupts playback (<50 ms): aborts all in-flight Fish Audio requests, drops any
+   * pre-warmed spare socket, bumps playback generation so late responses are discarded, and clears
+   * the native audio queue.
    */
   interrupt(): void {
     this.generation += 1;
     this.abortPendingFetches();
+    this.wsPool?.dropSpare();
     this.activeReply = null;
     this.nextToEnqueue = 0;
     this.playingQueue.length = 0;
@@ -313,6 +471,7 @@ export class OrderedTtsPlayer {
     this.disposed = true;
     this.generation += 1;
     this.abortPendingFetches();
+    this.wsPool?.dispose();
     this.activeReply = null;
     this.nextToEnqueue = 0;
     this.playingQueue.length = 0;
@@ -350,7 +509,7 @@ export class OrderedTtsPlayer {
 
   private abortPendingFetches(): void {
     for (const entry of this.pending.values()) {
-      if (entry.status === "fetching") {
+      if (entry.status === "fetching" || entry.status === "streaming") {
         try {
           entry.abort.abort();
         } catch {
@@ -373,25 +532,55 @@ export class OrderedTtsPlayer {
       }
 
       const segIndex = this.nextToEnqueue;
+
+      if (entry.status === "streaming") {
+        while (entry.chunks.length > 0) {
+          const chunk = entry.chunks.shift()!;
+          const announceOnPlay = !entry.announced;
+          entry.announced = true;
+          entry.enqueuedAny = true;
+          this.pushBufferToQueue(reply, segIndex, chunk, announceOnPlay);
+        }
+        if (!entry.done) {
+          // Still receiving chunks for the head segment; wait before advancing `nextToEnqueue`.
+          break;
+        }
+        this.pending.delete(segIndex);
+        this.nextToEnqueue += 1;
+        if (!entry.enqueuedAny) {
+          this.recordSkippedSegment(reply, segIndex);
+        }
+        continue;
+      }
+
       this.pending.delete(segIndex);
       this.nextToEnqueue += 1;
 
       if (entry.status === "ready") {
-        this.pushBufferToQueue(reply, segIndex, entry.buffer);
+        this.pushBufferToQueue(reply, segIndex, entry.buffer, true);
       } else if (entry.status === "skipped") {
-        if (this.playingQueue.length > 0) {
-          this.playingQueue[this.playingQueue.length - 1].trailingSkipped.push({
-            reply,
-            segment: segIndex,
-          });
-        } else {
-          this.onSegmentSkipped?.(reply, segIndex);
-        }
+        this.recordSkippedSegment(reply, segIndex);
       }
     }
   }
 
-  private pushBufferToQueue(reply: number, segment: number, buffer: AudioBuffer): void {
+  private recordSkippedSegment(reply: number, segIndex: number): void {
+    if (this.playingQueue.length > 0) {
+      this.playingQueue[this.playingQueue.length - 1].trailingSkipped.push({
+        reply,
+        segment: segIndex,
+      });
+    } else {
+      this.onSegmentSkipped?.(reply, segIndex);
+    }
+  }
+
+  private pushBufferToQueue(
+    reply: number,
+    segment: number,
+    buffer: AudioBuffer,
+    announceOnPlay: boolean,
+  ): void {
     if (this.disposed || !this.context || !this.queueSource) return;
 
     if (this.context.state === "suspended") {
@@ -400,14 +589,22 @@ export class OrderedTtsPlayer {
 
     const bufferId = this.queueSource.enqueueBuffer(buffer);
     const wasIdle = this.playingQueue.length === 0;
-    this.playingQueue.push({ bufferId, reply, segment, trailingSkipped: [] });
+    this.playingQueue.push({
+      bufferId,
+      reply,
+      segment,
+      announceOnPlay,
+      trailingSkipped: [],
+    });
 
     if (wasIdle) {
       if (!this.botSpeaking) {
         this.botSpeaking = true;
         this.onBotStartedSpeaking();
       }
-      this.onSegmentPlaying(reply, segment);
+      if (announceOnPlay) {
+        this.onSegmentPlaying(reply, segment);
+      }
     }
   }
 
@@ -433,7 +630,9 @@ export class OrderedTtsPlayer {
     if (this.playingQueue.length > 0) {
       if (wasHead) {
         const next = this.playingQueue[0];
-        this.onSegmentPlaying(next.reply, next.segment);
+        if (next.announceOnPlay) {
+          this.onSegmentPlaying(next.reply, next.segment);
+        }
       }
     } else if (this.botSpeaking) {
       this.botSpeaking = false;
