@@ -6,3 +6,4 @@ expo-env.d.ts
 # @end expo-cli
 
 src/generated/webShellHtml.ts
+web-shell/.dev-packs/

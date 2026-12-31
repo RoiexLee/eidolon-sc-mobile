@@ -1,0 +1,479 @@
+// React Native (`expo-file-system` + `expo-sqlite` + `fflate`) local asset pack & story corpus store.
+//
+// Persists imported Spine stand packs, VA-283 bar & letter audio packs, and read-only
+// `stories.sqlite` under `Paths.document/eidolon-packs/` with zero extra native dependencies
+// and full SideStore compatibility.
+
+import { Directory, File, Paths } from "expo-file-system";
+import { openDatabaseSync, type SQLiteBindValue } from "expo-sqlite";
+import { unzipSync } from "fflate";
+
+import type { SqlDatabase, SqlParam, SqlRunResult } from "@mobile/engine/db/types";
+import {
+  classifyPackFile,
+  createEmptyLocalPacksStatus,
+  DEFAULT_LOCAL_PACK_CHUNK_BYTES,
+  isSqliteHeader,
+  isZipHeader,
+  LocalPackError,
+  MAX_PACK_ZIP_ENTRIES,
+  mimeTypeForPackPath,
+  normalizePackRelPath,
+  summarizeAssetFiles,
+  unwrapBucketRelPath,
+  type LocalPackFileResult,
+  type LocalPackImportResult,
+  type LocalPackKind,
+  type LocalPackProvider,
+  type LocalPacksStatus,
+  type LocalPackUploadStart,
+} from "@mobile/engine/localPacks/packTypes";
+import { listBundledCharacters } from "@mobile/engine/prompt/catalog";
+import { inspectStoryDatabase } from "@mobile/engine/stories/storyCorpus";
+
+const PACKS_DIR_NAME = "eidolon-packs";
+const ASSETS_DIR_NAME = "assets";
+const STORIES_DIR_NAME = "stories";
+const STAGING_DIR_NAME = "staging";
+const STORIES_DB_NAME = "stories.sqlite";
+const META_FILE_NAME = "meta.json";
+
+function toBindParams(params?: readonly SqlParam[]): SQLiteBindValue[] {
+  if (!params || params.length === 0) return [];
+  return params.map((value) => (typeof value === "bigint" ? Number(value) : value));
+}
+
+function openExpoSqliteAt(filename: string, directoryUri: string): SqlDatabase {
+  // Strip `file://` URI scheme if present so expo-sqlite receives a filesystem directory path.
+  const dirPath = directoryUri.startsWith("file://")
+    ? decodeURIComponent(directoryUri.slice("file://".length))
+    : directoryUri;
+  const db = openDatabaseSync(filename, { useNewConnection: true }, dirPath);
+  return {
+    exec(sql: string): void {
+      db.execSync(sql);
+    },
+    run(sql: string, params?: readonly SqlParam[]): SqlRunResult {
+      const res = db.runSync(sql, toBindParams(params));
+      return { changes: res.changes, lastInsertRowid: res.lastInsertRowId };
+    },
+    get<T extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      params?: readonly SqlParam[],
+    ): T | null {
+      return db.getFirstSync<T>(sql, toBindParams(params)) ?? null;
+    },
+    all<T extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      params?: readonly SqlParam[],
+    ): T[] {
+      return db.getAllSync<T>(sql, toBindParams(params));
+    },
+    transaction<T>(fn: () => T): T {
+      let result!: T;
+      db.withTransactionSync(() => {
+        result = fn();
+      });
+      return result;
+    },
+    close(): void {
+      db.closeSync();
+    },
+  };
+}
+
+function buildIdolIdToCharIdMap(): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const c of listBundledCharacters()) {
+    if (c.idol_id !== null) {
+      map.set(c.idol_id, c.id);
+    }
+  }
+  return map;
+}
+
+export interface NativeLocalPackStore extends LocalPackProvider {
+  getStoryDatabase(): SqlDatabase | null;
+  close(): void;
+}
+
+function safeDeleteFile(file: File): void {
+  try {
+    if (file.exists) file.delete();
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
+function safeDeleteDir(dir: Directory): void {
+  try {
+    if (dir.exists) dir.delete();
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
+function ensureDir(dir: Directory): void {
+  if (!dir.exists) {
+    dir.create({ intermediates: true, idempotent: true });
+  }
+}
+
+function walkDirectory(
+  dir: Directory,
+  prefix: string,
+  out: Array<{ relPath: string; bytes: number }>,
+): void {
+  if (!dir.exists) return;
+  for (const entry of dir.list()) {
+    if (entry instanceof Directory) {
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      walkDirectory(entry, nextPrefix, out);
+    } else if (entry instanceof File) {
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      out.push({ relPath, bytes: entry.size ?? 0 });
+    }
+  }
+}
+
+export function createNativeLocalPackStore(): NativeLocalPackStore {
+  const rootDir = new Directory(Paths.document, PACKS_DIR_NAME);
+  const assetsDir = new Directory(rootDir, ASSETS_DIR_NAME);
+  const storiesDir = new Directory(rootDir, STORIES_DIR_NAME);
+  const stagingDir = new Directory(rootDir, STAGING_DIR_NAME);
+  const storiesDbFile = new File(storiesDir, STORIES_DB_NAME);
+  const metaFile = new File(rootDir, META_FILE_NAME);
+
+  ensureDir(rootDir);
+  ensureDir(assetsDir);
+  ensureDir(storiesDir);
+  ensureDir(stagingDir);
+
+  let storyDb: SqlDatabase | null = null;
+  let cachedStatus: LocalPacksStatus = createEmptyLocalPacksStatus();
+  let uploadSeq = 0;
+
+  const activeUploads = new Map<
+    string,
+    { file: File; filename: string; kind?: LocalPackKind }
+  >();
+
+  const closeStoryDb = () => {
+    if (storyDb) {
+      try {
+        storyDb.close();
+      } catch {
+        // Ignore close errors.
+      }
+      storyDb = null;
+    }
+  };
+
+  const readTimestamps = (): Partial<Record<LocalPackKind, string>> => {
+    if (!metaFile.exists) return {};
+    try {
+      const parsed = JSON.parse(metaFile.textSync()) as Partial<Record<LocalPackKind, string>>;
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const saveTimestamps = (updates: Partial<Record<LocalPackKind, string | null>>) => {
+    const current = readTimestamps();
+    for (const [k, v] of Object.entries(updates)) {
+      if (v === null) {
+        delete current[k as LocalPackKind];
+      } else if (typeof v === "string") {
+        current[k as LocalPackKind] = v;
+      }
+    }
+    metaFile.create({ intermediates: true, overwrite: true });
+    metaFile.writeSync(JSON.stringify(current, null, 2));
+  };
+
+  const ensureStoryDbOpen = (): SqlDatabase | null => {
+    if (storyDb) return storyDb;
+    if (!storiesDbFile.exists) return null;
+    try {
+      storyDb = openExpoSqliteAt(STORIES_DB_NAME, storiesDir.uri);
+      return storyDb;
+    } catch {
+      closeStoryDb();
+      return null;
+    }
+  };
+
+  const refreshStatus = (): LocalPacksStatus => {
+    const timestamps = readTimestamps();
+    const empty = createEmptyLocalPacksStatus();
+    const files: Array<{ relPath: string; bytes: number }> = [];
+    walkDirectory(assetsDir, "", files);
+    const { stand, audio } = summarizeAssetFiles(
+      files,
+      new Date().toISOString(),
+      buildIdolIdToCharIdMap(),
+    );
+    if (stand) {
+      empty.stand = { ...stand, updatedAt: timestamps.stand ?? stand.updatedAt };
+    }
+    if (audio) {
+      empty.audio = { ...audio, updatedAt: timestamps.audio ?? audio.updatedAt };
+    }
+
+    if (storiesDbFile.exists) {
+      const db = ensureStoryDbOpen();
+      if (db) {
+        const inspected = inspectStoryDatabase(db);
+        if (inspected.valid) {
+          empty.stories = {
+            installed: true,
+            episodeCount: inspected.episodeCount,
+            characterCount: inspected.characterCount,
+            totalBytes: storiesDbFile.size ?? 0,
+            hasVectors: inspected.hasVectors,
+            vectorModel: inspected.vectorModel,
+            updatedAt: timestamps.stories ?? new Date().toISOString(),
+          };
+        }
+      }
+    }
+
+    cachedStatus = empty;
+    return cachedStatus;
+  };
+
+  const installFromStagedFile = async (
+    stagedFile: File,
+    filename: string,
+    hintKind?: LocalPackKind,
+  ): Promise<LocalPackImportResult> => {
+    if (!stagedFile.exists) {
+      throw new LocalPackError("未找到待安装的素材文件", 400);
+    }
+    const raw = await stagedFile.bytes();
+    if (raw.byteLength === 0) {
+      throw new LocalPackError("导入的文件为空", 400);
+    }
+
+    const lowerName = filename.toLowerCase();
+    const looksSqlite =
+      hintKind === "stories" ||
+      lowerName.endsWith(".sqlite") ||
+      lowerName.endsWith(".db") ||
+      isSqliteHeader(raw);
+
+    if (looksSqlite && isSqliteHeader(raw)) {
+      const stagedName = stagedFile.uri.split("/").pop() || "staged.sqlite";
+      let probe: SqlDatabase | null = null;
+      try {
+        probe = openExpoSqliteAt(stagedName, stagingDir.uri);
+        const inspected = inspectStoryDatabase(probe);
+        if (!inspected.valid) {
+          throw new LocalPackError(inspected.reason || "不是有效的 Eidolon 剧情库文件", 422);
+        }
+      } finally {
+        try {
+          probe?.close();
+        } catch {
+          // Ignore close error.
+        }
+      }
+
+      closeStoryDb();
+      ensureDir(storiesDir);
+      safeDeleteFile(storiesDbFile);
+      safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-wal`));
+      safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-shm`));
+      await stagedFile.move(storiesDbFile, { overwrite: true });
+      saveTimestamps({ stories: new Date().toISOString() });
+      const status = refreshStatus();
+      return { kind: "stories", installedKinds: ["stories"], status };
+    }
+
+    if (!isZipHeader(raw)) {
+      throw new LocalPackError("请导入 .zip 素材包（立绘/音频）或 .sqlite 剧情库文件", 422);
+    }
+
+    let entries: Record<string, Uint8Array>;
+    try {
+      entries = unzipSync(raw);
+    } catch {
+      throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+    }
+
+    const names = Object.keys(entries);
+    if (names.length > MAX_PACK_ZIP_ENTRIES) {
+      throw new LocalPackError(`素材包内文件数量过多（超过 ${MAX_PACK_ZIP_ENTRIES} 个）`, 413);
+    }
+
+    const extractedKinds = new Set<"stand" | "audio">();
+    const validEntries: Array<{ rel: string; kind: "stand" | "audio"; data: Uint8Array }> = [];
+
+    for (const rawName of names) {
+      if (rawName.endsWith("/")) continue;
+      const rel = unwrapBucketRelPath(rawName);
+      if (!rel || rel === "pack-manifest.json") continue;
+      const kind = classifyPackFile(rel);
+      if (!kind) continue;
+      if (hintKind && hintKind !== "stories" && kind !== hintKind) continue;
+      validEntries.push({ rel, kind, data: entries[rawName] });
+      extractedKinds.add(kind);
+    }
+
+    if (validEntries.length === 0) {
+      throw new LocalPackError(
+        "素材包里没有找到可识别的立绘（outfits/、spine/）或音频（bar/、letters/）文件",
+        422,
+      );
+    }
+
+    for (const item of validEntries) {
+      const segments = item.rel.split("/");
+      const targetFile = new File(assetsDir, ...segments);
+      targetFile.create({ intermediates: true, overwrite: true });
+      targetFile.writeSync(item.data);
+    }
+
+    const ts = new Date().toISOString();
+    const tsUpdates: Partial<Record<LocalPackKind, string>> = {};
+    for (const k of extractedKinds) {
+      tsUpdates[k] = ts;
+    }
+    saveTimestamps(tsUpdates);
+    const status = refreshStatus();
+    const installedKinds = Array.from(extractedKinds) as LocalPackKind[];
+    return {
+      kind: installedKinds[0],
+      installedKinds,
+      status,
+    };
+  };
+
+  refreshStatus();
+
+  return {
+    getStatus(): LocalPacksStatus {
+      return cachedStatus;
+    },
+
+    getStoryDatabase(): SqlDatabase | null {
+      return ensureStoryDbOpen();
+    },
+
+    hasFile(rawRelPath: string): boolean {
+      const rel = normalizePackRelPath(rawRelPath);
+      if (!rel || !classifyPackFile(rel)) return false;
+      const target = new File(assetsDir, ...rel.split("/"));
+      return target.exists;
+    },
+
+    async readFile(rawRelPath: string): Promise<LocalPackFileResult | null> {
+      const rel = normalizePackRelPath(rawRelPath);
+      if (!rel || !classifyPackFile(rel)) return null;
+      const target = new File(assetsDir, ...rel.split("/"));
+      if (!target.exists) return null;
+      const bytes = await target.bytes();
+      return {
+        bytes,
+        contentType: mimeTypeForPackPath(rel),
+      };
+    },
+
+    async startUpload(params): Promise<LocalPackUploadStart> {
+      uploadSeq += 1;
+      const uploadId = `upl_${Date.now().toString(36)}_${uploadSeq}`;
+      ensureDir(stagingDir);
+      const file = new File(stagingDir, `${uploadId}.part`);
+      file.create({ intermediates: true, overwrite: true });
+      activeUploads.set(uploadId, {
+        file,
+        filename: params.filename || "pack.zip",
+        kind: params.kind,
+      });
+      return { uploadId, chunkSize: DEFAULT_LOCAL_PACK_CHUNK_BYTES };
+    },
+
+    async appendUploadChunk(uploadId, chunk): Promise<void> {
+      const session = activeUploads.get(uploadId);
+      if (!session) {
+        throw new LocalPackError("上传会话不存在或已过期", 404);
+      }
+      await session.file.write(chunk, { append: true });
+    },
+
+    async commitUpload(uploadId): Promise<LocalPackImportResult> {
+      const session = activeUploads.get(uploadId);
+      if (!session) {
+        throw new LocalPackError("上传会话不存在或已过期", 404);
+      }
+      activeUploads.delete(uploadId);
+      try {
+        return await installFromStagedFile(session.file, session.filename, session.kind);
+      } finally {
+        safeDeleteFile(session.file);
+      }
+    },
+
+    async abortUpload(uploadId): Promise<void> {
+      const session = activeUploads.get(uploadId);
+      if (!session) return;
+      activeUploads.delete(uploadId);
+      safeDeleteFile(session.file);
+    },
+
+    async importFromUrl(rawUrl, kind): Promise<LocalPackImportResult> {
+      ensureDir(stagingDir);
+      uploadSeq += 1;
+      const target = new File(stagingDir, `dl_${Date.now().toString(36)}_${uploadSeq}.part`);
+      let filename = "pack.zip";
+      try {
+        const parsed = new URL(rawUrl);
+        filename = parsed.pathname.split("/").pop() || filename;
+      } catch {
+        // Keep default filename.
+      }
+      try {
+        const downloaded = await File.downloadFileAsync(rawUrl, target, { idempotent: true });
+        return await installFromStagedFile(downloaded, filename, kind);
+      } catch (err) {
+        if (err instanceof LocalPackError) throw err;
+        throw new LocalPackError(
+          err instanceof Error ? `下载素材包失败：${err.message}` : "下载素材包失败",
+          502,
+        );
+      } finally {
+        safeDeleteFile(target);
+      }
+    },
+
+    async removePack(kind): Promise<LocalPacksStatus> {
+      if (kind === "stories") {
+        closeStoryDb();
+        safeDeleteFile(storiesDbFile);
+        safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-wal`));
+        safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-shm`));
+        saveTimestamps({ stories: null });
+      } else if (kind === "stand") {
+        for (const sub of ["outfits", "spine", "thumbnails"]) {
+          safeDeleteDir(new Directory(assetsDir, sub));
+        }
+        saveTimestamps({ stand: null });
+      } else if (kind === "audio") {
+        for (const sub of ["bar", "letters"]) {
+          safeDeleteDir(new Directory(assetsDir, sub));
+        }
+        saveTimestamps({ audio: null });
+      }
+      return refreshStatus();
+    },
+
+    close(): void {
+      closeStoryDb();
+      for (const session of activeUploads.values()) {
+        safeDeleteFile(session.file);
+      }
+      activeUploads.clear();
+    },
+  };
+}

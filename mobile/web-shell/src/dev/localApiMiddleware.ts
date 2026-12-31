@@ -34,6 +34,7 @@ import {
   type LocalLlmSettings,
   type ReasoningEffort,
 } from "@mobile/engine/llm/types";
+import { createNodeLocalPackStore } from "@mobile/engine/localPacks/nodePackStore";
 import { failStaleGeneratingPhotos } from "@mobile/engine/photos/photos";
 import { getBundledCharacter, getPublicCatalog } from "@mobile/engine/prompt/catalog";
 import { LocalRouter } from "@mobile/engine/router/localRouter";
@@ -281,6 +282,7 @@ async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
 function createRuntime(dbPath: string): DevRuntime {
   const db = openNodeSqlite(dbPath);
   const store = new LocalStore(db);
+  const packStore = createNodeLocalPackStore(path.join(path.dirname(dbPath), ".dev-packs"));
   void failStaleGeneratingPhotos(store).catch(() => {});
   const statusTracker = createServiceStatusTracker();
   const envDefaults = readEnvDefaultSettings();
@@ -337,6 +339,7 @@ function createRuntime(dbPath: string): DevRuntime {
     store,
     getSettings,
     getEnhancementKeys,
+    getStoryDatabase: () => packStore.getStoryDatabase(),
     statusTracker,
     enableMemoryExtraction: true,
     registerAbort,
@@ -359,6 +362,7 @@ function createRuntime(dbPath: string): DevRuntime {
     getOwnKeys,
     getAssetSourceUrl,
     setAssetSourceUrl,
+    localPackProvider: packStore,
     registerAbort,
     webSocketImpl: NodeWebSocketAdapter as unknown as typeof WebSocket,
   });
@@ -382,6 +386,7 @@ function createRuntime(dbPath: string): DevRuntime {
       activeAborts.clear();
       await Promise.allSettled([sttProxy.close(), ttsProxy.close()]);
       await engine.waitForPendingBackground().catch(() => {});
+      packStore.close();
       await store.close().catch(() => {});
     },
   };

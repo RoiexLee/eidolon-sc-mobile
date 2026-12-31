@@ -41,6 +41,12 @@ import {
   readLocalAssetSourceUrl,
 } from "./bridge/localAssetSource";
 import {
+  fetchLocalPacksStatus,
+  getCachedLocalPacksStatus,
+  LOCAL_PACK_FILES_PREFIX,
+  subscribeLocalPacksStatus,
+} from "./bridge/localPacksClient";
+import {
   hasLocalEnhancementKeys,
   pushEnhancementKeysToBackend,
   readLocalEnhancementKeys,
@@ -56,6 +62,7 @@ import { ExternalAssetSourceSection } from "./components/ExternalAssetSourceSect
 import { LocalEnhancementKeysSection } from "./components/LocalEnhancementKeysSection";
 import { RuntimeModeSection } from "./components/RuntimeModeSection";
 import {
+  navigateTo,
   NotFoundError,
   RouterProvider,
   usePathname,
@@ -197,10 +204,25 @@ function SettingsRouteContent({ category }: { category: SettingsCategory }) {
   return <SettingsCategoryPage category={category} />;
 }
 
+function useLocalBarAudioInstalled(): boolean {
+  const [installed, setInstalled] = useState(
+    () => getCachedLocalPacksStatus().audio.barTrackCount > 0 || getCachedLocalPacksStatus().audio.barSfxCount > 0,
+  );
+  useEffect(() => {
+    const off = subscribeLocalPacksStatus((status) => {
+      setInstalled(status.audio.barTrackCount > 0 || status.audio.barSfxCount > 0);
+    });
+    void fetchLocalPacksStatus();
+    return off;
+  }, []);
+  return installed;
+}
+
 function ShellRoutes() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const search = useMemo(() => toSearchObject(searchParams), [searchParams]);
+  const hasLocalBarAudio = useLocalBarAudioInstalled();
 
   if (pathname === "/conversations" || /^\/conversation\/[^/]+\/?$/.test(pathname)) {
     return (
@@ -231,9 +253,14 @@ function ShellRoutes() {
         return <CyclesSubpage who={calendarWho(search)} />;
       case "bar": {
         const assetSourceUrl = readLocalAssetSourceUrl();
+        const audioBase = hasLocalBarAudio
+          ? `${LOCAL_PACK_FILES_PREFIX}/bar`
+          : assetSourceUrl
+            ? `${assetSourceUrl}/bar`
+            : null;
         return (
           <NotFoundBoundary resetKey={pathname}>
-            <BarSubpage audioBase={assetSourceUrl ? `${assetSourceUrl}/bar` : null} />
+            <BarSubpage audioBase={audioBase} />
           </NotFoundBoundary>
         );
       }
@@ -282,12 +309,23 @@ function AppRoutes() {
 
 export function App() {
   useEffect(() => {
+    const offNavigate = onNativeMessageType("native.navigate", (msg) => {
+      if (typeof msg.path === "string" && msg.path.startsWith("/")) {
+        navigateTo(msg.path);
+      }
+    });
+
     syncAllStoredOwnKeys();
+    void fetchLocalPacksStatus();
 
     const storedEnhancement = readLocalEnhancementKeys();
     const hasEnhancement = hasLocalEnhancementKeys(storedEnhancement);
     const storedAssetSource = readLocalAssetSourceUrl();
-    if (!hasEnhancement && !storedAssetSource) return;
+    if (!hasEnhancement && !storedAssetSource) {
+      return () => {
+        offNavigate();
+      };
+    }
 
     let active = true;
     const syncLocalConfig = async () => {
@@ -309,6 +347,7 @@ export function App() {
     void syncLocalConfig();
     return () => {
       active = false;
+      offNavigate();
     };
   }, []);
 

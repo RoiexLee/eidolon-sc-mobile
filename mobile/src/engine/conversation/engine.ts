@@ -26,6 +26,7 @@ import {
 } from "@mobile/engine/conversation/replyFormat";
 import { generateConversationTitle, TITLED_AT } from "@mobile/engine/conversation/titles";
 import type { LocalStore, PromptTimelineEntry } from "@mobile/engine/db/store";
+import type { SqlDatabase } from "@mobile/engine/db/types";
 import {
   applyJudgedAffinityTurn,
   buildAffinityPromptLines,
@@ -100,6 +101,11 @@ import {
 } from "@mobile/engine/prompt/weather";
 import { formatCharacterScheduleForPrompt } from "@mobile/engine/schedule/schedule";
 import type { ServiceStatusTracker } from "@mobile/engine/serviceStatus";
+import {
+  hasStoriesForCharacter,
+  RECALL_STORY_TOOL,
+  recallStoryForCharacter,
+} from "@mobile/engine/stories/storyCorpus";
 
 export const MAX_INPUT_LENGTH = 2000;
 const WEATHER_TIMEOUT_MS = 2500;
@@ -140,6 +146,7 @@ const SCHEDULE_NO_JOBS = "这两周没有安排。";
 const TOOL_NAME_TO_LOOK: Readonly<Record<string, Look>> = {
   [LOOK_UP_WEATHER_TOOL.name]: "weather",
   [LOOK_UP_SCHEDULE_TOOL.name]: "schedule",
+  [RECALL_STORY_TOOL.name]: "story",
 };
 
 export type EngineTurnDoneEvent = Extract<TurnEvent, { type: "done" }> & {
@@ -155,6 +162,8 @@ export interface LocalConversationEngineOptions {
   store: LocalStore;
   getSettings: () => LocalLlmSettings | null;
   getEnhancementKeys?: () => LocalEnhancementKeys | null;
+  /** Optional provider returning a read-only local `stories.sqlite` handle when imported. */
+  getStoryDatabase?: () => SqlDatabase | null;
   statusTracker?: ServiceStatusTracker;
   /** Enables background memory extraction after turns (defaults to true when enhancementKeys or statusTracker is wired). */
   enableMemoryExtraction?: boolean;
@@ -472,6 +481,7 @@ export class LocalConversationEngine {
   private readonly store: LocalStore;
   private readonly getSettings: () => LocalLlmSettings | null;
   private readonly getEnhancementKeys?: () => LocalEnhancementKeys | null;
+  private readonly getStoryDatabase?: () => SqlDatabase | null;
   private readonly statusTracker?: ServiceStatusTracker;
   private readonly enableMemoryExtraction: boolean;
   private readonly registerAbort?: (controller: AbortController) => () => void;
@@ -485,6 +495,7 @@ export class LocalConversationEngine {
     this.store = opts.store;
     this.getSettings = opts.getSettings;
     this.getEnhancementKeys = opts.getEnhancementKeys;
+    this.getStoryDatabase = opts.getStoryDatabase;
     this.statusTracker = opts.statusTracker;
     this.enableMemoryExtraction =
       opts.enableMemoryExtraction ?? Boolean(opts.getEnhancementKeys || opts.statusTracker);
@@ -630,9 +641,14 @@ export class LocalConversationEngine {
             opts?.signal,
           );
 
+    const storyDb = this.getStoryDatabase ? this.getStoryDatabase() : null;
+    const hasCharacterStories = Boolean(
+      storyDb && hasStoriesForCharacter(storyDb, character.id),
+    );
     const hasUsableEmbeddingAndRerank =
       hasUsableEmbeddingConfig(enhancementKeys?.embedding) &&
       hasUsableRerankConfig(enhancementKeys?.rerank, enhancementKeys?.embedding?.apiKey);
+    const includeJudgeRetrieval = hasUsableEmbeddingAndRerank || hasCharacterStories;
 
     // Kick off optional Judge assessment concurrently (batched: affinity + retrieval + photo).
     const judgeConfig = enhancementKeys?.judge;
@@ -652,7 +668,7 @@ export class LocalConversationEngine {
             const questions = buildTurnJudgeQuestions({
               includeAffinity: true,
               herDays,
-              includeRetrieval: hasUsableEmbeddingAndRerank,
+              includeRetrieval: includeJudgeRetrieval,
             });
             if (imageAvailable) {
               Object.assign(questions, PHOTO_JUDGE_QUESTIONS);
@@ -671,7 +687,7 @@ export class LocalConversationEngine {
             } catch {
               affinityJudgement = null;
             }
-            if (hasUsableEmbeddingAndRerank) {
+            if (includeJudgeRetrieval) {
               try {
                 retrievalDecision = interpretRetrievalDecision(answers, thresholds);
               } catch {
@@ -712,6 +728,29 @@ export class LocalConversationEngine {
     }
 
     const { affinityJudgement, retrievalDecision, photoAsked } = judgeOutcome;
+
+    let preRecalledStoryBlock: string | null = null;
+    if (storyDb && hasCharacterStories && retrievalDecision === "recall") {
+      yield { type: "looking-up", what: ["story"] };
+      try {
+        preRecalledStoryBlock = await recallStoryForCharacter({
+          db: storyDb,
+          characterId: character.id,
+          query: trimmed,
+          asked: trimmed,
+          embeddingConfig: enhancementKeys?.embedding,
+          rerankConfig: enhancementKeys?.rerank,
+          fetchImpl: effectiveFetch,
+          signal: opts?.signal,
+          statusTracker: effectiveStatusTracker,
+        });
+      } catch {
+        preRecalledStoryBlock = null;
+      }
+      if (opts?.signal?.aborted) {
+        return;
+      }
+    }
 
     // Strict upstream memory retrieval: returns [] with zero requests unless BOTH Embedding & Rerank
     // are configured, and strictly fails closed ([]) if Rerank fails or Judge returned "nothing".
@@ -816,6 +855,9 @@ export class LocalConversationEngine {
         photoPromptLines,
       });
       const extraDynamic: string[] = [];
+      if (preRecalledStoryBlock) {
+        extraDynamic.push(preRecalledStoryBlock);
+      }
       if (params.withToolHint) {
         extraDynamic.push(LOOK_UP_BOTH_HINT);
       }
@@ -915,6 +957,11 @@ export class LocalConversationEngine {
       return null;
     };
 
+    const activeTools: readonly LlmToolDefinition[] =
+      storyDb && hasCharacterStories && !preRecalledStoryBlock
+        ? [...ON_DEMAND_TOOLS, RECALL_STORY_TOOL]
+        : ON_DEMAND_TOOLS;
+
     const executeToolCall = async (call: LlmToolCall): Promise<string> => {
       if (call.name === LOOK_UP_WEATHER_TOOL.name) {
         const [tw, pw] = await Promise.all([
@@ -939,6 +986,24 @@ export class LocalConversationEngine {
           formatCharacterScheduleForPrompt(this.store, character.id, resolvedTimeZone, nowDate) ??
           SCHEDULE_NO_JOBS
         );
+      }
+      if (call.name === RECALL_STORY_TOOL.name) {
+        if (!storyDb || !hasCharacterStories) {
+          return "当前尚未导入原作剧情库。不要编造经过，可以坦率地说细节记不太清了。";
+        }
+        const rawQuery =
+          typeof call.arguments?.query === "string" ? call.arguments.query.trim() : trimmed;
+        return recallStoryForCharacter({
+          db: storyDb,
+          characterId: character.id,
+          query: rawQuery || trimmed,
+          asked: rawQuery || trimmed,
+          embeddingConfig: enhancementKeys?.embedding,
+          rerankConfig: enhancementKeys?.rerank,
+          fetchImpl: effectiveFetch,
+          signal: opts?.signal,
+          statusTracker: effectiveStatusTracker,
+        });
       }
       return `没有 ${call.name} 这个工具。`;
     };
@@ -998,7 +1063,7 @@ export class LocalConversationEngine {
           try {
             for await (const event of streamLlmChat(chatConfig, {
               messages: loopMessages,
-              tools: ON_DEMAND_TOOLS,
+              tools: activeTools,
               ...(forbidCalls ? { toolChoice: "none" as const } : {}),
               signal: opts?.signal,
               fetchImpl: effectiveFetch,

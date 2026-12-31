@@ -162,6 +162,14 @@ import {
   type ReasoningEffort,
 } from "@mobile/engine/llm/types";
 import {
+  createEmptyLocalPacksStatus,
+  LOCAL_PACK_FILES_PREFIX,
+  LocalPackError,
+  MAX_LOCAL_PACK_CHUNK_BYTES,
+  type LocalPackKind,
+  type LocalPackProvider,
+} from "@mobile/engine/localPacks/packTypes";
+import {
   addMomentComment,
   deleteMomentComment,
   getMomentImage,
@@ -266,6 +274,10 @@ export interface LocalRouterOptions {
   getOwnKeys?: () => LocalOwnKeys | null;
   getAssetSourceUrl?: () => string | null;
   setAssetSourceUrl?: (url: string | null) => Promise<void> | void;
+  /** Optional local offline packs store (Spine stands, bar/letter audio, story corpus). */
+  localPackProvider?: LocalPackProvider;
+  /** Optional callback triggered when notification-related switches change or account is deleted. */
+  onNotificationPrefsChanged?: () => void;
   registerAbort?: (controller: AbortController) => () => void;
   fetchImpl?: typeof fetch;
   webSocketImpl?: typeof WebSocket;
@@ -347,6 +359,37 @@ function jsonResponse(status: number, body: unknown): LocalTransportResponse {
     },
     async arrayBuffer() {
       return encodeUtf8(serialized);
+    },
+  };
+}
+
+function packFileResponse(
+  bytes: Uint8Array,
+  contentType: string,
+): LocalTransportResponse {
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  const headers = new Headers({
+    "content-type": contentType,
+    "cache-control": "public, max-age=3600",
+  });
+  const isText =
+    contentType.toLowerCase().includes("application/json") ||
+    contentType.toLowerCase().startsWith("text/");
+  return {
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    headers,
+    async json() {
+      if (!isText) throw new Error("Cannot parse binary pack file as JSON");
+      return JSON.parse(new TextDecoder().decode(bytes));
+    },
+    async text() {
+      return isText ? new TextDecoder().decode(bytes) : "";
+    },
+    async arrayBuffer() {
+      return copy.slice(0);
     },
   };
 }
@@ -1257,6 +1300,8 @@ export class LocalRouter {
   private readonly getOwnKeys?: () => LocalOwnKeys | null;
   private readonly getAssetSourceUrl?: () => string | null;
   private readonly setAssetSourceUrl?: (url: string | null) => Promise<void> | void;
+  private readonly localPackProvider?: LocalPackProvider;
+  private readonly onNotificationPrefsChanged?: () => void;
   private readonly registerAbort?: (controller: AbortController) => () => void;
   private readonly fetchImpl?: typeof fetch;
   private readonly webSocketImpl?: typeof WebSocket;
@@ -1277,6 +1322,8 @@ export class LocalRouter {
     this.getOwnKeys = opts.getOwnKeys;
     this.getAssetSourceUrl = opts.getAssetSourceUrl;
     this.setAssetSourceUrl = opts.setAssetSourceUrl;
+    this.localPackProvider = opts.localPackProvider;
+    this.onNotificationPrefsChanged = opts.onNotificationPrefsChanged;
     this.registerAbort = opts.registerAbort;
     this.fetchImpl = opts.fetchImpl;
     this.webSocketImpl = opts.webSocketImpl;
@@ -1380,6 +1427,7 @@ export class LocalRouter {
         return jsonResponse(422, { detail: "请指定搭话开关状态" });
       }
       await setReachOutsEnabled(this.store, body.on);
+      this.onNotificationPrefsChanged?.();
       return noContentResponse();
     }
 
@@ -1398,6 +1446,7 @@ export class LocalRouter {
         return jsonResponse(422, { detail: "请指定朋友圈开关状态" });
       }
       await setMomentsEnabled(this.store, body.on);
+      this.onNotificationPrefsChanged?.();
       return noContentResponse();
     }
 
@@ -1407,6 +1456,7 @@ export class LocalRouter {
         return jsonResponse(422, { detail: "需要确认才能删除全部数据" });
       }
       await this.store.resetAllUserData();
+      this.onNotificationPrefsChanged?.();
       return noContentResponse();
     }
 
@@ -1574,6 +1624,64 @@ export class LocalRouter {
       return this.handleSetAssetSourceUrl(init);
     }
 
+    // 1b. Standalone local offline asset packs & story corpus management
+    if (pathname === "/api/local/packs" && method === "GET") {
+      return jsonResponse(
+        200,
+        this.localPackProvider
+          ? this.localPackProvider.getStatus()
+          : createEmptyLocalPacksStatus(),
+      );
+    }
+
+    if (pathname === "/api/local/packs/upload/start" && method === "POST") {
+      return this.handleLocalPackUploadStart(init);
+    }
+
+    const packUploadChunkMatch = /^\/api\/local\/packs\/upload\/([^/]+)\/chunk$/.exec(pathname);
+    if (packUploadChunkMatch && method === "PUT") {
+      return this.handleLocalPackUploadChunk(safeDecode(packUploadChunkMatch[1]), init);
+    }
+
+    const packUploadCommitMatch = /^\/api\/local\/packs\/upload\/([^/]+)\/commit$/.exec(pathname);
+    if (packUploadCommitMatch && method === "POST") {
+      return this.handleLocalPackUploadCommit(safeDecode(packUploadCommitMatch[1]));
+    }
+
+    const packUploadAbortMatch = /^\/api\/local\/packs\/upload\/([^/]+)$/.exec(pathname);
+    if (packUploadAbortMatch && method === "DELETE") {
+      if (!this.localPackProvider) {
+        return jsonResponse(503, { detail: "当前环境不支持本地素材包导入" });
+      }
+      await this.localPackProvider.abortUpload(safeDecode(packUploadAbortMatch[1]));
+      return noContentResponse();
+    }
+
+    if (pathname === "/api/local/packs/import-url" && method === "POST") {
+      return this.handleLocalPackImportUrl(init);
+    }
+
+    if (
+      pathname.startsWith(`${LOCAL_PACK_FILES_PREFIX}/`) &&
+      (method === "GET" || method === "HEAD")
+    ) {
+      return this.handleLocalPackFile(
+        pathname.slice(`${LOCAL_PACK_FILES_PREFIX}/`.length),
+        method === "HEAD",
+      );
+    }
+
+    const packKindDeleteMatch = /^\/api\/local\/packs\/(stand|audio|stories)$/.exec(pathname);
+    if (packKindDeleteMatch && method === "DELETE") {
+      if (!this.localPackProvider) {
+        return jsonResponse(503, { detail: "当前环境不支持本地素材包管理" });
+      }
+      const nextStatus = await this.localPackProvider.removePack(
+        packKindDeleteMatch[1] as LocalPackKind,
+      );
+      return jsonResponse(200, nextStatus);
+    }
+
     if (pathname === "/api/account/keys/llm/models" && method === "POST") {
       return this.handleLlmModels(init);
     }
@@ -1619,8 +1727,12 @@ export class LocalRouter {
     if (pathname === "/api/characters" && method === "GET") {
       const catalog = getPublicCatalog();
       const mapper = this.assetUrlMapper;
-      const standAssetsUrl = this.readAssetSourceUrl();
+      const externalStandUrl = this.readAssetSourceUrl();
       const characters = listBundledCharacters().map((char) => {
+        const hasLocalStand =
+          char.idol_id !== null &&
+          Boolean(this.localPackProvider?.hasFile(`outfits/${char.idol_id}.json`));
+        const standAssetsUrl = hasLocalStand ? LOCAL_PACK_FILES_PREFIX : externalStandUrl;
         const apiChar = toApiCharacter(char, catalog.world, standAssetsUrl);
         if (mapper === IDENTITY_ASSET_MAPPER) {
           return apiChar;
@@ -2120,9 +2232,14 @@ export class LocalRouter {
       if (!/^\d+$/.test(rawId)) {
         return jsonResponse(404, { detail: "信不存在" });
       }
+      const localAudioInstalled = Boolean(
+        this.localPackProvider && this.localPackProvider.getStatus().audio.letterMusicCount > 0,
+      );
       const detail = getLetterDetail(this.store, Number(rawId), {
         assetUrlMapper: this.assetUrlMapper,
-        assetSourceUrl: this.readAssetSourceUrl(),
+        assetSourceUrl: localAudioInstalled
+          ? LOCAL_PACK_FILES_PREFIX
+          : this.readAssetSourceUrl(),
         hasTts: Boolean(readSavedTtsKey(this.getOwnKeys)),
         voiceOverrides: this.getSettings()?.voiceOverrides,
       });
@@ -3266,6 +3383,157 @@ export class LocalRouter {
         code: "own_key",
       });
     }
+  }
+
+  private async handleLocalPackUploadStart(
+    init: RequestInit,
+  ): Promise<LocalTransportResponse> {
+    if (!this.localPackProvider) {
+      return jsonResponse(503, { detail: "当前环境不支持本地素材包导入" });
+    }
+    const body = parseBodyRecord(init.body);
+    if (!body) {
+      return jsonResponse(422, { detail: "请求体格式无效" });
+    }
+    const filename = typeof body.filename === "string" ? body.filename.trim() : "pack.zip";
+    const totalBytes = typeof body.total_bytes === "number" ? body.total_bytes : 0;
+    const rawKind = body.kind;
+    const kind: LocalPackKind | undefined =
+      rawKind === "stand" || rawKind === "audio" || rawKind === "stories"
+        ? rawKind
+        : undefined;
+    try {
+      const started = await this.localPackProvider.startUpload({
+        filename: filename || "pack.zip",
+        totalBytes,
+        kind,
+      });
+      return jsonResponse(200, {
+        upload_id: started.uploadId,
+        chunk_size: started.chunkSize,
+      });
+    } catch (err) {
+      if (err instanceof LocalPackError) {
+        return jsonResponse(err.status, { detail: err.message });
+      }
+      return jsonResponse(500, { detail: "无法初始化素材包上传" });
+    }
+  }
+
+  private async handleLocalPackUploadChunk(
+    uploadId: string,
+    init: RequestInit,
+  ): Promise<LocalTransportResponse> {
+    if (!this.localPackProvider) {
+      return jsonResponse(503, { detail: "当前环境不支持本地素材包导入" });
+    }
+    const bytes = await extractBinaryBody(init.body);
+    if (bytes.byteLength === 0) {
+      return jsonResponse(400, { detail: "分片内容为空" });
+    }
+    if (bytes.byteLength > MAX_LOCAL_PACK_CHUNK_BYTES) {
+      return jsonResponse(413, { detail: "单个上传分片过大" });
+    }
+    try {
+      await this.localPackProvider.appendUploadChunk(uploadId, bytes);
+      return noContentResponse();
+    } catch (err) {
+      if (err instanceof LocalPackError) {
+        return jsonResponse(err.status, { detail: err.message });
+      }
+      return jsonResponse(500, { detail: "写入素材包分片失败" });
+    }
+  }
+
+  private async handleLocalPackUploadCommit(
+    uploadId: string,
+  ): Promise<LocalTransportResponse> {
+    if (!this.localPackProvider) {
+      return jsonResponse(503, { detail: "当前环境不支持本地素材包导入" });
+    }
+    try {
+      const result = await this.localPackProvider.commitUpload(uploadId);
+      return jsonResponse(200, result);
+    } catch (err) {
+      if (err instanceof LocalPackError) {
+        return jsonResponse(err.status, { detail: err.message });
+      }
+      return jsonResponse(500, {
+        detail: err instanceof Error ? err.message : "安装素材包失败",
+      });
+    }
+  }
+
+  private async handleLocalPackImportUrl(
+    init: RequestInit,
+  ): Promise<LocalTransportResponse> {
+    if (!this.localPackProvider?.importFromUrl) {
+      return jsonResponse(503, { detail: "当前环境不支持通过链接下载导入素材包" });
+    }
+    const body = parseBodyRecord(init.body);
+    if (!body || typeof body.url !== "string" || !body.url.trim()) {
+      return jsonResponse(422, { detail: "请输入素材包直链地址" });
+    }
+    const checked = validateAssetSourceUrl(body.url.trim());
+    if (!checked.ok) {
+      return jsonResponse(422, { detail: checked.reason });
+    }
+    const rawKind = body.kind;
+    const kind: LocalPackKind | undefined =
+      rawKind === "stand" || rawKind === "audio" || rawKind === "stories"
+        ? rawKind
+        : undefined;
+    try {
+      const result = await this.localPackProvider.importFromUrl(checked.url, kind);
+      return jsonResponse(200, result);
+    } catch (err) {
+      if (err instanceof LocalPackError) {
+        return jsonResponse(err.status, { detail: err.message });
+      }
+      return jsonResponse(502, {
+        detail: err instanceof Error ? err.message : "下载并安装素材包失败",
+      });
+    }
+  }
+
+  private async handleLocalPackFile(
+    rawRelPath: string,
+    headOnly: boolean,
+  ): Promise<LocalTransportResponse> {
+    if (!this.localPackProvider) {
+      return jsonResponse(404, { detail: "未安装本地素材包" });
+    }
+    const decoded = rawRelPath
+      .split("/")
+      .map((seg) => safeDecode(seg))
+      .join("/");
+    const file = await this.localPackProvider.readFile(decoded);
+    if (!file) {
+      return jsonResponse(404, { detail: "素材文件不存在" });
+    }
+    if (headOnly) {
+      const headers = new Headers({
+        "content-type": file.contentType,
+        "content-length": String(file.bytes.byteLength),
+        "cache-control": "public, max-age=3600",
+      });
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers,
+        async json() {
+          return null;
+        },
+        async text() {
+          return "";
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      };
+    }
+    return packFileResponse(file.bytes, file.contentType);
   }
 
   private async handleSetAssetSourceUrl(

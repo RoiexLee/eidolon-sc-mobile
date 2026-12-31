@@ -73,11 +73,17 @@ function isSseEndpoint(path: string, method: string): boolean {
 
 function isBinaryEndpoint(path: string): boolean {
   const pathname = pathnameOf(path);
-  return (
+  if (
     pathname.endsWith("/read-aloud") ||
     pathname.endsWith("/image") ||
     pathname.includes("/data-package")
-  );
+  ) {
+    return true;
+  }
+  if (pathname.startsWith("/api/local/packs/files/")) {
+    return /\.(?:png|jpe?g|webp|gif|ogg|m4a|mp3|wav)$/i.test(pathname);
+  }
+  return false;
 }
 
 function headersToRecord(headers: Headers): Record<string, string> {

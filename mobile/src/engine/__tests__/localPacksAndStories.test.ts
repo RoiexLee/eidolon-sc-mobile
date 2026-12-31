@@ -1,0 +1,422 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { zipSync } from "fflate";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
+import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
+import { LocalStore } from "@mobile/engine/db/store";
+import { tokenizeForFts } from "@mobile/engine/enhancement/memory";
+import type { LocalLlmSettings } from "@mobile/engine/llm/types";
+import { createNodeLocalPackStore } from "@mobile/engine/localPacks/nodePackStore";
+import {
+  classifyPackFile,
+  LOCAL_PACK_FILES_PREFIX,
+  normalizePackRelPath,
+  unwrapBucketRelPath,
+} from "@mobile/engine/localPacks/packTypes";
+import { LocalRouter } from "@mobile/engine/router/localRouter";
+import {
+  inspectStoryDatabase,
+  RECALL_STORY_TOOL,
+  recallStoryForCharacter,
+} from "@mobile/engine/stories/storyCorpus";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createSampleStoriesSqlite(filePath: string): Uint8Array {
+  const db = openNodeSqlite(filePath);
+  try {
+    db.exec(`
+      CREATE TABLE episodes (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        imported_from TEXT NOT NULL DEFAULT 'csv',
+        imported_at TEXT NOT NULL
+      );
+      CREATE TABLE episode_cast (
+        episode_id TEXT NOT NULL,
+        character_id TEXT NOT NULL,
+        PRIMARY KEY (episode_id, character_id)
+      );
+      CREATE TABLE episode_lines (
+        episode_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        speaker TEXT NOT NULL,
+        ja TEXT NOT NULL,
+        zh TEXT NOT NULL,
+        PRIMARY KEY (episode_id, seq)
+      );
+      CREATE TABLE episode_passages (
+        episode_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        model TEXT NOT NULL,
+        embedding BLOB NOT NULL,
+        PRIMARY KEY (episode_id, seq)
+      );
+      CREATE VIRTUAL TABLE episode_passages_fts USING fts5(
+        tokens,
+        tokenize='unicode61 remove_diacritics 0',
+        content=''
+      );
+    `);
+
+    db.run(
+      `INSERT INTO episodes (id, category, source, title, imported_from, imported_at)
+       VALUES (?, ?, ?, ?, 'csv', '2026-01-01T00:00:00Z')`,
+      ["ep_mano_wing_1", "WING", "W.I.N.G. 篇", "迈向决赛的约定"],
+    );
+    db.run(
+      `INSERT INTO episodes (id, category, source, title, imported_from, imported_at)
+       VALUES (?, ?, ?, ?, 'csv', '2026-01-01T00:00:00Z')`,
+      ["ep_mano_wing_2", "WING", "W.I.N.G. 篇", "闪耀的舞台"],
+    );
+    db.run(`INSERT INTO episode_cast (episode_id, character_id) VALUES (?, ?)`, [
+      "ep_mano_wing_1",
+      "mano",
+    ]);
+    db.run(`INSERT INTO episode_cast (episode_id, character_id) VALUES (?, ?)`, [
+      "ep_mano_wing_2",
+      "mano",
+    ]);
+
+    db.run(
+      `INSERT INTO episode_lines (episode_id, seq, speaker, ja, zh) VALUES (?, ?, ?, ?, ?)`,
+      [
+        "ep_mano_wing_1",
+        0,
+        "真乃",
+        "プロデューサーさん、W.I.N.G. 決勝のステージ、一緒に頑張りましょう！",
+        "制作人，W.I.N.G. 决赛的舞台，我们一起加油吧！",
+      ],
+    );
+    db.run(
+      `INSERT INTO episode_lines (episode_id, seq, speaker, ja, zh) VALUES (?, ?, ?, ?, ?)`,
+      [
+        "ep_mano_wing_1",
+        1,
+        "真乃",
+        "鳩さんも応援してくれてる気がします……ふふっ",
+        "感觉小鸽子也在为我们加油呢……呵呵",
+      ],
+    );
+
+    const passage =
+      "W.I.N.G. 篇「迈向决赛的约定」\n真乃：プロデューサーさん、W.I.N.G. 決勝のステージ、一緒に頑張りましょう！（制作人，W.I.N.G. 决赛的舞台，我们一起加油吧！）";
+    const info = db.run(
+      `INSERT INTO episode_passages (episode_id, seq, text, model, embedding) VALUES (?, ?, ?, '', ?)`,
+      ["ep_mano_wing_1", 0, passage, new Uint8Array(0)],
+    );
+    db.run(`INSERT INTO episode_passages_fts (rowid, tokens) VALUES (?, ?)`, [
+      info.lastInsertRowid,
+      tokenizeForFts(passage),
+    ]);
+  } finally {
+    db.close();
+  }
+  return new Uint8Array(fs.readFileSync(filePath));
+}
+
+function makeSseResponse(chunks: string[]): Response {
+  return new Response(chunks.join(""), {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8" },
+  });
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("packTypes path security & bucket classification", () => {
+  it("rejects traversal, drive letters, and OS junk while unwrapping top-level folders", () => {
+    expect(normalizePackRelPath("../etc/passwd")).toBeNull();
+    expect(normalizePackRelPath("C:\\windows\\system.ini")).toBeNull();
+    expect(normalizePackRelPath("__MACOSX/outfits/1.json")).toBeNull();
+    expect(normalizePackRelPath("outfits/._1.json")).toBeNull();
+    expect(unwrapBucketRelPath("eidolon-stand-pack/outfits/1.json")).toBe("outfits/1.json");
+    expect(unwrapBucketRelPath("audio-pack/bar/music/01.m4a")).toBe("bar/music/01.m4a");
+    expect(classifyPackFile("outfits/1.json")).toBe("stand");
+    expect(classifyPackFile("bar/manifest.json")).toBe("audio");
+    expect(classifyPackFile("letters/music/close.m4a")).toBe("audio");
+    expect(classifyPackFile("random/other.txt")).toBeNull();
+  });
+});
+
+describe("LocalRouter local packs upload, serving, character stand priority & removal", () => {
+  it("imports stand, audio, and story packs via chunked upload and serves files cleanly", async () => {
+    const root = makeTempDir("eidolon-packs-");
+    const packStore = createNodeLocalPackStore(path.join(root, "packs"));
+    const db = openNodeSqlite(":memory:");
+    const store = new LocalStore(db);
+    const engine = new LocalConversationEngine({
+      store,
+      getSettings: () => null,
+      getStoryDatabase: () => packStore.getStoryDatabase(),
+    });
+    const router = new LocalRouter({
+      store,
+      engine,
+      getSettings: () => null,
+      localPackProvider: packStore,
+      getAssetSourceUrl: () => "https://cdn.example.com/bucket",
+    });
+
+    try {
+      // 1. Create a mini stand + audio zip with mano (idol_id = 1) + bar audio + letter music.
+      const encoder = new TextEncoder();
+      const zipBytes = zipSync({
+        "wrapped/outfits/1.json": encoder.encode(
+          JSON.stringify([{ id: "1040010010", name: "默认", url: "spine/idols/1040010010/" }]),
+        ),
+        "wrapped/spine/idols/1040010010/data.json": encoder.encode('{"skeleton":{}}'),
+        "wrapped/spine/idols/1040010010/data.png": new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+        "wrapped/bar/manifest.json": encoder.encode(
+          JSON.stringify({ tracks: [1], sfx: ["ice"] }),
+        ),
+        "wrapped/bar/music/01.m4a": new Uint8Array([0x00, 0x00, 0x00, 0x18]),
+        "wrapped/bar/sfx/ice.m4a": new Uint8Array([0x00, 0x00, 0x00, 0x18]),
+        "wrapped/letters/music/close.m4a": new Uint8Array([0x00, 0x00, 0x00, 0x18]),
+      });
+
+      const startRes = await router.handle("/api/local/packs/upload/start", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ filename: "bundle.zip", total_bytes: zipBytes.byteLength }),
+      });
+      expect(startRes.status).toBe(200);
+      const { upload_id: uploadId } = (await startRes.json()) as { upload_id: string };
+
+      const mid = Math.ceil(zipBytes.byteLength / 2);
+      const c1 = await router.handle(`/api/local/packs/upload/${uploadId}/chunk`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: zipBytes.subarray(0, mid),
+      });
+      expect(c1.status).toBe(204);
+      const c2 = await router.handle(`/api/local/packs/upload/${uploadId}/chunk`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: zipBytes.subarray(mid),
+      });
+      expect(c2.status).toBe(204);
+
+      const commitRes = await router.handle(`/api/local/packs/upload/${uploadId}/commit`, {
+        method: "POST",
+      });
+      expect(commitRes.status).toBe(200);
+      const committed = (await commitRes.json()) as {
+        installedKinds: string[];
+        status: {
+          stand: { installed: boolean; idolIds: number[]; outfitCount: number };
+          audio: { installed: boolean; barTrackCount: number; letterMusicCount: number; hasM4a: boolean };
+        };
+      };
+      expect(committed.installedKinds.sort()).toEqual(["audio", "stand"]);
+      expect(committed.status.stand.installed).toBe(true);
+      expect(committed.status.stand.idolIds).toEqual([1]);
+      expect(committed.status.stand.outfitCount).toBe(1);
+      expect(committed.status.audio.installed).toBe(true);
+      expect(committed.status.audio.barTrackCount).toBe(1);
+      expect(committed.status.audio.letterMusicCount).toBe(1);
+      expect(committed.status.audio.hasM4a).toBe(true);
+
+      // 2. Verify GET /api/characters routes mano to local pack while others fall back to external URL.
+      const charsRes = await router.handle("/api/characters", { method: "GET" });
+      const chars = (await charsRes.json()) as Array<{
+        id: string;
+        stand: { outfits_url: string } | null;
+      }>;
+      const mano = chars.find((c) => c.id === "mano");
+      const hiori = chars.find((c) => c.id === "hiori");
+      expect(mano?.stand?.outfits_url).toBe(`${LOCAL_PACK_FILES_PREFIX}/outfits/1.json`);
+      expect(hiori?.stand?.outfits_url).toBe("https://cdn.example.com/bucket/outfits/2.json");
+
+      // 3. Verify static pack file serving + traversal rejection.
+      const outfitRes = await router.handle("/api/local/packs/files/outfits/1.json", {
+        method: "GET",
+      });
+      expect(outfitRes.status).toBe(200);
+      expect(await outfitRes.text()).toContain("1040010010");
+
+      const badRes = await router.handle("/api/local/packs/files/../../etc/passwd", {
+        method: "GET",
+      });
+      expect(badRes.status).toBe(404);
+
+      // 4. Import a stories.sqlite pack and inspect status.
+      const storyFile = path.join(root, "src-stories.sqlite");
+      const storyBytes = createSampleStoriesSqlite(storyFile);
+      const sStart = await router.handle("/api/local/packs/upload/start", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ filename: "eidolon-stories.sqlite", total_bytes: storyBytes.byteLength }),
+      });
+      const { upload_id: sUploadId } = (await sStart.json()) as { upload_id: string };
+      await router.handle(`/api/local/packs/upload/${sUploadId}/chunk`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: storyBytes,
+      });
+      const sCommit = await router.handle(`/api/local/packs/upload/${sUploadId}/commit`, {
+        method: "POST",
+      });
+      expect(sCommit.status).toBe(200);
+      const sStatus = (await (await router.handle("/api/local/packs")).json()) as {
+        stories: { installed: boolean; episodeCount: number; characterCount: number };
+      };
+      expect(sStatus.stories.installed).toBe(true);
+      expect(sStatus.stories.episodeCount).toBe(2);
+      expect(sStatus.stories.characterCount).toBe(1);
+
+      // 5. Remove stand pack and confirm fallback restores external URL.
+      const delRes = await router.handle("/api/local/packs/stand", { method: "DELETE" });
+      expect(delRes.status).toBe(200);
+      const charsAfter = (await (await router.handle("/api/characters")).json()) as Array<{
+        id: string;
+        stand: { outfits_url: string } | null;
+      }>;
+      expect(charsAfter.find((c) => c.id === "mano")?.stand?.outfits_url).toBe(
+        "https://cdn.example.com/bucket/outfits/1.json",
+      );
+    } finally {
+      packStore.close();
+      await store.close();
+    }
+  });
+});
+
+describe("storyCorpus & LocalConversationEngine recall_story tool", () => {
+  it("inspects and recalls episodes in upstream prompt format and fires looking-up: ['story']", async () => {
+    const root = makeTempDir("eidolon-story-");
+    const storyFile = path.join(root, "stories.sqlite");
+    createSampleStoriesSqlite(storyFile);
+    const storyDb = openNodeSqlite(storyFile);
+    const userDb = openNodeSqlite(":memory:");
+    const store = new LocalStore(userDb);
+
+    try {
+      const inspection = inspectStoryDatabase(storyDb);
+      expect(inspection.valid).toBe(true);
+      expect(inspection.episodeCount).toBe(2);
+      expect(inspection.hasFts).toBe(true);
+
+      const recalled = await recallStoryForCharacter({
+        db: storyDb,
+        characterId: "mano",
+        query: "W.I.N.G. 决赛",
+      });
+      expect(recalled).toContain("# 回顾剧情：W.I.N.G. 决赛");
+      expect(recalled).toContain("## WING / W.I.N.G. 篇 /「迈向决赛的约定」");
+      expect(recalled).toContain("「迈向决赛的约定」「闪耀的舞台」");
+      expect(recalled).toContain("W.I.N.G. 決勝のステージ");
+
+      // Drive LocalConversationEngine with a mocked OpenAI-compat endpoint that invokes `recall_story`.
+      const settings: LocalLlmSettings = {
+        chat: {
+          providerId: "openai",
+          protocol: "openai",
+          baseUrl: "https://mock.llm.local/v1",
+          apiKey: "test-key",
+          model: "gpt-test",
+        },
+      };
+
+      const capturedRequests: Array<{ tools?: Array<{ function?: { name?: string } }>; messages?: unknown[] }> = [];
+      let callIndex = 0;
+      const mockFetch: typeof fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          tools?: Array<{ function?: { name?: string } }>;
+          messages?: unknown[];
+        };
+        capturedRequests.push(body);
+        callIndex += 1;
+
+        if (callIndex === 1) {
+          return makeSseResponse([
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_story_1",
+                        type: "function",
+                        function: {
+                          name: RECALL_STORY_TOOL.name,
+                          arguments: JSON.stringify({ query: "W.I.N.G. 决赛" }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}\n\n`,
+            "data: [DONE]\n\n",
+          ]);
+        }
+
+        return makeSseResponse([
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content: "<ja>あの決勝のステージ、今でも覚えています！</ja><zh>那次决赛的舞台，我现在都记得呢！</zh>",
+                },
+              },
+            ],
+          })}\n\n`,
+          "data: [DONE]\n\n",
+        ]);
+      };
+
+      const conv = await store.createConversation("mano");
+      const engine = new LocalConversationEngine({
+        store,
+        getSettings: () => settings,
+        getStoryDatabase: () => storyDb,
+        fetchImpl: mockFetch,
+        enableMemoryExtraction: false,
+      });
+
+      const events: Array<{ type: string; what?: string[] }> = [];
+      for await (const ev of engine.runTurn(conv.id, "还记得 W.I.N.G. 决赛那次吗？")) {
+        events.push(ev as { type: string; what?: string[] });
+      }
+
+      // First request must expose `recall_story` in tools.
+      const toolNames = (capturedRequests[0]?.tools ?? []).map((t) => t.function?.name);
+      expect(toolNames).toContain(RECALL_STORY_TOOL.name);
+
+      // Engine must emit upstream `{ type: "looking-up", what: ["story"] }` event.
+      expect(events.some((e) => e.type === "looking-up" && e.what?.includes("story"))).toBe(true);
+      expect(events.some((e) => e.type === "done")).toBe(true);
+
+      // Second LLM request must include the recalled episode inside the tool message.
+      const secondMessages = (capturedRequests[1]?.messages ?? []) as Array<{
+        role?: string;
+        content?: string;
+      }>;
+      const toolMsg = secondMessages.find((m) => m.role === "tool");
+      expect(toolMsg?.content).toContain("迈向决赛的约定");
+    } finally {
+      storyDb.close();
+      await store.close();
+    }
+  });
+});

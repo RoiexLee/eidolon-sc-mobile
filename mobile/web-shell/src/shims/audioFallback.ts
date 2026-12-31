@@ -20,12 +20,18 @@ import {
 } from "../bridge/transportClient";
 
 const OFFLINE_ORIGIN = "https://eidolon.local";
-const API_IMAGE_PATH_RE = /^\/api\/(?:photos|moments)\/[^/?#]+\/image(?:\?.*)?$/;
+const API_IMAGE_PATH_RE =
+  /^\/api\/(?:(?:photos|moments)\/[^/?#]+\/image|local\/packs\/files\/.+\.(?:png|jpe?g|webp|gif))(?:\?.*)?$/i;
+const LOCAL_PACK_FILES_PATH_RE = /^\/api\/local\/packs\/files\/.+$/i;
+const LOCAL_PACK_AUDIO_PATH_RE =
+  /^\/api\/local\/packs\/files\/.+\.(?:ogg|m4a|mp3|wav)(?:\?.*)?$/i;
 const BAR_OGG_PATH_RE = /\/bar\/(?:music|sfx)\/[^/?#]+\.ogg(?:\?.*)?$/i;
 
 let installed = false;
 const apiImageBlobCache = new Map<string, string>();
 const inflightApiImages = new Map<string, Promise<string | null>>();
+const apiAudioBlobCache = new Map<string, string>();
+const inflightApiAudio = new Map<string, Promise<string | null>>();
 const loadedBarFonts = new Set<string>();
 
 function isOfflineNativeWebView(): boolean {
@@ -124,6 +130,52 @@ type ResolvedImageSource = {
   load: () => Promise<string | null>;
 };
 
+function toLocalPackFilePath(raw: string): string | null {
+  if (!raw || !isNativeWebView()) return null;
+  const relative = stripOfflineOrigin(raw.trim());
+  if (LOCAL_PACK_FILES_PATH_RE.test(relative)) {
+    return relative;
+  }
+  return null;
+}
+
+function toLocalPackAudioPath(raw: string): string | null {
+  if (!raw || !isNativeWebView()) return null;
+  const relative = stripOfflineOrigin(raw.trim());
+  if (LOCAL_PACK_AUDIO_PATH_RE.test(relative)) {
+    return relative;
+  }
+  return null;
+}
+
+function readApiAudioBlobUrl(path: string): Promise<string | null> {
+  const cached = apiAudioBlobCache.get(path);
+  if (cached) return Promise.resolve(cached);
+
+  const pending = inflightApiAudio.get(path);
+  if (pending) return pending;
+
+  const promise = (async () => {
+    try {
+      const res = await api(path, { method: "GET" });
+      if (!res.ok) return null;
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0) return null;
+      const contentType = res.headers.get("content-type") || "audio/mp4";
+      const blobUrl = URL.createObjectURL(new Blob([buf], { type: contentType }));
+      apiAudioBlobCache.set(path, blobUrl);
+      return blobUrl;
+    } catch {
+      return null;
+    } finally {
+      inflightApiAudio.delete(path);
+    }
+  })();
+
+  inflightApiAudio.set(path, promise);
+  return promise;
+}
+
 function resolveNativeImageSource(raw: string): ResolvedImageSource | null {
   const bundleUrl = toImageBundleUrl(raw);
   if (bundleUrl) {
@@ -195,8 +247,9 @@ function installAudioShims(): void {
   if (typeof window === "undefined") return;
 
   const offline = isOfflineNativeWebView();
+  const nativeWebView = isNativeWebView();
   const nativeOggSupported = supportsOggVorbis();
-  const needsOggFallback = offline || !nativeOggSupported;
+  const needsOggFallback = offline || nativeWebView || !nativeOggSupported;
   if (!needsOggFallback) return;
 
   const originalCanPlayType = HTMLMediaElement.prototype.canPlayType;
@@ -222,6 +275,14 @@ function installAudioShims(): void {
   }
 
   const resolveBarOggMediaUrl = async (oggUrl: string): Promise<string | null> => {
+    const localPackPath = toLocalPackAudioPath(oggUrl);
+    if (localPackPath) {
+      const m4aPath = replaceOggWithM4a(localPackPath);
+      const m4aBlob = await readApiAudioBlobUrl(m4aPath);
+      if (m4aBlob) return m4aBlob;
+      // Fallback: decode local pack Ogg via native transcode or raw blob when supported.
+      return readApiAudioBlobUrl(localPackPath);
+    }
     const m4aUrl = replaceOggWithM4a(oggUrl);
     try {
       const head = await originalFetch(m4aUrl, { method: "HEAD" });
@@ -235,7 +296,7 @@ function installAudioShims(): void {
     return null;
   };
 
-  if (!nativeOggSupported) {
+  if (nativeWebView || !nativeOggSupported) {
     window.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const rawUrl =
         typeof input === "string"
@@ -244,7 +305,28 @@ function installAudioShims(): void {
             ? input.toString()
             : input.url;
       const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-      if (method === "GET" && isBarOggAudioUrl(rawUrl)) {
+
+      // Route `/api/local/packs/files/*` over the native WebView bridge (with `.m4a` sibling preference on iOS).
+      const localPackPath = toLocalPackFilePath(rawUrl);
+      if (localPackPath && (method === "GET" || method === "HEAD")) {
+        if (!nativeOggSupported && method === "GET" && isBarOggAudioUrl(localPackPath)) {
+          try {
+            const m4aRes = await api(replaceOggWithM4a(localPackPath), {
+              method: "GET",
+              signal: init?.signal ?? undefined,
+            });
+            if (m4aRes.ok) return m4aRes;
+          } catch {
+            // Fall through to raw pack file.
+          }
+        }
+        return api(localPackPath, {
+          method,
+          signal: init?.signal ?? undefined,
+        });
+      }
+
+      if (!nativeOggSupported && method === "GET" && isBarOggAudioUrl(rawUrl)) {
         // 1. Prefer zero-cost sibling `.m4a` (hardware AAC decoded on iOS) when present.
         try {
           const m4aRes = await originalFetch(replaceOggWithM4a(rawUrl), init);
@@ -335,6 +417,11 @@ function installAudioShims(): void {
             assignAsyncAudio(this, value, () => resolveBarOggMediaUrl(value));
             return;
           }
+          const localAudioPath = toLocalPackAudioPath(value);
+          if (localAudioPath) {
+            assignAsyncAudio(this, localAudioPath, () => readApiAudioBlobUrl(localAudioPath));
+            return;
+          }
           pendingMedia.delete(this);
           originalSrcSet.call(this, rewriteConnectOgg(value));
           return;
@@ -379,6 +466,12 @@ function installAudioShims(): void {
         if (!nativeOggSupported && isBarOggAudioUrl(src)) {
           const el = new NativeAudio();
           assignAsyncAudio(el, src, () => resolveBarOggMediaUrl(src));
+          return el;
+        }
+        const localAudioPath = toLocalPackAudioPath(src);
+        if (localAudioPath) {
+          const el = new NativeAudio();
+          assignAsyncAudio(el, localAudioPath, () => readApiAudioBlobUrl(localAudioPath));
           return el;
         }
         return new NativeAudio(rewriteConnectOgg(src));
@@ -677,11 +770,81 @@ function installOfflineDownloadShim(): void {
   );
 }
 
+function installLocalPackXhrShim(): void {
+  if (typeof window === "undefined" || !isNativeWebView() || typeof XMLHttpRequest === "undefined") {
+    return;
+  }
+
+  const xhrPaths = new WeakMap<XMLHttpRequest, string>();
+  const originalOpen = XMLHttpRequest.prototype.open;
+  const originalSend = XMLHttpRequest.prototype.send;
+
+  XMLHttpRequest.prototype.open = function patchedOpen(
+    this: XMLHttpRequest,
+    method: string,
+    url: string | URL,
+    async: boolean = true,
+    username?: string | null,
+    password?: string | null,
+  ): void {
+    const rawUrl = typeof url === "string" ? url : url.toString();
+    const packPath = method.toUpperCase() === "GET" ? toLocalPackFilePath(rawUrl) : null;
+    if (packPath) {
+      xhrPaths.set(this, packPath);
+    } else {
+      xhrPaths.delete(this);
+    }
+    originalOpen.call(this, method, rawUrl, Boolean(async), username ?? null, password ?? null);
+  } as typeof XMLHttpRequest.prototype.open;
+
+  XMLHttpRequest.prototype.send = function patchedSend(
+    this: XMLHttpRequest,
+    body?: Document | XMLHttpRequestBodyInit | null,
+  ): void {
+    const packPath = xhrPaths.get(this);
+    if (!packPath) {
+      originalSend.call(this, body);
+      return;
+    }
+    xhrPaths.delete(this);
+
+    const xhr = this;
+    const desiredType = xhr.responseType;
+    void api(packPath, { method: "GET" })
+      .then(async (res) => {
+        const payload =
+          desiredType === "arraybuffer"
+            ? await res.arrayBuffer()
+            : desiredType === "blob"
+              ? await res.blob()
+              : await res.text();
+        Object.defineProperty(xhr, "status", { configurable: true, value: res.status });
+        Object.defineProperty(xhr, "statusText", { configurable: true, value: res.statusText });
+        Object.defineProperty(xhr, "readyState", { configurable: true, value: 4 });
+        Object.defineProperty(xhr, "response", { configurable: true, value: payload });
+        if (typeof payload === "string") {
+          Object.defineProperty(xhr, "responseText", { configurable: true, value: payload });
+        }
+        xhr.dispatchEvent(new Event("readystatechange"));
+        xhr.dispatchEvent(new ProgressEvent("load"));
+        xhr.dispatchEvent(new ProgressEvent("loadend"));
+      })
+      .catch(() => {
+        Object.defineProperty(xhr, "status", { configurable: true, value: 0 });
+        Object.defineProperty(xhr, "readyState", { configurable: true, value: 4 });
+        xhr.dispatchEvent(new Event("readystatechange"));
+        xhr.dispatchEvent(new ProgressEvent("error"));
+        xhr.dispatchEvent(new ProgressEvent("loadend"));
+      });
+  };
+}
+
 export function installWebViewCompatShims(): void {
   if (installed) return;
   installed = true;
   installAudioShims();
   installBundleImageResolver();
+  installLocalPackXhrShim();
   installOfflineBarFontShim();
   installOfflineDownloadShim();
 }
