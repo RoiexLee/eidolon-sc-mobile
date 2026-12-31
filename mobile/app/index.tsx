@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BackHandler, Linking, Platform, StyleSheet, useColorScheme, View } from "react-native";
+import {
+  AppState,
+  BackHandler,
+  Linking,
+  Platform,
+  StyleSheet,
+  useColorScheme,
+  View,
+} from "react-native";
 import { useSafeAreaInsets, type EdgeInsets } from "react-native-safe-area-context";
 import {
   WebView,
@@ -8,11 +16,17 @@ import {
 } from "react-native-webview";
 import type { ShouldStartLoadRequest } from "react-native-webview/lib/WebViewTypes";
 
+import { subscribeLocalNotificationOpen } from "@mobile/adapters/localNotifications.native";
 import { getCachedAssetUrlMapper, warmAvatarDataUris } from "@mobile/bridge/assetResolver";
 import { createNativeBridgeHost, parseSafeExternalUrl } from "@mobile/bridge/host";
 import { NATIVE_BRIDGE_CALLBACK, type NativeToWebMessage } from "@mobile/bridge/protocol";
 import { WEB_SHELL_HTML } from "@mobile/generated/webShellHtml";
-import { bumpRuntimeEpoch, setLocalAssetUrlMapper } from "@mobile/runtime/engineContainer";
+import {
+  bumpRuntimeEpoch,
+  setLocalAssetUrlMapper,
+  syncLocalNotificationsOnBackground,
+} from "@mobile/runtime/engineContainer";
+import { getAppMode } from "@mobile/runtime/storage";
 
 const OFFLINE_BASE_URL = "https://eidolon.local/";
 const OFFLINE_ORIGIN = "https://eidolon.local";
@@ -62,6 +76,37 @@ export default function WebViewShellScreen() {
   const [assetsReady, setAssetsReady] = useState<boolean>(devUrl !== null);
 
   const hostRef = useRef<ReturnType<typeof createNativeBridgeHost> | null>(null);
+  const pendingNotifyRouteRef = useRef<string | null>(null);
+
+  const navigateWebViewToRoute = useCallback((route: string) => {
+    if (!route.startsWith("/")) return;
+    if (hasLoadedOnceRef.current && webViewRef.current) {
+      webViewRef.current.injectJavaScript(
+        buildNativeMessageScript({ type: "native.navigate", path: route }),
+      );
+    } else {
+      pendingNotifyRouteRef.current = route;
+    }
+  }, []);
+
+  useEffect(() => {
+    return subscribeLocalNotificationOpen((route) => {
+      navigateWebViewToRoute(route);
+    });
+  }, [navigateWebViewToRoute]);
+
+  useEffect(() => {
+    let lastState = AppState.currentState;
+    const sub = AppState.addEventListener("change", (nextState) => {
+      const leavingActive =
+        lastState === "active" && (nextState === "background" || nextState === "inactive");
+      lastState = nextState;
+      if (leavingActive && getAppMode() === "local") {
+        void syncLocalNotificationsOnBackground({ pregenerate: true, allowPrompt: true });
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -121,6 +166,13 @@ export default function WebViewShellScreen() {
   const handleLoadEnd = useCallback(() => {
     hasLoadedOnceRef.current = true;
     webViewRef.current?.injectJavaScript(safeAreaScript);
+    const pendingRoute = pendingNotifyRouteRef.current;
+    if (pendingRoute) {
+      pendingNotifyRouteRef.current = null;
+      webViewRef.current?.injectJavaScript(
+        buildNativeMessageScript({ type: "native.navigate", path: pendingRoute }),
+      );
+    }
   }, [safeAreaScript]);
 
   const handleShouldStartLoadWithRequest = useCallback(

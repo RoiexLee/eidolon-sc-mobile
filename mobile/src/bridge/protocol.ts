@@ -218,6 +218,10 @@ export type NativeToWebMessage =
       id: string;
       dataUri: string | null;
       error?: string;
+    }
+  | {
+      type: "native.navigate";
+      path: string;
     };
 
 export const NATIVE_BRIDGE_CALLBACK = "__EIDOLON_ON_NATIVE_MESSAGE__";

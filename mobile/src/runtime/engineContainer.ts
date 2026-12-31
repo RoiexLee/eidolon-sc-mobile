@@ -2,9 +2,21 @@
 // and runtime epoch lifecycle coordination across Local <-> Remote mode switches.
 
 import { localOwnKeys, type LocalOwnKeys } from "@/lib/localOwnKeys";
+import {
+  cancelAllScheduledLocalNotifications,
+  syncScheduledLocalNotifications,
+} from "@mobile/adapters/localNotifications.native";
+import {
+  createNativeLocalPackStore,
+  type NativeLocalPackStore,
+} from "@mobile/adapters/localPacks.native";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openExpoSqlite } from "@mobile/engine/db/expoSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
+import {
+  planLocalNotificationTriggers,
+  pregenerateAndPlanLocalNotifications,
+} from "@mobile/engine/notifications/localScheduler";
 import { failStaleGeneratingPhotos } from "@mobile/engine/photos/photos";
 import { LocalRouter, type AssetUrlMapper } from "@mobile/engine/router/localRouter";
 import type { LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
@@ -26,6 +38,7 @@ import {
 let store: LocalStore | null = null;
 let engine: LocalConversationEngine | null = null;
 let router: LocalRouter | null = null;
+let packStore: NativeLocalPackStore | null = null;
 let pendingDispose: Promise<void> | null = null;
 let assetUrlMapper: AssetUrlMapper | null = null;
 const activeAborts = new Set<AbortController>();
@@ -58,13 +71,16 @@ function ensureRouter(): LocalRouter {
   if (router) return router;
 
   const db = openExpoSqlite("eidolon_user.db");
+  let nextPackStore: NativeLocalPackStore | null = null;
   try {
+    nextPackStore = createNativeLocalPackStore();
     const nextStore = new LocalStore(db);
     void failStaleGeneratingPhotos(nextStore).catch(() => {});
     const nextEngine = new LocalConversationEngine({
       store: nextStore,
       getSettings: getLocalLlmSettings,
       getEnhancementKeys: getLocalEnhancementKeys,
+      getStoryDatabase: () => nextPackStore?.getStoryDatabase() ?? null,
       statusTracker: serviceStatusTracker,
       enableMemoryExtraction: true,
       registerAbort,
@@ -79,6 +95,12 @@ function ensureRouter(): LocalRouter {
       getOwnKeys: readLocalOwnKeysSafe,
       getAssetSourceUrl: getLocalAssetSourceUrl,
       setAssetSourceUrl: setLocalAssetSourceUrl,
+      localPackProvider: nextPackStore,
+      onNotificationPrefsChanged: () => {
+        if (!store) return;
+        const plans = planLocalNotificationTriggers(store);
+        void syncScheduledLocalNotifications(plans, { allowPrompt: false });
+      },
       registerAbort,
       assetUrlMapper: (bundleUrl) =>
         assetUrlMapper ? assetUrlMapper(bundleUrl) : bundleUrl,
@@ -87,8 +109,14 @@ function ensureRouter(): LocalRouter {
     store = nextStore;
     engine = nextEngine;
     router = nextRouter;
+    packStore = nextPackStore;
     return nextRouter;
   } catch (err) {
+    try {
+      nextPackStore?.close();
+    } catch {
+      // Ignore cleanup errors.
+    }
     try {
       db.close();
     } catch {
@@ -157,12 +185,22 @@ export async function disposeLocalEngine(): Promise<void> {
 
     const currentEngine = engine;
     const currentStore = store;
+    const currentPackStore = packStore;
     engine = null;
     store = null;
     router = null;
+    packStore = null;
 
     if (currentEngine) {
       await currentEngine.waitForPendingBackground().catch(() => {});
+    }
+
+    if (currentPackStore) {
+      try {
+        currentPackStore.close();
+      } catch {
+        // Ignore pack store close errors.
+      }
     }
 
     if (currentStore) {
@@ -201,10 +239,40 @@ export function bumpRuntimeEpoch(): void {
 }
 
 /**
+ * Pre-generates at most one due standalone reach-out/letter and syncs respectful local OS
+ * trigger notifications (`@notifee/react-native`). Safe to call on app background transition.
+ */
+export async function syncLocalNotificationsOnBackground(opts?: {
+  pregenerate?: boolean;
+  allowPrompt?: boolean;
+}): Promise<void> {
+  if (pendingDispose) return;
+  try {
+    ensureRouter();
+    if (!store) return;
+    const plans =
+      opts?.pregenerate === false
+        ? planLocalNotificationTriggers(store)
+        : await pregenerateAndPlanLocalNotifications({
+            store,
+            settings: getLocalLlmSettings(),
+          });
+    await syncScheduledLocalNotifications(plans, {
+      allowPrompt: opts?.allowPrompt ?? true,
+    });
+  } catch {
+    // Best-effort background reminder sync.
+  }
+}
+
+/**
  * Switches between Local and Remote modes cleanly: tears down any active local engine/streams,
  * persists the new mode, and bumps the runtime epoch so the navigation tree remounts fresh.
  */
 export async function switchAppModeWithReset(nextMode: AppMode): Promise<void> {
+  if (nextMode !== "local") {
+    void cancelAllScheduledLocalNotifications().catch(() => {});
+  }
   await disposeLocalEngine();
   setAppMode(nextMode);
   bumpRuntimeEpoch();
