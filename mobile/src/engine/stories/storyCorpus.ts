@@ -514,10 +514,13 @@ export async function recallStoryForCharacter(params: RecallStoryParams): Promis
 
   let vecHits: StoryPassageHit[] = [];
   if (hasUsableEmbeddingConfig(params.embeddingConfig)) {
-    const modelKeys = [
-      embeddingModelKey(params.embeddingConfig),
-      params.embeddingConfig.model.trim(),
-    ].filter(Boolean);
+    const rawModel = params.embeddingConfig.model.trim();
+    const bareModel = rawModel.includes("/") ? rawModel.split("/").pop() ?? "" : rawModel;
+    const modelKeys = Array.from(
+      new Set(
+        [embeddingModelKey(params.embeddingConfig), rawModel, bareModel].filter(Boolean),
+      ),
+    );
     // Only invoke embedding network call if the corpus actually holds vectors for this model.
     const hasMatchingVec =
       params.db.get<{ ok: number }>(
