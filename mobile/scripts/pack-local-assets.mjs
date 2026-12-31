@@ -13,8 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
-import { zipSync } from "fflate";
+import zlib from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MOBILE_ROOT = path.resolve(__dirname, "..");
@@ -128,10 +127,125 @@ function walkFiles(dir, baseDir = dir, out = []) {
   return out;
 }
 
-function addZipFile(zipEntries, relPath, bytes) {
-  const ext = path.extname(relPath).toLowerCase();
-  const level = PRECOMPRESSED_EXTS.has(ext) ? 0 : 6;
-  zipEntries[relPath] = [bytes, { level }];
+/**
+ * Standards-compliant streaming ZIP writer writing exact local file header sizes & CRC32
+ * (no data-descriptor flag bit 3) so both OS extractors and `fflate.Unzip` streaming
+ * decompression work reliably on multi-GB archives with < 30 MB peak memory.
+ */
+function createStreamingZipWriter(outPath) {
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const fd = fs.openSync(outPath, "w");
+  let offset = 0;
+  const centralRecords = [];
+  const seenNames = new Set();
+
+  const writeBuf = (buf) => {
+    fs.writeSync(fd, buf, 0, buf.length, offset);
+    offset += buf.length;
+  };
+
+  return {
+    has(relPath) {
+      return seenNames.has(relPath);
+    },
+    size() {
+      return seenNames.size;
+    },
+    addBytes(relPath, rawBytes) {
+      if (seenNames.has(relPath)) return;
+      seenNames.add(relPath);
+
+      const buf = Buffer.isBuffer(rawBytes)
+        ? rawBytes
+        : Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+      const nameBuf = Buffer.from(relPath, "utf8");
+      const ext = path.extname(relPath).toLowerCase();
+      const useStore = PRECOMPRESSED_EXTS.has(ext) || buf.length < 64;
+      const method = useStore ? 0 : 8;
+      const payload = useStore ? buf : zlib.deflateRawSync(buf, { level: 6 });
+      const crc = zlib.crc32(buf) >>> 0;
+      const localHeaderOffset = offset;
+
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0); // Local file header signature
+      localHeader.writeUInt16LE(20, 4); // Version needed (2.0)
+      localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag (no bit 3)
+      localHeader.writeUInt16LE(method, 8);
+      localHeader.writeUInt16LE(0, 10); // mod time
+      localHeader.writeUInt16LE(0x5421, 12); // mod date
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(payload.length, 18);
+      localHeader.writeUInt32LE(buf.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28); // extra length
+
+      writeBuf(localHeader);
+      writeBuf(nameBuf);
+      writeBuf(payload);
+
+      centralRecords.push({
+        nameBuf,
+        method,
+        crc,
+        compressedSize: payload.length,
+        uncompressedSize: buf.length,
+        localHeaderOffset,
+      });
+    },
+    close() {
+      try {
+        const centralDirStart = offset;
+        for (const rec of centralRecords) {
+          const cd = Buffer.alloc(46);
+          cd.writeUInt32LE(0x02014b50, 0); // Central dir signature
+          cd.writeUInt16LE(20, 4); // Version made by
+          cd.writeUInt16LE(20, 6); // Version needed
+          cd.writeUInt16LE(0x0800, 8); // UTF-8 flag
+          cd.writeUInt16LE(rec.method, 10);
+          cd.writeUInt16LE(0, 12);
+          cd.writeUInt16LE(0x5421, 14);
+          cd.writeUInt32LE(rec.crc, 16);
+          cd.writeUInt32LE(rec.compressedSize, 20);
+          cd.writeUInt32LE(rec.uncompressedSize, 24);
+          cd.writeUInt16LE(rec.nameBuf.length, 28);
+          cd.writeUInt16LE(0, 30);
+          cd.writeUInt16LE(0, 32);
+          cd.writeUInt16LE(0, 34);
+          cd.writeUInt16LE(0, 36);
+          cd.writeUInt32LE(0, 38);
+          cd.writeUInt32LE(rec.localHeaderOffset, 42);
+          writeBuf(cd);
+          writeBuf(rec.nameBuf);
+        }
+        const centralDirSize = offset - centralDirStart;
+        const eocd = Buffer.alloc(22);
+        eocd.writeUInt32LE(0x06054b50, 0);
+        eocd.writeUInt16LE(0, 4);
+        eocd.writeUInt16LE(0, 6);
+        eocd.writeUInt16LE(centralRecords.length, 8);
+        eocd.writeUInt16LE(centralRecords.length, 10);
+        eocd.writeUInt32LE(centralDirSize, 12);
+        eocd.writeUInt32LE(centralDirStart, 16);
+        eocd.writeUInt16LE(0, 20);
+        writeBuf(eocd);
+        return offset;
+      } finally {
+        fs.closeSync(fd);
+      }
+    },
+    abort() {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+      fs.rmSync(outPath, { force: true });
+    },
+  };
+}
+
+function addZipFile(zipWriter, relPath, bytes) {
+  zipWriter.addBytes(relPath, bytes);
 }
 
 function checkFfmpegAvailable() {
@@ -322,7 +436,7 @@ function packAudioAssets(opts, zipEntries) {
         if (canTranscode && rel.toLowerCase().endsWith(".ogg")) {
           const m4aSiblingPath = `${full.slice(0, -4)}.m4a`;
           const m4aRel = `${targetRel.slice(0, -4)}.m4a`;
-          if (!fs.existsSync(m4aSiblingPath) && !zipEntries[m4aRel]) {
+          if (!fs.existsSync(m4aSiblingPath) && !zipEntries.has(m4aRel)) {
             const m4aBytes = transcodeOggToM4a(full, tmpDir);
             if (m4aBytes) {
               addZipFile(zipEntries, m4aRel, m4aBytes);
@@ -541,52 +655,57 @@ async function main() {
   }
 
   if (hasZipTarget) {
-    const zipEntries = {};
     const manifest = {
       formatVersion: 1,
       createdAt: new Date().toISOString(),
       kinds: [],
     };
+    const defaultKind =
+      args.standDir && !(args.audioDir || args.barDir || args.lettersDir)
+        ? "stand"
+        : !args.standDir
+          ? "audio"
+          : "assets";
+    const outPath = path.resolve(args.out || `eidolon-${defaultKind}-pack.zip`);
+    const zipWriter = createStreamingZipWriter(outPath);
 
-    if (args.standDir) {
-      const standSummary = packStandAssets(args.standDir, args.characters, zipEntries);
-      manifest.kinds.push("stand");
-      manifest.stand = standSummary;
-      console.log(
-        `[stand] collected ${standSummary.fileCount} files (${standSummary.characterIds.length} characters, ${standSummary.outfitCount} outfits, ${(standSummary.totalBytes / (1024 * 1024)).toFixed(2)} MB)`,
+    try {
+      if (args.standDir) {
+        const standSummary = packStandAssets(args.standDir, args.characters, zipWriter);
+        manifest.kinds.push("stand");
+        manifest.stand = standSummary;
+        console.log(
+          `[stand] collected ${standSummary.fileCount} files (${standSummary.characterIds.length} characters, ${standSummary.outfitCount} outfits, ${(standSummary.totalBytes / (1024 * 1024)).toFixed(2)} MB)`,
+        );
+      }
+
+      if (args.audioDir || args.barDir || args.lettersDir) {
+        const audioSummary = packAudioAssets(args, zipWriter);
+        manifest.kinds.push("audio");
+        manifest.audio = audioSummary;
+        console.log(
+          `[audio] collected ${audioSummary.fileCount} files (transcoded ${audioSummary.transcodedCount} .m4a, ${(audioSummary.totalBytes / (1024 * 1024)).toFixed(2)} MB)`,
+        );
+      }
+
+      if (zipWriter.size() === 0) {
+        throw new Error("No matching asset files were found to pack.");
+      }
+
+      addZipFile(
+        zipWriter,
+        "pack-manifest.json",
+        new Uint8Array(Buffer.from(JSON.stringify(manifest, null, 2), "utf8")),
       );
-    }
 
-    if (args.audioDir || args.barDir || args.lettersDir) {
-      const audioSummary = packAudioAssets(args, zipEntries);
-      manifest.kinds.push("audio");
-      manifest.audio = audioSummary;
+      const finalBytes = zipWriter.close();
       console.log(
-        `[audio] collected ${audioSummary.fileCount} files (transcoded ${audioSummary.transcodedCount} .m4a, ${(audioSummary.totalBytes / (1024 * 1024)).toFixed(2)} MB)`,
+        `[zip] wrote ${outPath} (${(finalBytes / (1024 * 1024)).toFixed(2)} MB)`,
       );
+    } catch (err) {
+      zipWriter.abort();
+      throw err;
     }
-
-    if (Object.keys(zipEntries).length === 0) {
-      throw new Error("No matching asset files were found to pack.");
-    }
-
-    addZipFile(
-      zipEntries,
-      "pack-manifest.json",
-      new Uint8Array(Buffer.from(JSON.stringify(manifest, null, 2), "utf8")),
-    );
-
-    const defaultName =
-      manifest.kinds.length === 1
-        ? `eidolon-${manifest.kinds[0]}-pack.zip`
-        : "eidolon-assets-pack.zip";
-    const outPath = path.resolve(args.out || defaultName);
-    fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    const zipped = zipSync(zipEntries);
-    fs.writeFileSync(outPath, zipped);
-    console.log(
-      `[zip] wrote ${outPath} (${(zipped.byteLength / (1024 * 1024)).toFixed(2)} MB)`,
-    );
   }
 }
 

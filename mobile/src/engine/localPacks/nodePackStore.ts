@@ -2,7 +2,7 @@
 // for desktop Vite 5183 preview and Vitest integration tests.
 // Uses dynamic `process.getBuiltinModule("node:fs" | "node:path")` so Metro/RN builds stay clean.
 
-import { unzipSync } from "fflate";
+import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
 
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import type { SqlDatabase } from "@mobile/engine/db/types";
@@ -36,6 +36,10 @@ interface NodeFsModule {
     isDirectory(): boolean;
     isFile(): boolean;
   }>;
+  openSync(p: string, flags: string): number;
+  readSync(fd: number, buf: Uint8Array, offset: number, length: number, pos: number | null): number;
+  writeSync(fd: number, buf: Uint8Array, offset?: number, length?: number, pos?: number | null): number;
+  closeSync(fd: number): void;
   readFileSync(p: string): Uint8Array;
   writeFileSync(p: string, data: Uint8Array | string): void;
   appendFileSync(p: string, data: Uint8Array): void;
@@ -209,6 +213,17 @@ export function createNodeLocalPackStore(
     return cachedStatus;
   };
 
+  const readHeaderBytes = (filePath: string, length = 16): Uint8Array => {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = new Uint8Array(length);
+      const n = fs.readSync(fd, buf, 0, length, 0);
+      return buf.subarray(0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+
   const installFromStagedFile = (
     stagedPath: string,
     filename: string,
@@ -217,19 +232,20 @@ export function createNodeLocalPackStore(
     if (!fs.existsSync(stagedPath)) {
       throw new LocalPackError("未找到待安装的素材文件", 400);
     }
-    const raw = fs.readFileSync(stagedPath);
-    if (raw.byteLength === 0) {
+    const totalSize = fs.statSync(stagedPath).size;
+    if (totalSize === 0) {
       throw new LocalPackError("导入的文件为空", 400);
     }
 
+    const header = readHeaderBytes(stagedPath, 16);
     const lowerName = filename.toLowerCase();
     const looksSqlite =
       hintKind === "stories" ||
       lowerName.endsWith(".sqlite") ||
       lowerName.endsWith(".db") ||
-      isSqliteHeader(raw);
+      isSqliteHeader(header);
 
-    if (looksSqlite && isSqliteHeader(raw)) {
+    if (looksSqlite && isSqliteHeader(header)) {
       // Validate staged SQLite before replacing installed copy.
       let probe: SqlDatabase | null = null;
       try {
@@ -257,37 +273,95 @@ export function createNodeLocalPackStore(
       return { kind: "stories", installedKinds: ["stories"], status };
     }
 
-    if (!isZipHeader(raw)) {
+    if (!isZipHeader(header)) {
       throw new LocalPackError("请导入 .zip 素材包（立绘/音频）或 .sqlite 剧情库文件", 422);
     }
 
-    let entries: Record<string, Uint8Array>;
-    try {
-      entries = unzipSync(raw);
-    } catch {
-      throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
-    }
-
-    const names = Object.keys(entries);
-    if (names.length > MAX_PACK_ZIP_ENTRIES) {
-      throw new LocalPackError(`素材包内文件数量过多（超过 ${MAX_PACK_ZIP_ENTRIES} 个）`, 413);
-    }
-
+    // Stream-decompress ZIP in 1 MB chunks so 1 GB+ full stand packs never OOM.
     const extractedKinds = new Set<"stand" | "audio">();
-    const validEntries: Array<{ rel: string; kind: "stand" | "audio"; data: Uint8Array }> = [];
+    let seenEntries = 0;
+    let extractedFiles = 0;
+    let streamErr: Error | null = null;
+    const openTargetFds = new Set<number>();
 
-    for (const rawName of names) {
-      if (rawName.endsWith("/")) continue;
-      const rel = unwrapBucketRelPath(rawName);
-      if (!rel || rel === "pack-manifest.json") continue;
+    const unzipper = new Unzip((file) => {
+      seenEntries += 1;
+      if (seenEntries > MAX_PACK_ZIP_ENTRIES) {
+        streamErr = new LocalPackError(
+          `素材包内文件数量过多（超过 ${MAX_PACK_ZIP_ENTRIES} 个）`,
+          413,
+        );
+        return;
+      }
+      if (file.name.endsWith("/")) return;
+      const rel = unwrapBucketRelPath(file.name);
+      if (!rel || rel === "pack-manifest.json") return;
       const kind = classifyPackFile(rel);
-      if (!kind) continue;
-      if (hintKind && hintKind !== "stories" && kind !== hintKind) continue;
-      validEntries.push({ rel, kind, data: entries[rawName] });
+      if (!kind) return;
+      if (hintKind && hintKind !== "stories" && kind !== hintKind) return;
+
+      const target = path.join(assetsDir, ...rel.split("/"));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const outFd = fs.openSync(target, "w");
+      openTargetFds.add(outFd);
       extractedKinds.add(kind);
+      extractedFiles += 1;
+
+      file.ondata = (err, data, final) => {
+        if (err) {
+          streamErr = new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+          if (openTargetFds.delete(outFd)) fs.closeSync(outFd);
+          return;
+        }
+        try {
+          if (data && data.byteLength > 0) {
+            fs.writeSync(outFd, data, 0, data.byteLength, null);
+          }
+          if (final && openTargetFds.delete(outFd)) {
+            fs.closeSync(outFd);
+          }
+        } catch (writeErr) {
+          streamErr =
+            writeErr instanceof Error ? writeErr : new LocalPackError("写入素材文件失败", 500);
+          if (openTargetFds.delete(outFd)) fs.closeSync(outFd);
+        }
+      };
+      file.start();
+    });
+    unzipper.register(UnzipPassThrough);
+    unzipper.register(UnzipInflate);
+
+    const CHUNK_SIZE = 1024 * 1024;
+    const inFd = fs.openSync(stagedPath, "r");
+    try {
+      const readBuf = new Uint8Array(CHUNK_SIZE);
+      let pos = 0;
+      while (pos < totalSize) {
+        if (streamErr) throw streamErr;
+        const n = fs.readSync(inFd, readBuf, 0, Math.min(CHUNK_SIZE, totalSize - pos), pos);
+        if (n <= 0) break;
+        pos += n;
+        const isFinal = pos >= totalSize;
+        try {
+          unzipper.push(readBuf.subarray(0, n), isFinal);
+        } catch {
+          throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+        }
+      }
+      if (streamErr) throw streamErr;
+    } finally {
+      fs.closeSync(inFd);
+      for (const fd of Array.from(openTargetFds)) {
+        openTargetFds.delete(fd);
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
     }
 
-    if (validEntries.length === 0) {
+    if (extractedFiles === 0) {
       throw new LocalPackError(
         "素材包里没有找到可识别的立绘（outfits/、spine/）或音频（bar/、letters/）文件",
         422,
@@ -295,12 +369,6 @@ export function createNodeLocalPackStore(
     }
 
     const ts = now().toISOString();
-    for (const item of validEntries) {
-      const target = path.join(assetsDir, ...item.rel.split("/"));
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, item.data);
-    }
-
     const tsUpdates: Partial<Record<LocalPackKind, string>> = {};
     for (const k of extractedKinds) {
       tsUpdates[k] = ts;

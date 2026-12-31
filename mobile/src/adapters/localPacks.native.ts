@@ -4,9 +4,9 @@
 // `stories.sqlite` under `Paths.document/eidolon-packs/` with zero extra native dependencies
 // and full SideStore compatibility.
 
-import { Directory, File, Paths } from "expo-file-system";
+import { Directory, File, FileMode, Paths, type FileHandle } from "expo-file-system";
 import { openDatabaseSync, type SQLiteBindValue } from "expo-sqlite";
-import { unzipSync } from "fflate";
+import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
 
 import type { SqlDatabase, SqlParam, SqlRunResult } from "@mobile/engine/db/types";
 import {
@@ -251,9 +251,18 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
     if (!stagedFile.exists) {
       throw new LocalPackError("未找到待安装的素材文件", 400);
     }
-    const raw = await stagedFile.bytes();
-    if (raw.byteLength === 0) {
+    const totalSize = stagedFile.size ?? 0;
+    if (totalSize === 0) {
       throw new LocalPackError("导入的文件为空", 400);
+    }
+
+    // Read only the first 16 bytes for format detection so 1 GB+ archives never OOM mobile RAM.
+    const probeHandle = stagedFile.open(FileMode.ReadOnly);
+    let header: Uint8Array;
+    try {
+      header = probeHandle.readBytesSync(16);
+    } finally {
+      probeHandle.close();
     }
 
     const lowerName = filename.toLowerCase();
@@ -261,9 +270,9 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       hintKind === "stories" ||
       lowerName.endsWith(".sqlite") ||
       lowerName.endsWith(".db") ||
-      isSqliteHeader(raw);
+      isSqliteHeader(header);
 
-    if (looksSqlite && isSqliteHeader(raw)) {
+    if (looksSqlite && isSqliteHeader(header)) {
       const stagedName = stagedFile.uri.split("/").pop() || "staged.sqlite";
       let probe: SqlDatabase | null = null;
       try {
@@ -291,48 +300,98 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       return { kind: "stories", installedKinds: ["stories"], status };
     }
 
-    if (!isZipHeader(raw)) {
+    if (!isZipHeader(header)) {
       throw new LocalPackError("请导入 .zip 素材包（立绘/音频）或 .sqlite 剧情库文件", 422);
     }
 
-    let entries: Record<string, Uint8Array>;
-    try {
-      entries = unzipSync(raw);
-    } catch {
-      throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
-    }
-
-    const names = Object.keys(entries);
-    if (names.length > MAX_PACK_ZIP_ENTRIES) {
-      throw new LocalPackError(`素材包内文件数量过多（超过 ${MAX_PACK_ZIP_ENTRIES} 个）`, 413);
-    }
-
+    // Stream-decompress ZIP in 1 MB chunks to keep peak RAM < 30 MB even on 1 GB+ full stand packs.
     const extractedKinds = new Set<"stand" | "audio">();
-    const validEntries: Array<{ rel: string; kind: "stand" | "audio"; data: Uint8Array }> = [];
+    let seenEntries = 0;
+    let extractedFiles = 0;
+    let streamErr: Error | null = null;
+    const openHandles = new Set<FileHandle>();
 
-    for (const rawName of names) {
-      if (rawName.endsWith("/")) continue;
-      const rel = unwrapBucketRelPath(rawName);
-      if (!rel || rel === "pack-manifest.json") continue;
+    const unzipper = new Unzip((entry) => {
+      seenEntries += 1;
+      if (seenEntries > MAX_PACK_ZIP_ENTRIES) {
+        streamErr = new LocalPackError(
+          `素材包内文件数量过多（超过 ${MAX_PACK_ZIP_ENTRIES} 个）`,
+          413,
+        );
+        return;
+      }
+      if (entry.name.endsWith("/")) return;
+      const rel = unwrapBucketRelPath(entry.name);
+      if (!rel || rel === "pack-manifest.json") return;
       const kind = classifyPackFile(rel);
-      if (!kind) continue;
-      if (hintKind && hintKind !== "stories" && kind !== hintKind) continue;
-      validEntries.push({ rel, kind, data: entries[rawName] });
+      if (!kind) return;
+      if (hintKind && hintKind !== "stories" && kind !== hintKind) return;
+
+      const targetFile = new File(assetsDir, ...rel.split("/"));
+      targetFile.create({ intermediates: true, overwrite: true });
+      const outHandle = targetFile.open(FileMode.Truncate);
+      openHandles.add(outHandle);
       extractedKinds.add(kind);
+      extractedFiles += 1;
+
+      entry.ondata = (err, data, final) => {
+        if (err) {
+          streamErr = new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+          if (openHandles.delete(outHandle)) outHandle.close();
+          return;
+        }
+        try {
+          if (data && data.byteLength > 0) {
+            outHandle.writeBytesSync(data);
+          }
+          if (final && openHandles.delete(outHandle)) {
+            outHandle.close();
+          }
+        } catch (writeErr) {
+          streamErr =
+            writeErr instanceof Error ? writeErr : new LocalPackError("写入素材文件失败", 500);
+          if (openHandles.delete(outHandle)) outHandle.close();
+        }
+      };
+      entry.start();
+    });
+    unzipper.register(UnzipPassThrough);
+    unzipper.register(UnzipInflate);
+
+    const CHUNK_SIZE = 1024 * 1024;
+    const inHandle = stagedFile.open(FileMode.ReadOnly);
+    try {
+      let readTotal = 0;
+      while (readTotal < totalSize) {
+        if (streamErr) throw streamErr;
+        const chunk = await inHandle.readBytes(Math.min(CHUNK_SIZE, totalSize - readTotal));
+        if (chunk.byteLength === 0) break;
+        readTotal += chunk.byteLength;
+        const isFinal = readTotal >= totalSize;
+        try {
+          unzipper.push(chunk, isFinal);
+        } catch {
+          throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+        }
+      }
+      if (streamErr) throw streamErr;
+    } finally {
+      inHandle.close();
+      for (const h of Array.from(openHandles)) {
+        openHandles.delete(h);
+        try {
+          h.close();
+        } catch {
+          // ignore
+        }
+      }
     }
 
-    if (validEntries.length === 0) {
+    if (extractedFiles === 0) {
       throw new LocalPackError(
         "素材包里没有找到可识别的立绘（outfits/、spine/）或音频（bar/、letters/）文件",
         422,
       );
-    }
-
-    for (const item of validEntries) {
-      const segments = item.rel.split("/");
-      const targetFile = new File(assetsDir, ...segments);
-      targetFile.create({ intermediates: true, overwrite: true });
-      targetFile.writeSync(item.data);
     }
 
     const ts = new Date().toISOString();
