@@ -417,9 +417,12 @@ describe("fishTts", () => {
       });
     });
 
-    // Free model passes with zero credit
+    // Free models pass with zero credit
     await expect(
       checkFishAudioKey("fish-key", "s3-pro-free", zeroCreditFetch as unknown as typeof fetch),
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      checkFishAudioKey("fish-key", "s2.1-pro-free", zeroCreditFetch as unknown as typeof fetch),
     ).resolves.toEqual({ ok: true });
 
     // Paid model rejected when credit <= 0

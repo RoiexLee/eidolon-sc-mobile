@@ -18,7 +18,10 @@ export type CallQuality = Quality;
 export const FISH_TTS_HTTP_URL = "https://api.fish.audio/v1/tts";
 export const FISH_CREDIT_URL = "https://api.fish.audio/wallet/self/api-credit";
 
-const FREE_FISH_AUDIO_MODELS: ReadonlySet<FishAudioModel> = new Set(["s3-pro-free"]);
+const FREE_FISH_AUDIO_MODELS: ReadonlySet<FishAudioModel> = new Set([
+  "s3-pro-free",
+  "s2.1-pro-free",
+]);
 const TAG_READER_MODELS: ReadonlySet<FishAudioModel> = new Set([
   "s3-pro-free",
   "s3-pro",
@@ -258,7 +261,7 @@ export async function synthesizeFishTts(opts: SynthesizeFishTtsOptions): Promise
 
 /**
  * Validates a Fish Audio API key without spending credit by querying `/wallet/self/api-credit`.
- * For paid models (anything other than `s3-pro-free`), also ensures remaining credit > 0.
+ * For paid models (anything outside `FREE_FISH_AUDIO_MODELS`), also ensures remaining credit > 0.
  */
 export async function checkFishAudioKey(
   apiKey: string,
