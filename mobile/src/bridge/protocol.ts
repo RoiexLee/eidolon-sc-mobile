@@ -39,6 +39,7 @@ export type WebToNativeMessage =
     }
   | {
       type: "call.start";
+      serverOrigin?: string | null;
       id: string;
       conversationId: string;
       preferences: CallPreferences;
@@ -88,6 +89,7 @@ export type WebToNativeMessage =
     }
   | {
       type: "ownKeys.sync";
+      serverOrigin?: string | null;
       userId: string;
       ownKeys: LocalOwnKeys;
     }
@@ -156,6 +158,7 @@ export type WebToNativeMessage =
 export type NativeToWebMessage =
   | {
       type: "api.response";
+      localAccountDeleted?: boolean;
       id: string;
       status: number;
       headers: Record<string, string>;

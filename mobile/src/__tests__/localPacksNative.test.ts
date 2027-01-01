@@ -516,6 +516,92 @@ describe("localPacks.native installation atomicity & rollback consistency", () =
     }
   });
 
+  it("rolls back an entire ZIP when a later production rename fails", async () => {
+    const store = createNativeLocalPackStore();
+    const a = "outfits/1.json";
+    const b = "outfits/2.json";
+    const added = "outfits/3.json";
+    const bytes = (text: string) => new TextEncoder().encode(text);
+    try {
+      await uploadBytes(store, "v1.zip", zipSync({ [a]: bytes("a1"), [b]: bytes("b1") }));
+      mockState.hooks.onBeforeMove = (from) => {
+        if (from.endsWith("2.json.installing")) throw new Error("rename failed");
+      };
+      await expect(uploadBytes(store, "v2.zip", zipSync({
+        [a]: bytes("a2"), [added]: bytes("new"), [b]: bytes("b2"),
+      }))).rejects.toThrow("rename failed");
+      expect((await store.readFile(a))?.bytes).toEqual(bytes("a1"));
+      expect((await store.readFile(b))?.bytes).toEqual(bytes("b1"));
+      expect(store.hasFile(added)).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("recovers interrupted ZIP replacements before exposing the status", async () => {
+    const root = path.join(mockState.documentRoot, "eidolon-packs");
+    fs.mkdirSync(path.join(root, "zip-rollback"), { recursive: true });
+    fs.mkdirSync(path.join(root, "assets/outfits"), { recursive: true });
+    fs.writeFileSync(path.join(root, "assets/outfits/1.json"), "new");
+    fs.writeFileSync(path.join(root, "zip-rollback/0"), "original");
+    fs.writeFileSync(path.join(root, "zip-rollback.json"), JSON.stringify([{ rel: "outfits/1.json", existed: true }]));
+    const store = createNativeLocalPackStore();
+    try {
+      expect(new TextDecoder().decode((await store.readFile("outfits/1.json"))!.bytes)).toBe("original");
+      expect(fs.existsSync(path.join(root, "zip-rollback.json"))).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it.each([
+    ["truncated", "[{"],
+    ["invalid flag", JSON.stringify([{ rel: "outfits/1.json", existed: false }, { rel: "outfits/2.json" }])],
+    ["unrecognized path", JSON.stringify([{ rel: "../bad", existed: false }])],
+  ])("keeps startup available and preserves backups with a %s journal", async (_, content) => {
+    const root = path.join(mockState.documentRoot, "eidolon-packs");
+    const target = path.join(root, "assets/outfits/1.json");
+    const backup = path.join(root, "zip-rollback/0");
+    const journal = path.join(root, "zip-rollback.json");
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.mkdirSync(path.dirname(backup), { recursive: true });
+    fs.writeFileSync(target, "partial");
+    fs.writeFileSync(backup, "original");
+    fs.writeFileSync(journal, content);
+    const store = createNativeLocalPackStore();
+    try {
+      expect(store.getStatus().recoveryError).toBeTruthy();
+      expect(store.getStatus().stand.installed).toBe(false);
+      expect(store.hasFile("outfits/1.json")).toBe(false);
+      expect(await store.readFile("outfits/1.json")).toBeNull();
+      await expect(store.removePack("stand")).rejects.toMatchObject({ status: 503 });
+      expect(fs.readFileSync(target, "utf8")).toBe("partial");
+      expect(fs.readFileSync(backup, "utf8")).toBe("original");
+      expect(fs.readFileSync(journal, "utf8")).toBe(content);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("retains a failed rollback and retries it on the next startup", async () => {
+    const root = path.join(mockState.documentRoot, "eidolon-packs");
+    fs.mkdirSync(path.join(root, "zip-rollback"), { recursive: true });
+    fs.writeFileSync(path.join(root, "zip-rollback/0"), "original");
+    fs.writeFileSync(path.join(root, "zip-rollback.json"), JSON.stringify([{ rel: "outfits/1.json", existed: true }]));
+    mockState.hooks.onBeforeMove = () => { throw new Error("temporary I/O failure"); };
+    const blocked = createNativeLocalPackStore();
+    expect(blocked.getStatus().recoveryError).toBeTruthy();
+    blocked.close();
+    mockState.hooks = {};
+    const recovered = createNativeLocalPackStore();
+    try {
+      expect(recovered.getStatus().recoveryError).toBeUndefined();
+      expect(new TextDecoder().decode((await recovered.readFile("outfits/1.json"))!.bytes)).toBe("original");
+    } finally {
+      recovered.close();
+    }
+  });
+
   it("cleans orphaned .installing files during startup refreshStatus without counting them as installed assets", () => {
     const outfitsDir = path.join(mockState.documentRoot, "eidolon-packs", "assets", "outfits");
     fs.mkdirSync(outfitsDir, { recursive: true });

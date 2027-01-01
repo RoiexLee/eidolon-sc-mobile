@@ -274,6 +274,11 @@ export function ExternalAssetSourceSection() {
         title="本地离线素材与剧情库"
         description="将用电脑脚本打包好的立绘包（.zip）、酒吧与信件音频包（.zip）或原作剧情库（.sqlite）导入到本机后，无需连接电脑或服务器即可完全离线使用。"
       >
+        {packs.recoveryError && (
+          <Alert role="alert" variant="destructive">
+            <AlertTitle>{packs.recoveryError}</AlertTitle>
+          </Alert>
+        )}
         {packNotice && (
           <Alert role="status">
             <SuccessIcon />

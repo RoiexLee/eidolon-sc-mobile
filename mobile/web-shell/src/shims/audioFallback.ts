@@ -632,8 +632,11 @@ function registerOfflineFontFace(family: string, dataUri: string, format: string
 function scanOfflineBarFonts(): void {
   if (!isOfflineNativeWebView() || typeof document === "undefined") return;
 
-  const collect = (list: CSSRuleList): void => {
-    for (const rule of Array.from(list)) {
+  const collect = (parent: CSSStyleSheet | CSSGroupingRule): void => {
+    // Remove the original offline URL before document.fonts.load can request it.
+    // Iterate backwards because CSSRuleList is live.
+    for (let index = parent.cssRules.length - 1; index >= 0; index--) {
+      const rule = parent.cssRules[index];
       if (typeof CSSFontFaceRule !== "undefined" && rule instanceof CSSFontFaceRule) {
         const rawFamily = rule.style.getPropertyValue("font-family");
         const family = unquoteFontFamily(rawFamily);
@@ -647,24 +650,26 @@ function scanOfflineBarFonts(): void {
           const format = match[4] ?? null;
           const bundleUrl = toBarFontBundleUrl(rawUrl);
           if (!bundleUrl) continue;
+          parent.deleteRule(index);
           const cacheKey = `${family}|${bundleUrl}`;
-          if (loadedBarFonts.has(cacheKey)) continue;
+          if (loadedBarFonts.has(cacheKey)) break;
           loadedBarFonts.add(cacheKey);
           void readBundledAsset(bundleUrl).then((dataUri) => {
             if (dataUri) {
               registerOfflineFontFace(family, dataUri, format);
             }
           });
+          break;
         }
       } else if (typeof CSSGroupingRule !== "undefined" && rule instanceof CSSGroupingRule) {
-        collect(rule.cssRules);
+        collect(rule);
       }
     }
   };
 
   for (const sheet of Array.from(document.styleSheets)) {
     try {
-      collect(sheet.cssRules);
+      collect(sheet);
     } catch {
       // Ignore cross-origin stylesheets that disallow cssRules inspection.
     }

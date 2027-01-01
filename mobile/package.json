@@ -45,6 +45,7 @@
     "expo-web-browser": "~58.1.0",
     "fflate": "^0.8.2",
     "lucide-react-native": "^1.96.0",
+    "purejsimage": "0.34.0",
     "react": "19.3.0",
     "react-native": "0.88.2",
     "react-native-audio-api": "^1.0.3",

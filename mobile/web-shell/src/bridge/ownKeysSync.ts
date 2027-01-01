@@ -57,6 +57,18 @@ function extractUserId(key: string): string | null {
   return userId ? userId : null;
 }
 
+// All self-hosted servers share the offline WebView origin. Never guess which
+// server owns a pre-upgrade unscoped key. Users can re-enter it for that server.
+function physicalKey(storage: Storage, key: string): string | null {
+  if (storage !== window.localStorage || !isNativeWebView()) return key;
+  const user = extractUserId(key);
+  if (!user) return key;
+  const snapshot = getCachedRuntimeMode();
+  if (snapshot?.mode === "local" && user === "local") return key;
+  if (snapshot?.mode !== "remote" || !snapshot.serverUrl || user === "local") return null;
+  return `eidolon.remoteOwnKeys.${encodeURIComponent(snapshot.serverUrl)}:${user}`;
+}
+
 function applyNativeRuntimeMode(snapshot: RuntimeModeSnapshot): void {
   const changed =
     knownNativeMode !== snapshot.mode || knownNativeServerUrl !== snapshot.serverUrl;
@@ -64,6 +76,8 @@ function applyNativeRuntimeMode(snapshot: RuntimeModeSnapshot): void {
   knownNativeServerUrl = snapshot.serverUrl;
   if (changed) {
     lastSentByUser.clear();
+    // A namespace switch changes the effective keys without writing to Storage.
+    window.dispatchEvent(new Event("eidolon.ownKeys.changed"));
   }
   syncAllStoredOwnKeys();
 }
@@ -78,10 +92,9 @@ function ensureNativeRuntimeMode(): RuntimeModeKind | null {
   }
   if (!modeRefreshInFlight) {
     modeRefreshInFlight = getRuntimeMode()
-      .then((snapshot) => {
-        applyNativeRuntimeMode(snapshot);
-      })
-      .catch(() => {})
+      // The runtime subscription applies the reply synchronously. Do not
+      // reapply a stale snapshot here if another mode already arrived.
+      .then(() => {}, () => {})
       .finally(() => {
         modeRefreshInFlight = null;
       });
@@ -101,7 +114,10 @@ function sendOwnKeysForUser(userId: string): void {
     const serialized = JSON.stringify(ownKeys);
     if (lastSentByUser.get(userId) === serialized) return;
     lastSentByUser.set(userId, serialized);
-    postToNative({ type: "ownKeys.sync", userId, ownKeys });
+    postToNative({
+      type: "ownKeys.sync", userId, ownKeys,
+      ...(mode === "remote" ? { serverOrigin: knownNativeServerUrl } : {}),
+    });
     return;
   }
 
@@ -185,11 +201,19 @@ export function installOwnKeysSync(): void {
 
   try {
     const proto = Storage.prototype;
+    const origGetItem = proto.getItem;
     const origSetItem = proto.setItem;
     const origRemoveItem = proto.removeItem;
 
+    proto.getItem = function scopedGetItem(this: Storage, key: string): string | null {
+      const scoped = physicalKey(this, key);
+      return scoped === null ? null : origGetItem.call(this, scoped);
+    };
+
     proto.setItem = function patchedSetItem(this: Storage, key: string, value: string): void {
-      origSetItem.call(this, key, value);
+      const scoped = physicalKey(this, key);
+      if (scoped === null) throw new Error("请等待运行模式加载完成后再保存密钥");
+      origSetItem.call(this, scoped, value);
       if (this === window.localStorage) {
         const userId = extractUserId(key);
         if (userId) sendOwnKeysForUser(userId);
@@ -197,7 +221,9 @@ export function installOwnKeysSync(): void {
     };
 
     proto.removeItem = function patchedRemoveItem(this: Storage, key: string): void {
-      origRemoveItem.call(this, key);
+      const scoped = physicalKey(this, key);
+      if (scoped === null) return;
+      origRemoveItem.call(this, scoped);
       if (this === window.localStorage) {
         const userId = extractUserId(key);
         if (userId) {
@@ -207,7 +233,8 @@ export function installOwnKeysSync(): void {
       }
     };
   } catch {
-    // Fallback to event-based sync if Storage.prototype is non-writable.
+    // The desktop preview has no remote mode. Never run a shared remote vault.
+    if (isNativeWebView()) throw new Error("当前 WebView 不支持隔离自带密钥");
   }
 
   subscribeOwnKeys(() => {

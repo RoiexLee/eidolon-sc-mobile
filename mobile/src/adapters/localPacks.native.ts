@@ -245,11 +245,15 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
     }
   };
 
+  const recoveryMessage = "上次素材安装未能恢复，已保留备份并暂停使用立绘和音频包。请检查存储空间后重启应用重试。";
+  let recoveryBlocked = false;
+
   const refreshStatus = (): LocalPacksStatus => {
     const timestamps = readTimestamps();
     const empty = createEmptyLocalPacksStatus();
     const files: Array<{ relPath: string; bytes: number }> = [];
-    walkDirectory(assetsDir, "", files);
+    if (recoveryBlocked) empty.recoveryError = recoveryMessage;
+    else walkDirectory(assetsDir, "", files);
     const { stand, audio } = summarizeAssetFiles(
       files,
       new Date().toISOString(),
@@ -299,7 +303,83 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
     return cachedStatus;
   };
 
-  const installFromStagedFile = async (
+  // The presence of the journal means the entire ZIP must be rolled back.
+  // Backups are outside the asset tree so normal enumeration never exposes them.
+  const rollbackDir = new Directory(rootDir, "zip-rollback");
+  const journal = new File(rootDir, "zip-rollback.json");
+  const pendingJournal = new File(rootDir, "zip-rollback.tmp");
+  type Undo = { rel: string; existed: boolean };
+  const targetOf = (rel: string) => {
+    if (rel === META_FILE_NAME) return metaFile;
+    if (normalizePackRelPath(rel) !== rel || !classifyPackFile(rel)) {
+      throw new LocalPackError("无法识别素材包恢复记录", 500);
+    }
+    return new File(assetsDir, ...rel.split("/"));
+  };
+  const restoreJournal = () => {
+    if (journal.exists) {
+      const entries: unknown = JSON.parse(journal.textSync());
+      if (!Array.isArray(entries) || !entries.length || entries.length > MAX_PACK_ZIP_ENTRIES + 1) {
+        throw new LocalPackError(recoveryMessage, 500);
+      }
+      // Validate the entire plan before changing any file. A missing "existed"
+      // flag must never be interpreted as permission to delete an existing asset.
+      const seen = new Set<string>();
+      for (const entry of entries) {
+        if (!entry || typeof entry.rel !== "string" || typeof entry.existed !== "boolean" ||
+            seen.has(entry.rel)) {
+          throw new LocalPackError(recoveryMessage, 500);
+        }
+        targetOf(entry.rel);
+        seen.add(entry.rel);
+      }
+      for (const [index, entry] of entries.entries()) {
+        const target = targetOf(entry.rel);
+        const backup = new File(rollbackDir, String(index));
+        if (entry.existed) {
+          // No backup means this file was never touched or was already restored.
+          if (backup.exists) backup.moveSync(new File(target.uri), { overwrite: true });
+          else if (!target.exists) throw new LocalPackError(recoveryMessage, 500);
+        } else if (target.exists) {
+          target.delete();
+        }
+      }
+      journal.delete();
+    }
+    safeDeleteFile(pendingJournal);
+    safeDeleteDir(rollbackDir);
+  };
+  const recoverZip = () => {
+    try {
+      restoreJournal();
+      recoveryBlocked = false;
+    } catch {
+      // Preserve both journal and backups for retry. Do not let a broken ZIP
+      // prevent SQLite, conversations or the independent story database opening.
+      recoveryBlocked = true;
+    }
+  };
+  const requireRecoveredZip = () => {
+    if (!recoveryBlocked) return;
+    recoverZip();
+    if (recoveryBlocked) throw new LocalPackError(recoveryMessage, 503);
+    refreshStatus();
+  };
+  recoverZip();
+
+  let installing = false;
+  const installFromStagedFile = async (...args: Parameters<typeof install>): Promise<LocalPackImportResult> => {
+    if (installing) throw new LocalPackError("正在安装其他素材包，请稍后再试", 409);
+    installing = true;
+    try {
+      requireRecoveredZip();
+      return await install(...args);
+    } finally {
+      installing = false;
+    }
+  };
+
+  const install = async (
     stagedFile: File,
     filename: string,
     hintKind?: LocalPackKind,
@@ -597,21 +677,43 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       }
 
       opts?.onProgress?.(97, `正在提交 ${stagedEntries.size} 个素材文件…`);
-      for (const staged of stagedEntries.values()) {
-        await moveFilePreservingRef(staged.tmpFile, staged.targetFile, { overwrite: true });
+      const ts = new Date().toISOString();
+      const timestamps = readTimestamps();
+      for (const kind of extractedKinds) timestamps[kind] = ts;
+      const nextMeta = new File(rootDir, "meta.json.installing");
+      createdTempFiles.set(META_FILE_NAME, nextMeta);
+      nextMeta.create({ overwrite: true });
+      nextMeta.writeSync(JSON.stringify(timestamps));
+      // Commit metadata last. Persist the complete undo list before the first rename.
+      const changes = [...stagedEntries.keys(), META_FILE_NAME];
+      const entries: Undo[] = changes.map(rel => ({ rel, existed: targetOf(rel).exists }));
+      if (rollbackDir.exists) rollbackDir.delete();
+      ensureDir(rollbackDir);
+      pendingJournal.create({ overwrite: true });
+      pendingJournal.writeSync(JSON.stringify(entries));
+      new File(pendingJournal.uri).moveSync(new File(journal.uri));
+      try {
+        for (const [index, entry] of entries.entries()) {
+          const target = targetOf(entry.rel);
+          if (entry.existed) {
+            await moveFilePreservingRef(target, new File(rollbackDir, String(index)));
+          }
+          await moveFilePreservingRef(createdTempFiles.get(entry.rel)!, target);
+        }
+        journal.delete();
+      } catch (error) {
+        recoverZip();
+        if (recoveryBlocked) {
+          refreshStatus();
+          throw new LocalPackError(recoveryMessage, 503);
+        }
+        throw error;
       }
+      safeDeleteDir(rollbackDir);
     } finally {
-      for (const tmp of createdTempFiles.values()) {
-        safeDeleteFile(tmp);
-      }
+      for (const tmp of createdTempFiles.values()) safeDeleteFile(tmp);
     }
 
-    const ts = new Date().toISOString();
-    const tsUpdates: Partial<Record<LocalPackKind, string>> = {};
-    for (const k of extractedKinds) {
-      tsUpdates[k] = ts;
-    }
-    saveTimestamps(tsUpdates);
     const status = refreshStatus();
     opts?.onProgress?.(100, "安装完成");
     const installedKinds = Array.from(extractedKinds) as LocalPackKind[];
@@ -635,14 +737,14 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
 
     hasFile(rawRelPath: string): boolean {
       const rel = normalizePackRelPath(rawRelPath);
-      if (!rel || !classifyPackFile(rel)) return false;
+      if (recoveryBlocked || !rel || !classifyPackFile(rel)) return false;
       const target = new File(assetsDir, ...rel.split("/"));
       return target.exists;
     },
 
     async readFile(rawRelPath: string): Promise<LocalPackFileResult | null> {
       const rel = normalizePackRelPath(rawRelPath);
-      if (!rel || !classifyPackFile(rel)) return null;
+      if (recoveryBlocked || !rel || !classifyPackFile(rel)) return null;
       const target = new File(assetsDir, ...rel.split("/"));
       if (!target.exists) return null;
       const bytes = await target.bytes();
@@ -745,6 +847,8 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
     },
 
     async removePack(kind): Promise<LocalPacksStatus> {
+      if (installing) throw new LocalPackError("正在安装素材包，请稍后再试", 409);
+      requireRecoveredZip();
       if (kind === "stories") {
         closeStoryDb();
         safeDeleteFile(storiesDbFile);

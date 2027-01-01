@@ -1565,6 +1565,9 @@ export class LocalRouter {
       if (!body || body.confirm !== true) {
         return jsonResponse(422, { detail: "需要确认才能删除全部数据" });
       }
+      // Image validation can yield while a package is being restored. Prevent
+      // a late import transaction from re-populating a cleared account.
+      if (this.dataPackageBusy) return dataPackageErrorResponse(busyPackageError());
       this.deletingAccount = true;
       try {
         this.abortAllActive();
@@ -1592,7 +1595,7 @@ export class LocalRouter {
     if (pathname === "/api/account/data-package/export-check" && method === "GET") {
       try {
         parseIncludeParam(query.get("include"));
-        if (this.dataPackageBusy) {
+        if (this.dataPackageBusy || this.deletingAccount) {
           throw busyPackageError();
         }
         return noContentResponse();
@@ -1607,12 +1610,12 @@ export class LocalRouter {
     if (pathname === "/api/account/data-package" && method === "GET") {
       try {
         const categories = parseIncludeParam(query.get("include"));
-        if (this.dataPackageBusy) {
+        if (this.dataPackageBusy || this.deletingAccount) {
           throw busyPackageError();
         }
         this.dataPackageBusy = true;
         try {
-          const { bytes, filename } = exportLocalDataPackage(
+          const { bytes, filename } = await exportLocalDataPackage(
             this.store,
             categories,
             this.now(),
@@ -1642,13 +1645,14 @@ export class LocalRouter {
             throw tooLargePackageError();
           }
         }
-        if (this.dataPackageBusy) {
+        if (this.dataPackageBusy || this.deletingAccount) {
           throw busyPackageError();
         }
         this.dataPackageBusy = true;
         try {
           const bytes = await extractBinaryBody(init.body);
           const imported = await importLocalDataPackage(this.store, bytes, categories, {
+            allowLegacyMobilePhotos: true,
             deviceTimeZone: deviceTimeZone ?? DEFAULT_TIMEZONE,
             now: this.now(),
           });

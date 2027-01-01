@@ -1,0 +1,14 @@
+diff --git a/node_modules/purejsimage/dist/codecs/webp-lossless.js b/node_modules/purejsimage/dist/codecs/webp-lossless.js
+--- a/node_modules/purejsimage/dist/codecs/webp-lossless.js
++++ b/node_modules/purejsimage/dist/codecs/webp-lossless.js
+@@ -151,7 +151,9 @@ const buildHuffmanCode = (reader, lengths) => {
+         maximumSymbol = symbol;
+         symbolCount += 1;
+     }
+-    if (symbolCount <= 1)
++    if (symbolCount === 0)
++        throw invalidInput('WebP Huffman tree is empty');
++    if (symbolCount === 1)
+         return { singleSymbol: maximumSymbol, maximumSymbol };
+     let available = 1;
+     for (let length = 1; length <= 15; length += 1) {

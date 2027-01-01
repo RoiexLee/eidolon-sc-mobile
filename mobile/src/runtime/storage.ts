@@ -1148,19 +1148,25 @@ export function getActiveBearerToken(): string | null {
   return activeToken;
 }
 
+let tokenRevision = 0;
+
 export async function setActiveServerOrigin(origin: string): Promise<void> {
   if (!plainStore) throw new StorageNotReadyError();
+  const revision = ++tokenRevision;
+  activeToken = null;
   activeOrigin = origin;
   plainStore.set(ACTIVE_ORIGIN_KEY, origin);
   const current = getBootState().savedOrigins;
   if (!current.includes(origin)) {
     plainStore.set(SAVED_ORIGINS_KEY, JSON.stringify([origin, ...current].slice(0, 10)));
   }
-  activeToken = await SecureStore.getItemAsync(tokenItemKey(origin), KEYCHAIN_OPTIONS);
+  const token = await SecureStore.getItemAsync(tokenItemKey(origin), KEYCHAIN_OPTIONS);
+  if (revision === tokenRevision && activeOrigin === origin) activeToken = token;
 }
 
 export async function setActiveBearerToken(token: string | null): Promise<void> {
   if (!activeOrigin) throw new StorageNotReadyError();
+  tokenRevision += 1;
   activeToken = token;
   if (token) {
     await SecureStore.setItemAsync(tokenItemKey(activeOrigin), token, KEYCHAIN_OPTIONS);

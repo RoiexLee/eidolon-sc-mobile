@@ -37,9 +37,9 @@ on:
           - "macos-26"
           - "macos-latest"
       require_release_signing:
-        description: "要求 Android APK 必须使用正式签名密钥（缺少 ANDROID_KEYSTORE_* Secrets 时失败）"
+        description: "要求 Android 正式签名（取消勾选且缺少密钥时只生成测试工件，不发布 Release）"
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: mobile-release-${{ github.ref }}
@@ -141,7 +141,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          REQUIRE_RELEASE_SIGNING: ${{ inputs.require_release_signing }}
+          REQUIRE_RELEASE_SIGNING: ${{ github.event_name == 'push' || inputs.require_release_signing }}
         run: |
           set -euo pipefail
           KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
@@ -154,6 +154,8 @@ jobs:
               exit 1
             fi
             chmod 600 "${KEYSTORE_PATH}"
+            EXPECTED_CERT="$(keytool -exportcert -keystore "${KEYSTORE_PATH}" -alias "${ANDROID_KEY_ALIAS}" -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+            echo "EXPECTED_CERT_SHA256=${EXPECTED_CERT}" >> "$GITHUB_ENV"
             echo "EIDOLON_UPLOAD_STORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
             echo "mode=release" >> "$GITHUB_OUTPUT"
             echo "Android release signing configured using repository secrets."
@@ -242,11 +244,16 @@ jobs:
           PY
 
           APKSIGNER_BIN="$(command -v apksigner || find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$APKSIGNER_BIN" ]; then
-            CERT_INFO="$("$APKSIGNER_BIN" verify --print-certs mobile/dist/EidolonSC-android.apk)"
-            echo "$CERT_INFO"
-            if [ "${SIGNING_MODE}" = "release" ] && echo "$CERT_INFO" | grep -q "CN=Android Debug"; then
-              echo "::error::Android 签名门禁失败：已配置正式签名密钥但产出 APK 仍使用了 Android Debug 证书"
+          if [ -z "$APKSIGNER_BIN" ]; then
+            echo "::error::未找到 apksigner，无法验证 APK 证书"
+            exit 1
+          fi
+          CERT_INFO="$("$APKSIGNER_BIN" verify --print-certs mobile/dist/EidolonSC-android.apk)"
+          echo "$CERT_INFO"
+          if [ "${SIGNING_MODE}" = "release" ]; then
+            ACTUAL_CERT="$(awk '/^Signer #1 certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$CERT_INFO")"
+            if [[ -z "$ACTUAL_CERT" || "$ACTUAL_CERT" != "$EXPECTED_CERT_SHA256" || "$CERT_INFO" == *"CN=Android Debug"* ]]; then
+              echo "::error::Android APK 证书与配置的正式密钥不匹配或使用了调试证书"
               exit 1
             fi
           fi
@@ -578,7 +585,7 @@ jobs:
     if: >-
       ${{
         always() && !cancelled() &&
-        (needs.android-apk.result == 'success' || needs.android-apk.result == 'skipped') &&
+        (needs.android-apk.result == 'skipped' || (needs.android-apk.result == 'success' && needs.android-apk.outputs.signing_mode == 'release')) &&
         (needs.ios-unsigned-ipa.result == 'success' || needs.ios-unsigned-ipa.result == 'skipped') &&
         (needs.android-apk.result == 'success' || needs.ios-unsigned-ipa.result == 'success')
       }}
@@ -590,7 +597,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       HAS_ANDROID: ${{ needs.android-apk.result == 'success' }}
       HAS_IOS: ${{ needs.ios-unsigned-ipa.result == 'success' }}
-      ANDROID_SIGNING_MODE: ${{ needs.android-apk.outputs.signing_mode }}
     steps:
       - uses: actions/checkout@v7
 
@@ -626,11 +632,7 @@ jobs:
             fi
             UPLOAD_FILES+=(dist/EidolonSC-android.apk)
             APK_SHA="$(sha256sum dist/EidolonSC-android.apk | awk '{print $1}')"
-            if [ "${ANDROID_SIGNING_MODE}" = "release" ]; then
-              ANDROID_SIGNING_NOTE="使用正式发布密钥签名"
-            else
-              ANDROID_SIGNING_NOTE="⚠️ 未配置 \`ANDROID_KEYSTORE_*\` Secrets，当前为调试签名，仅建议测试使用"
-            fi
+            ANDROID_SIGNING_NOTE="使用正式发布密钥签名"
             NOTES_INSTALL="${NOTES_INSTALL}- **Android**：下载 \`EidolonSC-android.apk\` 直接安装（已通过 16 KB ELF 页对齐与版本号校验；${ANDROID_SIGNING_NOTE}）。"$'\n'
             NOTES_SHA="${NOTES_SHA}- \`EidolonSC-android.apk\`: \`${APK_SHA}\`"$'\n'
           fi

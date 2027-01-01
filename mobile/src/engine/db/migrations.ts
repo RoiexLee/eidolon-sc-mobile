@@ -2,7 +2,7 @@
 
 import type { SqlDatabase } from "./types";
 
-export const APP_SCHEMA_VERSION = 5;
+export const APP_SCHEMA_VERSION = 6;
 export const CURRENT_SCHEMA_VERSION = APP_SCHEMA_VERSION;
 
 export class SchemaVersionTooNewError extends Error {
@@ -397,6 +397,40 @@ function migrateToV5(db: SqlDatabase): void {
   });
 }
 
+// Legacy deletes missed tables outside the FK cascade. Keep unlinked calls and memories.
+function migrateToV6(db: SqlDatabase): void {
+  db.transaction(() => {
+    const tables = new Set(db.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    ).map(row => row.name));
+    if (tables.has("conversations")) {
+      const orphan = "conversation_id IS NOT NULL AND conversation_id NOT IN (SELECT id FROM conversations)";
+      for (const table of ["photos", "local_call_log", "reach_outs", "affinity_hurts"]) {
+        if (tables.has(table)) db.exec(`DELETE FROM ${table} WHERE ${orphan}`);
+      }
+      if (tables.has("memories")) db.exec(`UPDATE memories SET conversation_id = NULL WHERE ${orphan}`);
+    }
+    if (tables.has("producer_profiles")) {
+      const profile = db.get<{ city_json: string | null }>("SELECT city_json FROM producer_profiles WHERE id = 1");
+      if (profile?.city_json) {
+        let city;
+        try {
+          city = JSON.parse(profile.city_json);
+        } catch {
+          city = null;
+        }
+        if (city && Number.isFinite(city.latitude) && Number.isFinite(city.longitude)) {
+          // Legacy rows do not distinguish GPS from city search.
+          city.latitude = Math.round(city.latitude * 10) / 10;
+          city.longitude = Math.round(city.longitude * 10) / 10;
+          db.run("UPDATE producer_profiles SET city_json = ? WHERE id = 1", [JSON.stringify(city)]);
+        }
+      }
+    }
+    db.exec("PRAGMA user_version = 6;");
+  });
+}
+
 function ensureMessageAffinityColumn(db: SqlDatabase): void {
   const cols = db.all<{ name: string }>("PRAGMA table_info(messages)");
   if (!cols.some((c) => c.name === "affinity_json")) {
@@ -451,4 +485,6 @@ export function migrateUserDatabase(db: SqlDatabase): void {
     migrateToV5(db);
     currentVersion = 5;
   }
+
+  if (currentVersion < 6) migrateToV6(db);
 }

@@ -63,7 +63,9 @@ type ListenerFn = (event: unknown) => void;
 
 function installFakeWebViewEnv() {
   const posted: WebToNativeMessage[] = [];
-  const storage = new MemoryStorage();
+  class TestStorage extends MemoryStorage {}
+  vi.stubGlobal("Storage", TestStorage);
+  const storage = new TestStorage();
   const listeners = new Map<string, Set<ListenerFn>>();
 
   let currentUrl = new URL("https://eidolon.local/login");
@@ -135,6 +137,7 @@ describe("WebView shell bridge modules (P0-02, P1-03, P1-06b)", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     delete (globalThis as unknown as { window?: unknown }).window;
     delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
   });
@@ -192,7 +195,10 @@ describe("WebView shell bridge modules (P0-02, P1-03, P1-06b)", () => {
     ownKeysSync.resetOwnKeysSyncStateForTests();
 
     transport.ensureBridgeInstalled();
+    const onKeysChanged = vi.fn();
+    window.addEventListener("eidolon.ownKeys.changed", onKeysChanged);
     ownKeysSync.installOwnKeysSync();
+    expect(env.storage.getItem("eidolon.ownKeys.local")).toBeNull();
 
     // First queries runtime mode instead of blindly flooding all accounts.
     const modeReq = env.posted.find((m) => m.type === "runtime.getMode");
@@ -208,6 +214,10 @@ describe("WebView shell bridge modules (P0-02, P1-03, P1-06b)", () => {
     });
     await new Promise((r) => setTimeout(r, 5));
 
+    expect(onKeysChanged).toHaveBeenCalledTimes(1);
+    expect(env.storage.getItem("eidolon.ownKeys.local")).toContain("fish-local-1");
+    env.emitNative({ type: "runtime.mode", id: "same", mode: "local", serverUrl: null });
+    expect(onKeysChanged).toHaveBeenCalledTimes(1);
     const localSyncs = env.posted.filter((m) => m.type === "ownKeys.sync");
     expect(localSyncs).toEqual([
       {
@@ -228,18 +238,42 @@ describe("WebView shell bridge modules (P0-02, P1-03, P1-06b)", () => {
     await new Promise((r) => setTimeout(r, 5));
     expect(env.posted.filter((m) => m.type === "ownKeys.sync")).toHaveLength(0);
 
+    expect(onKeysChanged).toHaveBeenCalledTimes(2);
     // 3. Remote `/api/account` identifies "user-alpha" -> ONLY "user-alpha" is synced (skipping "local" & "user-beta").
     transport.setCurrentUserId("user-alpha");
     await new Promise((r) => setTimeout(r, 5));
 
+    expect(env.storage.getItem("eidolon.ownKeys.user-alpha")).toBeNull();
+    env.storage.setItem("eidolon.ownKeys.user-alpha", JSON.stringify({ tts: { api_key: "fish-alpha-1" } }));
     const remoteSyncs = env.posted.filter((m) => m.type === "ownKeys.sync");
     expect(remoteSyncs).toEqual([
       {
         type: "ownKeys.sync",
+        serverOrigin: "https://selfhosted.example.com",
         userId: "user-alpha",
         ownKeys: { tts: { api_key: "fish-alpha-1" } },
       },
     ]);
+    env.emitNative({ type: "runtime.mode", id: "other", mode: "remote", serverUrl: "https://other.example.com" });
+    transport.setCurrentUserId("user-alpha");
+    expect(env.storage.getItem("eidolon.ownKeys.user-alpha")).toBeNull();
+    expect(env.posted.filter(m => m.type === "ownKeys.sync")).toHaveLength(1);
+    env.emitNative({ type: "runtime.mode", id: "back", mode: "remote", serverUrl: "https://selfhosted.example.com" });
+    transport.setCurrentUserId("user-alpha");
+    expect(env.storage.getItem("eidolon.ownKeys.user-alpha")).toContain("fish-alpha-1");
+    expect(onKeysChanged).toHaveBeenCalledTimes(4);
+  });
+
+  it("only removes local extras on host-confirmed local deletion", async () => {
+    const env = installFakeWebViewEnv();
+    const { postToNative } = await import("../../../web-shell/src/bridge/transportClient");
+    const key = "eidolon.assetSourceUrl.local";
+    env.storage.setItem(key, "https://example.com");
+    for (const id of ["remote", "local"]) {
+      postToNative({ type: "api.request", id, path: "/api/account/delete", method: "POST", headers: {} });
+      env.emitNative({ type: "api.response", id, status: 204, headers: {}, localAccountDeleted: id === "local" });
+      expect(env.storage.getItem(key)).toBe(id === "local" ? null : "https://example.com");
+    }
   });
 
   it("bridges call.switchMic over WebView IPC and rejects with MicUnavailable on failure (P1-06b)", async () => {

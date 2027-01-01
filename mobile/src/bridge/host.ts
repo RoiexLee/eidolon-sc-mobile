@@ -403,6 +403,14 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     deps.pickAndImportLocalPackNative ?? defaultPickAndImportLocalPackNative;
 
   let disposed = false;
+  let authEpoch = 0;
+  const persistLogin = async (origin: string, epoch: number, token: string) => {
+    const stale = () => disposed || epoch !== authEpoch ||
+      getAppMode() !== "remote" || getActiveServerOrigin() !== origin;
+    if (stale()) throw new Error("登录环境已更改，请重新登录");
+    await setActiveBearerToken(token);
+    if (stale()) throw new Error("登录环境已更改，请重新登录");
+  };
 
   const inflight = new Map<string, InflightRequest>();
 
@@ -426,6 +434,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
   };
 
   const abortAllInflightRequests = () => {
+    authEpoch += 1;
     for (const [id, entry] of Array.from(inflight.entries())) {
       inflight.delete(id);
       try {
@@ -586,7 +595,9 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
       if (isNullBodyStatus(res.status)) {
         const reqPath = pathnameOf(msg.path);
         const reqMethod = msg.method.toUpperCase();
-        if (useLocal && res.status === 204 && reqMethod === "POST" && reqPath === "/api/account/delete") {
+        const localAccountDeleted = useLocal && res.status === 204 &&
+          reqMethod === "POST" && reqPath === "/api/account/delete";
+        if (localAccountDeleted) {
           try {
             await Promise.resolve(clearLocalEnhancementKeys());
           } catch {
@@ -607,6 +618,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
             reqPath === "/api/account/delete")
         ) {
           try {
+            authEpoch += 1;
             await setActiveBearerToken(null);
           } catch {
             // Ignore token clear errors if no active origin is set.
@@ -617,6 +629,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
           id: msg.id,
           status: res.status,
           headers: headersRecord,
+          ...(localAccountDeleted ? { localAccountDeleted } : {}),
         });
         return;
       }
@@ -747,6 +760,8 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
   const handleCallStart = async (
     msg: Extract<WebToNativeMessage, { type: "call.start" }>,
   ): Promise<void> => {
+    const callMode = getAppMode();
+    const callOrigin = callMode === "remote" ? getActiveServerOrigin() : null;
     activeCallSessionId += 1;
     const sessionId = activeCallSessionId;
 
@@ -765,6 +780,13 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     }
 
     try {
+      const assertCallContext = () => {
+        if (getAppMode() !== callMode || (callMode === "remote" && getActiveServerOrigin() !== callOrigin) ||
+            (msg.ownKeys && (msg.serverOrigin ?? null) !== callOrigin)) {
+          throw new Error("服务器已切换，请重新拨打");
+        }
+      };
+      assertCallContext();
       if (msg.ownKeys) {
         await syncWebOwnKeysToNativeStorage(msg.ownKeys, {
           userId: msg.userId,
@@ -776,6 +798,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
         return;
       }
 
+      assertCallContext();
       const isCurrentSession = () => !disposed && sessionId === activeCallSessionId;
 
       const call = await startCall(
@@ -909,7 +932,8 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     msg: Extract<WebToNativeMessage, { type: "auth.startOAuth" }>,
   ): Promise<void> => {
     const serverOrigin = getActiveServerOrigin();
-    if (!serverOrigin) {
+    const epoch = ++authEpoch;
+    if (!serverOrigin || getAppMode() !== "remote") {
       send({
         type: "auth.result",
         id: msg.id,
@@ -934,7 +958,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
         });
         return;
       }
-      await setActiveBearerToken(result.token);
+      await persistLogin(serverOrigin, epoch, result.token);
       if (disposed) return;
       send({ type: "auth.result", id: msg.id, ok: true });
     } catch (err) {
@@ -952,7 +976,8 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     msg: Extract<WebToNativeMessage, { type: "auth.devLogin" }>,
   ): Promise<void> => {
     const serverOrigin = getActiveServerOrigin();
-    if (!serverOrigin) {
+    const epoch = ++authEpoch;
+    if (!serverOrigin || getAppMode() !== "remote") {
       send({
         type: "auth.result",
         id: msg.id,
@@ -974,7 +999,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     try {
       const token = await devLoginMobile(serverOrigin, username);
       if (disposed) return;
-      await setActiveBearerToken(token);
+      await persistLogin(serverOrigin, epoch, token);
       if (disposed) return;
       send({ type: "auth.result", id: msg.id, ok: true });
     } catch (err) {
@@ -1136,6 +1161,7 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
         return;
 
       case "ownKeys.sync":
+        if ((msg.serverOrigin ?? null) !== (getAppMode() === "remote" ? getActiveServerOrigin() : null)) return;
         void syncWebOwnKeysToNativeStorage(msg.ownKeys, {
           userId: msg.userId,
           mode: getAppMode(),

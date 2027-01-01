@@ -12,7 +12,7 @@ import { callOwnKeys } from "@/lib/localOwnKeys";
 import type { MicInUse } from "@/lib/microphone";
 
 import { startBrowserLocalCall } from "./browserLocalCall";
-import { isNativeWebView, nextRequestId, onNativeMessage, postToNative } from "./transportClient";
+import { getCachedRuntimeMode, isNativeWebView, nextRequestId, onNativeMessage, postToNative } from "./transportClient";
 
 export type { MicInUse };
 
@@ -136,6 +136,7 @@ export async function startCall(
 
     postToNative({
       type: "call.start",
+      serverOrigin: getCachedRuntimeMode()?.mode === "remote" ? getCachedRuntimeMode()?.serverUrl : null,
       id: startId,
       conversationId,
       preferences,

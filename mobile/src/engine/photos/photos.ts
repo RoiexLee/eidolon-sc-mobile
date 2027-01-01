@@ -218,8 +218,17 @@ export async function completePhoto(
   bytes: Uint8Array,
   opts?: { prompt?: string | null; now?: Date | string },
 ): Promise<boolean> {
+  const storedBytes = await ensureWebpBytes(bytes);
+  if (!storedBytes) return failPhoto(store, photoId, "bad_image", opts);
+  return saveReadyWebp(store, photoId, storedBytes, opts);
+}
+
+// generateImageBytes has already decoded or transcoded the service response.
+function saveReadyWebp(
+  store: LocalStore, photoId: string, storedBytes: Uint8Array,
+  opts?: { prompt?: string | null; now?: Date | string },
+): Promise<boolean> {
   const ts = toIsoTimestamp(opts?.now);
-  const storedBytes = ensureWebpBytes(bytes) ?? bytes;
   return store.enqueueWrite(() => {
     const res = store.getDatabase().run(
       `UPDATE photos
@@ -294,7 +303,7 @@ export async function runPhotoGenerationTask(
       recordServiceStatus: params.recordServiceStatus,
     });
 
-    await completePhoto(params.store, params.photoId, generated.bytes, {
+    await saveReadyWebp(params.store, params.photoId, generated.bytes, {
       prompt: promptText,
       now: nowFn(),
     });

@@ -56,6 +56,31 @@ describe("P0-03a: deleteConversation cleans up all conversation-scoped data and 
     await store.close();
   });
 
+  it("v6 purges only legacy orphans and removes precise coordinates, including after v5", async () => {
+    const db = store.getDatabase();
+    const active = await store.createConversation("mano");
+    await store.saveProfile({ ...store.getProfile(), city: {
+      name: "Sample", country: "", adm1: "", adm2: "", latitude: -12.3456789, longitude: 98.7654321,
+    } });
+    for (const id of ["deleted", active.id]) {
+      db.run("INSERT INTO photos (id,conversation_id,character_id,tag,status,image_blob,created_at,updated_at) VALUES (?,?,'mano','test','ready',?,'t','t')",
+        [id, id, new Uint8Array([1])]);
+      db.run("INSERT INTO memories (source_character_id,conversation_id,text,created_at) VALUES ('mano',?,?,'t')", [id, id]);
+      db.run("INSERT INTO local_call_log (character_id,conversation_id,seconds,created_at) VALUES ('mano',?,60,'t')", [id]);
+    }
+    db.run("INSERT INTO local_call_log (character_id,conversation_id,seconds,created_at) VALUES ('mano',NULL,30,'t')");
+    db.exec("PRAGMA user_version = 5");
+    migrateUserDatabase(db);
+    expect(db.all("SELECT id FROM photos")).toEqual([{ id: active.id }]);
+    expect(db.all("SELECT conversation_id FROM memories ORDER BY id")).toEqual([
+      { conversation_id: null }, { conversation_id: active.id },
+    ]);
+    expect(db.all("SELECT conversation_id FROM local_call_log ORDER BY id")).toEqual([
+      { conversation_id: active.id }, { conversation_id: null },
+    ]);
+    expect(store.getProfile().city).toMatchObject({ name: "Sample", latitude: -12.3, longitude: 98.8 });
+  });
+
   it("removes photos (with blobs), local_call_log, reach_outs, affinity_hurts, messages, and events while preserving memories with NULL conversation_id", async () => {
     const db = store.getDatabase();
     const oldConv = await store.createConversation("mano");
@@ -463,7 +488,7 @@ describe("Schema v4 -> v5 migration: letters table rebuild without UNIQUE(charac
       expect(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(
         APP_SCHEMA_VERSION,
       );
-      expect(APP_SCHEMA_VERSION).toBe(5);
+      expect(APP_SCHEMA_VERSION).toBe(6);
       migrateUserDatabase(db);
 
       // Existing rows & IDs are preserved untouched.

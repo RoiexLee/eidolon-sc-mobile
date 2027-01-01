@@ -57,6 +57,12 @@ npx expo start --dev-client
 
 确保手机与电脑处于同一局域网 / 热点或 Tailscale 下，在开发壳内扫码即可实时加载最新代码测试原生硬件 AEC 通话、本地素材导入和切后台定时通知。
 
+### 升级说明
+
+首次打开会将本地数据库升级到 v6，清理已删除对话的残留数据，旧城市坐标保留一位小数。旧版移动端 FORMAT 5 备份中误命名为 WebP 的 PNG/JPEG 将在本地导入时转换。照片无法转换或数据包超过 200 MiB 时请检查提示，可取消勾选照片单独备份其他数据。
+
+自托管的自带密钥按服务器和账号分别保存。旧版 WebView 中没有服务器归属的密钥不会自动转移，请在对应服务器重新录入。纯本地密钥不受影响。更新代码后请在 `mobile/` 下执行 `npm ci` 以安装图片编解码依赖及补丁。
+
 ### 3. 构建正式安装包（iOS 未签名 IPA / Android APK）
 
 通过 GitHub Actions 的 **Mobile Release** 工作流手动触发（或推送 `mobile-v*` 标签），自动产出：
@@ -78,7 +84,7 @@ base64 -w 0 release.keystore
 - `ANDROID_KEY_ALIAS`：密钥别名（如 `eidolon`）
 - `ANDROID_KEY_PASSWORD`：私钥密码
 
-4 个 Secrets 配置齐全后，**Mobile Release** 会自动签出正式发布版 APK；若尚未配置，工作流会发出警告并回退为调试签名以方便测试出包（手动触发时可勾选 `require_release_signing` 强制要求正式签名）。
+标签触发和默认手动构建均要求 4 个 Secrets 完整配置，出包后校验 APK 证书指纹。仅手动取消 `require_release_signing` 且密钥不全时允许调试签名，此时仅保留 Actions 工件，整次运行不发布 GitHub Release。旧版调试签名 APK 无法由不同证书签名的 APK 覆盖安装，请先导出备份并验证能恢复，再考虑卸载。
 
 ---
 

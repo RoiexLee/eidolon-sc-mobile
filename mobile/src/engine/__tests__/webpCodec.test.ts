@@ -93,12 +93,12 @@ function buildTestPng(opts: {
 }
 
 describe("webpCodec (pure TS VP8L WebP encoder + PNG & Baseline JPEG decoders)", () => {
-  it("encodes opaque and translucent RGBA buffers to RFC 9649 VP8L WebP with valid RIFF alignment", () => {
+  it("encodes opaque and translucent RGBA buffers to RFC 9649 VP8L WebP with valid RIFF alignment", async () => {
     // 1x1 opaque red pixel (odd payload length tests RIFF even padding)
     const opaqueRgba = new Uint8Array([255, 10, 20, 255]);
-    const opaqueWebp = encodeRgbaToVp8lWebp(opaqueRgba, 1, 1);
+    const opaqueWebp = await encodeRgbaToVp8lWebp(opaqueRgba, 1, 1);
     expect(detectImageMime(opaqueWebp)).toBe("image/webp");
-    expect(isValidWebpBytes(opaqueWebp)).toBe(true);
+    expect(await isValidWebpBytes(opaqueWebp)).toBe(true);
     expect(opaqueWebp.byteLength % 2).toBe(0);
     // alpha_is_used bit (bit 4 of VP8L byte 4 -> offset 24) should be 0
     expect((opaqueWebp[24] >>> 4) & 1).toBe(0);
@@ -108,16 +108,16 @@ describe("webpCodec (pure TS VP8L WebP encoder + PNG & Baseline JPEG decoders)",
       255, 0, 0, 255, 0, 255, 0, 128,
       0, 0, 255, 64, 255, 255, 255, 0,
     ]);
-    const alphaWebp = encodeRgbaToVp8lWebp(alphaRgba, 2, 2);
+    const alphaWebp = await encodeRgbaToVp8lWebp(alphaRgba, 2, 2);
     expect(detectImageMime(alphaWebp)).toBe("image/webp");
-    expect(isValidWebpBytes(alphaWebp)).toBe(true);
+    expect(await isValidWebpBytes(alphaWebp)).toBe(true);
     expect((alphaWebp[24] >>> 4) & 1).toBe(1);
 
     // Valid WebP passed to ensureWebpBytes returns the exact same instance (zero overhead)
-    expect(ensureWebpBytes(alphaWebp)).toBe(alphaWebp);
+    expect(await ensureWebpBytes(alphaWebp)).toBe(alphaWebp);
   });
 
-  it("decodes PNG color types 0/2/3/4/6, 16-bit downsampling, split IDAT, and all 5 scanline filters accurately", () => {
+  it("decodes PNG color types 0/2/3/4/6, 16-bit downsampling, split IDAT, and all 5 scanline filters accurately", async () => {
     // 1. 2x2 RGB (colorType=2) with filter 0 and filter 1 (Sub), split across 2 IDAT chunks
     const rgbScanlines = new Uint8Array([
       0, 10, 20, 30, 40, 50, 60, // row 0: None -> (10,20,30), (40,50,60)
@@ -187,17 +187,17 @@ describe("webpCodec (pure TS VP8L WebP encoder + PNG & Baseline JPEG decoders)",
     ]);
 
     // 4. ensureWebpBytes converts PNG to valid WebP
-    const converted = ensureWebpBytes(palPng);
+    const converted = await ensureWebpBytes(palPng);
     expect(converted).not.toBeNull();
     expect(detectImageMime(converted!)).toBe("image/webp");
-    expect(isValidWebpBytes(converted!)).toBe(true);
+    expect(await isValidWebpBytes(converted!)).toBe(true);
   });
 
-  it("decodes real Baseline 4:4:4 and 4:2:0 JPEGs and transcodes them to valid WebP", () => {
+  it("decodes real Baseline 4:4:4 and 4:2:0 JPEGs and transcodes them to valid WebP", async () => {
     for (const b64 of [REAL_JPEG_444_B64, REAL_JPEG_420_B64]) {
       const jpegBytes = new Uint8Array(Buffer.from(b64, "base64"));
       expect(detectImageMime(jpegBytes)).toBe("image/jpeg");
-      const decoded = decodeJpegToRgba(jpegBytes);
+      const decoded = await decodeJpegToRgba(jpegBytes);
       expect(decoded).not.toBeNull();
       expect(decoded!.width).toBe(4);
       expect(decoded!.height).toBe(4);
@@ -206,23 +206,33 @@ describe("webpCodec (pure TS VP8L WebP encoder + PNG & Baseline JPEG decoders)",
       expect(decoded!.rgba[0]).toBeLessThan(80);
       expect(decoded!.rgba[(3 * 4 + 3) * 4]).toBeGreaterThan(170);
 
-      const webp = ensureWebpBytes(jpegBytes);
+      const webp = await ensureWebpBytes(jpegBytes);
       expect(webp).not.toBeNull();
       expect(detectImageMime(webp!)).toBe("image/webp");
-      expect(isValidWebpBytes(webp!)).toBe(true);
+      expect(await isValidWebpBytes(webp!)).toBe(true);
     }
   });
 
-  it("rejects truncated, corrupt, oversized (decompression-bomb), and non-image inputs safely", () => {
-    expect(ensureWebpBytes(new Uint8Array(0))).toBeNull();
-    expect(ensureWebpBytes(new Uint8Array([1, 2, 3, 4, 5]))).toBeNull();
+  it("decodes progressive JPEG, compresses solids and rejects damaged WebP payloads", async () => {
+    const jpeg = new Uint8Array(Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAAgACADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAVAQEBAAAAAAAAAAAAAAAAAAAAA//aAAwDAQACEAMQAAABjhaIAAH/xAAUEAEAAAAAAAAAAAAAAAAAAABA/9oACAEBAAEFAgf/xAAUEQEAAAAAAAAAAAAAAAAAAAAg/9oACAEDAQE/AR//xAAUEQEAAAAAAAAAAAAAAAAAAAAg/9oACAECAQE/AR//xAAUEAEAAAAAAAAAAAAAAAAAAABA/9oACAEBAAY/Agf/xAAUEAEAAAAAAAAAAAAAAAAAAABA/9oACAEBAAE/IQf/2gAMAwEAAgADAAAAEAgggv/EABQRAQAAAAAAAAAAAAAAAAAAACD/2gAIAQMBAT8QH//EABQRAQAAAAAAAAAAAAAAAAAAACD/2gAIAQIBAT8QH//EABQQAQAAAAAAAAAAAAAAAAAAAED/2gAIAQEAAT8QB//Z", "base64"));
+    const converted = await ensureWebpBytes(jpeg);
+    expect(await isValidWebpBytes(converted!)).toBe(true);
+    const solid = await encodeRgbaToVp8lWebp(new Uint8Array(832 * 1216 * 4).fill(255), 832, 1216);
+    expect(solid.length).toBeLessThan(10_000);
+    solid.fill(0, 25);
+    expect(await isValidWebpBytes(solid)).toBe(false);
+  });
+
+  it("rejects truncated, corrupt, oversized (decompression-bomb), and non-image inputs safely", async () => {
+    expect(await ensureWebpBytes(new Uint8Array(0))).toBeNull();
+    expect(await ensureWebpBytes(new Uint8Array([1, 2, 3, 4, 5]))).toBeNull();
     // Truncated PNG header only
     expect(
-      ensureWebpBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+      await ensureWebpBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
     ).toBeNull();
     // Truncated WebP header
     expect(
-      isValidWebpBytes(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])),
+      await isValidWebpBytes(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])),
     ).toBe(false);
     // Oversized PNG dimensions (20000x20000 > 16384 limit) rejected before inflate
     const bombIhdr = new Uint8Array(13);
@@ -238,12 +248,12 @@ describe("webpCodec (pure TS VP8L WebP encoder + PNG & Baseline JPEG decoders)",
       makePngChunk("IEND", new Uint8Array(0)),
     ]);
     expect(decodePngToRgba(bombPng)).toBeNull();
-    expect(ensureWebpBytes(bombPng)).toBeNull();
+    expect(await ensureWebpBytes(bombPng)).toBeNull();
   });
 
   it.runIf(HAS_UPSTREAM_PYTHON)(
     "cross-validates bit-exact PNG->WebP and accurate JPEG->WebP transcoding against upstream Python Pillow",
-    () => {
+    async () => {
       // Ask upstream Pillow to synthesize diverse PNG & JPEG test images and return their raw RGBA + encoded bytes
       const genScript = `
 import base64, io, json
@@ -341,10 +351,10 @@ print(json.dumps(cases))
 
       for (const c of cases) {
         const inputBytes = new Uint8Array(Buffer.from(c.encoded_b64, "base64"));
-        const webp = ensureWebpBytes(inputBytes);
+        const webp = await ensureWebpBytes(inputBytes);
         expect(webp, `ensureWebpBytes failed for ${c.name}`).not.toBeNull();
         expect(detectImageMime(webp!), `bad MIME for ${c.name}`).toBe("image/webp");
-        expect(isValidWebpBytes(webp!), `invalid container for ${c.name}`).toBe(true);
+        expect(await isValidWebpBytes(webp!), `invalid container for ${c.name}`).toBe(true);
         transcoded.push({
           name: c.name,
           kind: c.kind,

@@ -116,8 +116,8 @@ describe("openNodeSqlite & migrations", () => {
   it("migrates fresh database to latest schema idempotently and rejects newer versions", () => {
     const db = openNodeSqlite(":memory:");
     try {
-      expect(CURRENT_SCHEMA_VERSION).toBe(5);
-      expect(APP_SCHEMA_VERSION).toBe(5);
+      expect(CURRENT_SCHEMA_VERSION).toBe(6);
+      expect(APP_SCHEMA_VERSION).toBe(6);
 
       migrateUserDatabase(db);
       const versionRow = db.get<{ user_version: number }>("PRAGMA user_version");

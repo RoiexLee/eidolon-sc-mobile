@@ -545,16 +545,10 @@ export async function generateImageBytes(
       throw badImageError("不是有效的 PNG / JPEG / WebP 图片");
     }
 
-    if (contentType !== "image/webp") {
-      const webpBytes = ensureWebpBytes(bytes);
-      if (webpBytes) {
-        recordImageStatus(opts, true);
-        return { bytes: webpBytes, contentType: "image/webp" };
-      }
-    }
-
+    const webpBytes = await ensureWebpBytes(bytes);
+    if (!webpBytes) throw badImageError("图片损坏、过大或无法转换");
     recordImageStatus(opts, true);
-    return { bytes, contentType };
+    return { bytes: webpBytes, contentType: "image/webp" };
   } catch (err) {
     if (!didTimeout() && opts?.signal?.aborted) {
       throw err;

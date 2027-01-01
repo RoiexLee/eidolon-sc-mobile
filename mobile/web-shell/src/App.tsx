@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import { Component, useEffect, useMemo, useState, useSyncExternalStore, type MouseEvent, type ReactNode } from "react";
 
 import NavLayout from "@/app/(app)/(nav)/layout";
 import ConversationsLayout from "@/app/(app)/(nav)/(conversations)/layout";
@@ -63,7 +63,6 @@ import {
   setRuntimeMode,
   startNativeOAuth,
   subscribeRuntimeMode,
-  type RuntimeModeKind,
   type RuntimeModeSnapshot,
 } from "./bridge/transportClient";
 import { ExternalAssetSourceSection } from "./components/ExternalAssetSourceSection";
@@ -143,38 +142,47 @@ function NotFoundScreen() {
   );
 }
 
-function useRuntimeModeSnapshot(): RuntimeModeSnapshot {
-  const inWebView = isNativeWebView();
-  const [snapshot, setSnapshot] = useState<RuntimeModeSnapshot>(
-    () => getCachedRuntimeMode() ?? { mode: "local", serverUrl: null },
-  );
+const desktopMode: RuntimeModeSnapshot = { mode: "local", serverUrl: null };
 
-  useEffect(() => {
-    if (!inWebView) {
-      setSnapshot({ mode: "local", serverUrl: null });
-      return;
-    }
-    let active = true;
-    const off = subscribeRuntimeMode((next) => {
-      if (active) setSnapshot(next);
-    });
-    getRuntimeMode().then(
-      (next) => {
-        if (active) setSnapshot(next);
-      },
-      () => {},
-    );
-    return () => {
-      active = false;
-      off();
-    };
-  }, [inWebView]);
-
-  return snapshot;
+function readMode() {
+  return isNativeWebView() ? getCachedRuntimeMode() : desktopMode;
 }
 
-function useRuntimeModeKind(): RuntimeModeKind {
-  return useRuntimeModeSnapshot().mode;
+// Only mount account-dependent screens once the host identifies the key namespace.
+// Keep RouterProvider and native navigation active while waiting for the first reply.
+function RuntimeRoutes() {
+  const mode = useSyncExternalStore(subscribeRuntimeMode, readMode);
+  const [attempt, setAttempt] = useState(0);
+  const [timedOut, setTimedOut] = useState(false);
+  useEffect(() => {
+    if (mode) return;
+    // installOwnKeysSync already sent the initial request during bootstrap.
+    if (attempt > 0) void getRuntimeMode().catch(() => {});
+    const timer = setTimeout(() => setTimedOut(true), 8000);
+    return () => clearTimeout(timer);
+  }, [mode, attempt]);
+
+  if (mode) return <AppRoutes />;
+  return (
+    <Empty className="h-full">
+      {timedOut ? (
+        <>
+          <EmptyHeader><EmptyTitle>暂时无法获取运行模式</EmptyTitle></EmptyHeader>
+          <EmptyContent>
+            <Button variant="outline" onClick={() => {
+              setTimedOut(false);
+              setAttempt(n => n + 1);
+            }}>重试</Button>
+          </EmptyContent>
+        </>
+      ) : <Spinner aria-label="正在加载运行模式" />}
+    </Empty>
+  );
+}
+
+function useRuntimeModeSnapshot(): RuntimeModeSnapshot {
+  // All consumers are descendants of RuntimeRoutes.
+  return useSyncExternalStore(subscribeRuntimeMode, readMode)!;
 }
 
 const KNOWN_SIGN_IN_REASONS = new Set([
@@ -333,7 +341,7 @@ function MobileLoginScreen() {
 }
 
 function SettingsRouteContent({ category }: { category: SettingsCategory }) {
-  const runtimeMode = useRuntimeModeKind();
+  const runtime = useRuntimeModeSnapshot();
 
   if (category === "appearance") {
     return (
@@ -352,7 +360,7 @@ function SettingsRouteContent({ category }: { category: SettingsCategory }) {
   if (category === "own-keys") {
     return (
       <SettingsPane category="own-keys">
-        <OwnKeysSettings />
+        <OwnKeysSettings key={runtime.mode === "remote" ? runtime.serverUrl : "local"} />
         <LocalEnhancementKeysSection />
       </SettingsPane>
     );
@@ -360,7 +368,7 @@ function SettingsRouteContent({ category }: { category: SettingsCategory }) {
   if (category === "sign-in") {
     return (
       <SettingsPane category="sign-in">
-        {runtimeMode === "remote" && (
+        {runtime.mode === "remote" && (
           <>
             <SignInSettings />
             <AdminEntry />
@@ -546,7 +554,7 @@ export function App() {
 
   return (
     <RouterProvider>
-      <AppRoutes />
+      <RuntimeRoutes />
     </RouterProvider>
   );
 }

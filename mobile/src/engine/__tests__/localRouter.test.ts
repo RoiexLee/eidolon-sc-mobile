@@ -1736,9 +1736,7 @@ describe("LocalRouter", () => {
   });
 
   it("integrates A4 image check (OpenAI & NovelAI), photo status/image binary, message photo attachment, service-status image, and turn forwarding", async () => {
-    const pngBytes = new Uint8Array([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-    ]);
+    const pngBytes = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAE0lEQVR4nGPkUbJggAEmOAsvBwAUxABu6v+piAAAAABJRU5ErkJggg==", "base64"));
     const pngB64 = Buffer.from(pngBytes).toString("base64");
     const naiZip = zipSync({ "image_0.png": pngBytes });
     const tracker = createServiceStatusTracker();
@@ -1890,9 +1888,9 @@ describe("LocalRouter", () => {
 
     const imageRes = await imgRouter.handle(`/api/photos/${pending.id}/image`);
     expect(imageRes.status).toBe(200);
-    expect(imageRes.headers.get("content-type")).toBe("image/png");
+    expect(imageRes.headers.get("content-type")).toBe("image/webp");
     expect(imageRes.headers.get("cache-control")).toBe("private, max-age=86400");
-    expect(new Uint8Array(await imageRes.arrayBuffer())).toEqual(pngBytes);
+    expect(Buffer.from(await imageRes.arrayBuffer()).subarray(8, 12).toString()).toBe("WEBP");
 
     const msgs = (await (
       await imgRouter.handle(`/api/conversations/${conv.id}/messages`)

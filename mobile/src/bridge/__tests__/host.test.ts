@@ -937,6 +937,7 @@ describe("NativeBridgeHost", () => {
     expect(sent).toContainEqual({
       type: "api.response",
       id: "del_ok",
+      localAccountDeleted: true,
       status: 204,
       headers: {},
     });
@@ -1257,6 +1258,24 @@ describe("NativeBridgeHost", () => {
     }
   });
 
+  it("drops a delayed OAuth result even if the user switches away and back", async () => {
+    let resolve!: (result: { ok: true; token: string }) => void;
+    const result = new Promise<{ ok: true; token: string }>(done => { resolve = done; });
+    const save = vi.fn(async () => {});
+    const host = createNativeBridgeHost({
+      send: vi.fn(), getAppMode: () => "remote",
+      getActiveServerOrigin: () => "https://a.example.com",
+      setActiveServerOrigin: async () => {}, switchAppModeWithReset: async () => {},
+      startMobileOAuth: () => result, setActiveBearerToken: save,
+    });
+    host.handleMessage({ type: "auth.startOAuth", id: "old", provider: "github" });
+    host.handleMessage({ type: "runtime.setMode", id: "switch", mode: "remote", serverUrl: "https://b.example.com" });
+    resolve({ ok: true, token: "stale" });
+    await flushMicrotasks();
+    expect(save).not.toHaveBeenCalled();
+    host.dispose();
+  });
+
   it("bridges auth.startOAuth and auth.devLogin to mobileApi and persists Bearer tokens (P0-02)", async () => {
     const sent: NativeToWebMessage[] = [];
     let activeOrigin: string | null = "https://selfhosted.example.com";
@@ -1384,11 +1403,13 @@ describe("NativeBridgeHost", () => {
 
     host.handleMessage({
       type: "ownKeys.sync",
+      serverOrigin: "https://server-a.example.com",
       userId: "user-remote-1",
       ownKeys: { tts: { api_key: "fish-remote-1" } },
     });
     host.handleMessage({
       type: "call.start",
+      serverOrigin: "https://server-a.example.com",
       id: "remote_call_1",
       conversationId: "conv_1",
       preferences: { muted: false, quality: "high", micId: "", phoneTexture: false },

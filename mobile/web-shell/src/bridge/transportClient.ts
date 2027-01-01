@@ -143,7 +143,7 @@ function dispatchNativeMessage(raw: unknown): void {
   if (typed.type === "runtime.mode") {
     updateCachedRuntimeMode({ mode: typed.mode, serverUrl: typed.serverUrl });
   } else if (typed.type === "api.response" && pendingAccountDeleteIds.delete(typed.id)) {
-    if (typed.status === 204) {
+    if (typed.status === 204 && typed.localAccountDeleted) {
       clearLocalAccountExtrasInStorage();
     }
   } else if (typed.type === "api.error") {

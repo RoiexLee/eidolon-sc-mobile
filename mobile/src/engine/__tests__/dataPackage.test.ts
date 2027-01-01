@@ -61,8 +61,8 @@ function makePackageZip(
 }
 
 // Genuine RFC 9649 VP8L 2x2 WebP image accepted by upstream Pillow
-function fakeWebpBytes(): Uint8Array {
-  return encodeRgbaToVp8lWebp(
+async function fakeWebpBytes(): Promise<Uint8Array> {
+  return await encodeRgbaToVp8lWebp(
     new Uint8Array([
       240, 80, 120, 255, 60, 200, 140, 255,
       90, 110, 230, 255, 255, 220, 40, 255,
@@ -224,7 +224,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
 
     // 2026-10-19T18:00:00Z is 2026-10-20 02:00 in Beijing -> filename must use Beijing date
     const now = new Date("2026-10-19T18:00:00.000Z");
-    const { bytes, filename } = exportLocalDataPackage(
+    const { bytes, filename } = await exportLocalDataPackage(
       sourceStore,
       [...DATA_PACKAGE_CATEGORIES],
       now,
@@ -371,7 +371,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     );
 
     // Export everything
-    const exported = exportLocalDataPackage(
+    const exported = await exportLocalDataPackage(
       sourceStore,
       [...DATA_PACKAGE_CATEGORIES],
       fixedNow,
@@ -465,7 +465,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     }
 
     // Re-export from targetStore preserves delivery cues & structure symmetrically
-    const reExported = exportLocalDataPackage(
+    const reExported = await exportLocalDataPackage(
       targetStore,
       [...DATA_PACKAGE_CATEGORIES],
       fixedNow,
@@ -1067,7 +1067,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
         ],
       },
       {
-        [`photos/${photoId}.webp`]: [fakeWebpBytes(), 0],
+        [`photos/${photoId}.webp`]: [await fakeWebpBytes(), 0],
       },
     );
 
@@ -1100,7 +1100,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     expect(importedPhotos[0].id).not.toBe(photoId); // remapped to a fresh local photo ID
     expect(importedPhotos[0].status).toBe("ready");
     expect(importedPhotos[0].tag).toBe("shot: selfie");
-    expect(new Uint8Array(importedPhotos[0].image_blob!)).toEqual(fakeWebpBytes());
+    expect(new Uint8Array(importedPhotos[0].image_blob!)).toEqual(await fakeWebpBytes());
 
     const importedLetters = targetStore.getDatabase().all<{
       character_id: string;
@@ -1262,7 +1262,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
       city: null,
     });
 
-    const pkg = exportLocalDataPackage(sourceStore, ["profile", "conversations"]).bytes;
+    const pkg = (await exportLocalDataPackage(sourceStore, ["profile", "conversations"])).bytes;
     // Only include conversations -> profile MUST NOT be touched
     const skippedProfile = await importLocalDataPackage(targetStore, pkg, ["conversations"], {
       deviceTimeZone: "Asia/Shanghai",
@@ -1284,7 +1284,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     });
   });
 
-  it("sets memory.conversation to null when exporting memories without conversations", () => {
+  it("sets memory.conversation to null when exporting memories without conversations", async () => {
     const db = sourceStore.getDatabase();
     db.run(
       `INSERT INTO conversations (id, character_id, title, ended, created_at, updated_at)
@@ -1295,7 +1295,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
        VALUES ('mano', 'c_only', '制作人喜欢红茶', '2026-09-25T12:01:00Z', NULL)`,
     );
 
-    const { bytes } = exportLocalDataPackage(sourceStore, ["memories"]);
+    const { bytes } = await exportLocalDataPackage(sourceStore, ["memories"]);
     const data = JSON.parse(new TextDecoder().decode(unzipSync(bytes)["data.json"]));
     expect(data.conversations).toBeUndefined();
     expect(data.memories[0].conversation).toBeNull();
@@ -1422,7 +1422,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
 
     // Hold a slow Blob.arrayBuffer() to simulate an in-flight import holding the single-flight lock
     let releaseBody!: () => void;
-    const validPkg = exportLocalDataPackage(sourceStore, ["profile"]).bytes;
+    const validPkg = (await exportLocalDataPackage(sourceStore, ["profile"])).bytes;
     const slowBlob = toBlob(validPkg);
     const origArrayBuffer = slowBlob.arrayBuffer.bind(slowBlob);
     slowBlob.arrayBuffer = () =>
@@ -1460,7 +1460,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     expect(afterCheck.status).toBe(204);
   });
 
-  it("round-trips photos (transcoding legacy PNG/JPEG to real WebP, degrading corrupt/pending to timeout), calls inside main tx, and letters", async () => {
+  it("round-trips photos (transcoding legacy PNG/JPEG to real WebP, rejecting corrupt data and marking pending as timeout), calls inside main tx, and letters", async () => {
     const fixedNow = new Date("2026-10-25T06:00:00.000Z");
     const pngBytes = makeValidPngBytes();
     const jpegBytes = makeValidJpegBytes();
@@ -1468,7 +1468,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
       0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     ]);
-    const webpBytes = fakeWebpBytes();
+    const webpBytes = await fakeWebpBytes();
 
     const srcDb = sourceStore.getDatabase();
     const convId = "conv_full_media_1";
@@ -1542,7 +1542,9 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
       ],
     );
 
-    const exported = exportLocalDataPackage(
+    await expect(exportLocalDataPackage(sourceStore, ["conversations", "photos"])).rejects.toMatchObject({ status: 422 });
+    sourceStore.getDatabase().run("UPDATE photos SET status = 'failed', reason = 'timeout' WHERE id = 'src_corrupt_photo_6'");
+    const exported = await exportLocalDataPackage(
       sourceStore,
       ["conversations", "photos", "letters"],
       fixedNow,
@@ -1563,7 +1565,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
       "photos/src_jpeg_photo_5.webp",
     ]) {
       expect(detectImageMime(zipEntries[key])).toBe("image/webp");
-      expect(isValidWebpBytes(zipEntries[key])).toBe(true);
+      expect(await isValidWebpBytes(zipEntries[key])).toBe(true);
     }
     const manifest = JSON.parse(new TextDecoder().decode(zipEntries["manifest.json"]));
     expect(manifest.counts).toEqual({
@@ -1639,12 +1641,12 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     expect(new Uint8Array(tgtPhotos[0].image_blob!)).toEqual(webpBytes);
     expect(tgtPhotos[1].id).not.toBe("src_png_photo_2");
     expect(detectImageMime(new Uint8Array(tgtPhotos[1].image_blob!))).toBe("image/webp");
-    expect(isValidWebpBytes(new Uint8Array(tgtPhotos[1].image_blob!))).toBe(true);
+    expect(await isValidWebpBytes(new Uint8Array(tgtPhotos[1].image_blob!))).toBe(true);
     expect(tgtPhotos[2]).toMatchObject({ status: "failed", reason: "timeout", image_blob: null });
     expect(tgtPhotos[3]).toMatchObject({ status: "failed", reason: "own_key_failed", image_blob: null });
     expect(tgtPhotos[4].id).not.toBe("src_jpeg_photo_5");
     expect(detectImageMime(new Uint8Array(tgtPhotos[4].image_blob!))).toBe("image/webp");
-    expect(isValidWebpBytes(new Uint8Array(tgtPhotos[4].image_blob!))).toBe(true);
+    expect(await isValidWebpBytes(new Uint8Array(tgtPhotos[4].image_blob!))).toBe(true);
     expect(tgtPhotos[5]).toMatchObject({ status: "failed", reason: "timeout", image_blob: null });
 
     // Verify imported letter marked read & popped
@@ -1684,7 +1686,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     expect(targetStore.getDatabase().all(`SELECT id FROM photos`)).toHaveLength(6);
 
     // Optional exportLetters / importLetters delegates work when provided
-    const customExport = exportLocalDataPackage(sourceStore, ["letters"], fixedNow, {
+    const customExport = await exportLocalDataPackage(sourceStore, ["letters"], fixedNow, {
       exportLetters: () => [
         {
           character_id: "kogane",
@@ -1722,10 +1724,10 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     sourceStore.getDatabase().run(
       `INSERT INTO photos (id, conversation_id, message_id, character_id, tag, status, reason, image_blob, created_at, updated_at)
        VALUES ('p_opt_out_1', ?, ?, 'mano', 'shot: selfie', 'ready', NULL, ?, '2026-10-01T10:00:00Z', '2026-10-01T10:00:05Z')`,
-      [conv.id, replyMessage.id, fakeWebpBytes()],
+      [conv.id, replyMessage.id, await fakeWebpBytes()],
     );
 
-    const exported = exportLocalDataPackage(sourceStore, ["conversations", "photos"]);
+    const exported = await exportLocalDataPackage(sourceStore, ["conversations", "photos"]);
     const imported = await importLocalDataPackage(targetStore, exported.bytes, ["conversations"], {
       deviceTimeZone: "Asia/Shanghai",
     });
@@ -1734,7 +1736,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
     expect(targetStore.getDatabase().all(`SELECT id FROM photos`)).toHaveLength(0);
   });
 
-  it("rejects packages whose photos/<id>.webp entry carries non-WebP (e.g. PNG) bytes", async () => {
+  it("rejects mislabeled photos in strict mode and recovers legacy mobile PNGs when enabled", async () => {
     const photoId = "png_disguised_as_webp_001";
     const disguisedPkg = makePackageZip(
       {
@@ -1788,6 +1790,20 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
         deviceTimeZone: "Asia/Shanghai",
       }),
     ).rejects.toMatchObject({ status: 422, code: "broken" });
+    const files = unzipSync(disguisedPkg);
+    const damaged = await fakeWebpBytes();
+    damaged.fill(0, 25);
+    files[`photos/${photoId}.webp`] = damaged.slice();
+    await expect(importLocalDataPackage(targetStore, zipSync(files, { level: 0 }), ["conversations"], {
+      deviceTimeZone: "Asia/Shanghai", allowLegacyMobilePhotos: true,
+    })).rejects.toMatchObject({ code: "broken" });
+    expect(targetStore.listConversations("mano")).toHaveLength(0);
+    const recovered = await importLocalDataPackage(targetStore, disguisedPkg, ["conversations", "photos"], {
+      deviceTimeZone: "Asia/Shanghai", allowLegacyMobilePhotos: true,
+    });
+    expect(recovered.photos).toBe(1);
+    const saved = targetStore.getDatabase().get<{ image_blob: Uint8Array }>("SELECT image_blob FROM photos");
+    expect(await isValidWebpBytes(saved!.image_blob)).toBe(true);
   });
 
   it("rolls back both conversations and imported calls atomically when a call or subsequent write fails", async () => {
@@ -1974,7 +1990,7 @@ describe("local dataPackage engine (FORMAT 1-5)", () => {
                 ('mano', '["her_birthday"]', '2026-04-25', '2026-04-25T12:00:00.000000+00:00', 'プロデューサーさんへ', '[{"ja":"二通目","zh":"第二封"}]', NULL, NULL)`,
       );
 
-      const exported = exportLocalDataPackage(
+      const exported = await exportLocalDataPackage(
         sourceStore,
         [...DATA_PACKAGE_CATEGORIES],
         fixedNow,

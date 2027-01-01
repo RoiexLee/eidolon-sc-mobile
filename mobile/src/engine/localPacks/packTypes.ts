@@ -35,6 +35,8 @@ export interface StoriesPackStatus {
 }
 
 export interface LocalPacksStatus {
+  /** An interrupted ZIP install is still awaiting recovery. Stories are separate. */
+  recoveryError?: string;
   stand: StandPackStatus;
   audio: AudioPackStatus;
   stories: StoriesPackStatus;

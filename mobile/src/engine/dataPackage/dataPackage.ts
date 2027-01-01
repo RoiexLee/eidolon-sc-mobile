@@ -28,7 +28,7 @@ import { beijingDayOf } from "@mobile/engine/gameplay/affinity";
 import { FEWEST_DAYS, isValidIsoDay, MOST_DAYS } from "@mobile/engine/gameplay/cycles";
 import { detectImageMime } from "@mobile/engine/photos/imageGeneration";
 import { generatePhotoId } from "@mobile/engine/photos/photos";
-import { ensureWebpBytes, isValidWebpBytes } from "@mobile/engine/photos/webpCodec";
+import { ensureWebpBytes } from "@mobile/engine/photos/webpCodec";
 import { getBundledCharacter, getBundledGift } from "@mobile/engine/prompt/catalog";
 import { DEFAULT_TIMEZONE, effectiveTimeZone } from "@mobile/engine/prompt/producer";
 import { getZonedDateTimeParts } from "@mobile/engine/prompt/today";
@@ -421,6 +421,8 @@ export interface ExportDataPackageOptions {
 }
 
 export interface ImportDataPackageOptions {
+  /** v4 mobile databases produced FORMAT 5 backups with PNG/JPEG in .webp entries. */
+  allowLegacyMobilePhotos?: boolean;
   deviceTimeZone: string;
   now?: Date;
   /** Optional delegate overriding how `letters` are persisted inside the import transaction. */
@@ -722,33 +724,19 @@ function exportConversations(
 
           if (photoRow.status === "ready") {
             const rawBytes = toBlobBytes(photoRow.image_blob);
-            const webpBytes =
-              rawBytes && rawBytes.byteLength > 0 ? ensureWebpBytes(rawBytes) : null;
-            if (
-              webpBytes &&
-              webpBytes.byteLength > 0 &&
-              webpBytes.byteLength <= MAX_PHOTO_BYTES
-            ) {
-              photoFiles.set(exportPhotoId, webpBytes);
-              packagedPhoto = {
-                id: exportPhotoId,
-                tag: photoRow.tag,
-                status: "ready",
-                reason: null,
-                created_at: photoCreatedAt,
-                updated_at: photoUpdatedAt,
-              };
-            } else {
-              // Matches upstream `_write_pictures`: missing/corrupt/unconvertible picture exports as timeout failure.
-              packagedPhoto = {
-                id: exportPhotoId,
-                tag: photoRow.tag,
-                status: "failed",
-                reason: "timeout",
-                created_at: photoCreatedAt,
-                updated_at: photoUpdatedAt,
-              };
+            if (!rawBytes?.length) {
+              throw new DataPackageHttpError(422, "有照片缺少图片文件，未生成备份。请检查照片或取消勾选照片后重试。");
             }
+            // Finish gathering the database snapshot before any asynchronous codec work.
+            photoFiles.set(exportPhotoId, rawBytes);
+            packagedPhoto = {
+              id: exportPhotoId,
+              tag: photoRow.tag,
+              status: "ready",
+              reason: null,
+              created_at: photoCreatedAt,
+              updated_at: photoUpdatedAt,
+            };
           } else if (photoRow.status === "pending" || photoRow.status === "generating") {
             // In-flight photos export as failed/timeout (`docs/data-package-format.md`).
             packagedPhoto = {
@@ -985,12 +973,12 @@ function exportLetters(db: SqlDatabase): PackagedLetter[] {
  * FORMAT 5 `.zip` archive (`manifest.json` first and stored uncompressed, followed by
  * uncompressed `photos/<id>.webp` entries, then deflated 2-space indented `data.json`).
  */
-export function exportLocalDataPackage(
+export async function exportLocalDataPackage(
   store: LocalStore,
   include: readonly Category[],
   now: Date = new Date(),
   opts?: ExportDataPackageOptions,
-): { bytes: Uint8Array; filename: string } {
+): Promise<{ bytes: Uint8Array; filename: string }> {
   const categories = normalizeChosenCategories(include);
   const db = store.getDatabase();
   const data: PackagedData = {};
@@ -1052,6 +1040,18 @@ export function exportLocalDataPackage(
     counts.letters = letters.length;
   }
 
+  let pictureBytes = 0;
+  for (const [id, raw] of exportedPhotos) {
+    if (raw.length > MAX_PHOTO_BYTES) throw tooLargePackageError();
+    const webp = await ensureWebpBytes(raw);
+    if (!webp) {
+      throw new DataPackageHttpError(422, "有照片无法转换，未生成备份。请检查照片或取消勾选照片后重试。");
+    }
+    pictureBytes += webp.length;
+    if (pictureBytes > MAX_PICTURES_BYTES) throw tooLargePackageError();
+    exportedPhotos.set(id, webp);
+  }
+
   const manifest: PackagedManifest = {
     format: DATA_PACKAGE_FORMAT,
     exported_at: formatDateAsUtcMicros(now),
@@ -1072,7 +1072,11 @@ export function exportLocalDataPackage(
   }
   zipEntries[DATA_ENTRY] = [dataBytes, { level: 6, mtime: now }];
 
+  if (dataBytes.length > MAX_DATA_BYTES || manifestBytes.length > MAX_MANIFEST_BYTES) {
+    throw tooLargePackageError();
+  }
   const bytes = zipSync(zipEntries);
+  if (bytes.length > MAX_PACKAGE_BYTES) throw tooLargePackageError();
 
   const filename = `eidolon-data-package-${beijingDayOf(now)}.zip`;
   return { bytes, filename };
@@ -1253,6 +1257,10 @@ function validateCity(raw: unknown): PackagedCity {
   const longitude = assertFiniteNumber(raw.longitude);
   if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
     throw brokenPackageError();
+  }
+  // Legacy mobile profile backups may still contain unrounded GPS fixes.
+  if (latitude !== Number(latitude.toFixed(5)) || longitude !== Number(longitude.toFixed(5))) {
+    return { name, adm2, adm1, country, latitude: Math.round(latitude * 10) / 10, longitude: Math.round(longitude * 10) / 10 };
   }
   return { name, adm2, adm1, country, latitude, longitude };
 }
@@ -1770,9 +1778,6 @@ function readAndValidateZip(zipBytes: Uint8Array): ParsedZipContents {
     const match = PHOTO_ENTRY_RE.exec(rec.name);
     if (!match) throw brokenPackageError();
     const bytes = concatChunks(rec.chunks, rec.size);
-    if (detectImageMime(bytes) !== "image/webp" || !isValidWebpBytes(bytes)) {
-      throw brokenPackageError();
-    }
     photoEntries.set(match[1], bytes);
   }
 
@@ -2004,6 +2009,20 @@ export async function importLocalDataPackage(
   opts: ImportDataPackageOptions,
 ): Promise<DataPackageImported> {
   const parsed = parseAndValidatePackage(zipBytes);
+  // Normalize before starting the write transaction. The standard importer stays
+  // strict, and the mobile recovery path only accepts decodable legacy pictures.
+  let picturesSize = 0;
+  for (const [id, bytes] of parsed.photoEntries) {
+    const mime = detectImageMime(bytes);
+    const legacy = opts.allowLegacyMobilePhotos && parsed.manifest.format === 5 &&
+      (mime === "image/png" || mime === "image/jpeg");
+    if (mime !== "image/webp" && !legacy) throw brokenPackageError();
+    const normalized = await ensureWebpBytes(bytes);
+    if (!normalized || normalized.length > MAX_PHOTO_BYTES) throw brokenPackageError();
+    picturesSize += normalized.length;
+    if (picturesSize > MAX_PICTURES_BYTES) throw tooLargePackageError();
+    parsed.photoEntries.set(id, normalized);
+  }
   const requested = new Set(normalizeChosenCategories(include));
   const target = new Set<Category>(
     parsed.manifest.categories.filter((cat) => requested.has(cat)),

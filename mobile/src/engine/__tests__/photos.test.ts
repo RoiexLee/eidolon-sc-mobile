@@ -103,8 +103,8 @@ function makeJpegBytes(): Uint8Array {
   );
 }
 
-function makeWebpBytes(): Uint8Array {
-  return encodeRgbaToVp8lWebp(new Uint8Array([100, 150, 200, 255]), 1, 1);
+async function makeWebpBytes(): Promise<Uint8Array> {
+  return await encodeRgbaToVp8lWebp(new Uint8Array([100, 150, 200, 255]), 1, 1);
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -286,10 +286,10 @@ action: waving
 });
 
 describe("imageGeneration (NovelAI ZIP, OpenAI b64_json & url, checkOwnImageKey, failure mapping)", () => {
-  it("detects PNG, JPEG, WebP magic bytes and rejects non-images; decodes strict base64", () => {
+  it("detects PNG, JPEG, WebP magic bytes and rejects non-images; decodes strict base64", async () => {
     expect(detectImageMime(makePngBytes())).toBe("image/png");
     expect(detectImageMime(makeJpegBytes())).toBe("image/jpeg");
-    expect(detectImageMime(makeWebpBytes())).toBe("image/webp");
+    expect(detectImageMime(await makeWebpBytes())).toBe("image/webp");
     expect(detectImageMime(strToU8("<html>error</html>"))).toBeNull();
 
     const png = makePngBytes();
@@ -336,7 +336,7 @@ describe("imageGeneration (NovelAI ZIP, OpenAI b64_json & url, checkOwnImageKey,
     });
 
     expect(result.contentType).toBe("image/webp");
-    expect(isValidWebpBytes(result.bytes)).toBe(true);
+    expect(await isValidWebpBytes(result.bytes)).toBe(true);
     expect(tracker.snapshot(["image"]).services).toEqual([{ service: "image", status: "ok" }]);
 
     // Corrupt non-ZIP response -> bad_image
@@ -364,7 +364,7 @@ describe("imageGeneration (NovelAI ZIP, OpenAI b64_json & url, checkOwnImageKey,
   });
 
   it("generates via OpenAI format (b64_json with data: prefix & url download) and handles gpt-image-* request shape", async () => {
-    const webp = makeWebpBytes();
+    const webp = await makeWebpBytes();
     const jpeg = makeJpegBytes();
 
     const cunzaiConfig: LocalImage = {
@@ -412,7 +412,7 @@ describe("imageGeneration (NovelAI ZIP, OpenAI b64_json & url, checkOwnImageKey,
       fetchImpl: urlFetch as unknown as typeof fetch,
     });
     expect(resUrl.contentType).toBe("image/webp");
-    expect(isValidWebpBytes(resUrl.bytes)).toBe(true);
+    expect(await isValidWebpBytes(resUrl.bytes)).toBe(true);
     expect(urlFetch).toHaveBeenCalledTimes(2);
 
     // 3. gpt-image-1 omits negative_prompt and response_format and requests native WebP output
@@ -616,7 +616,7 @@ describe("photos SQLite lifecycle (createPendingPhoto, attach, status/image, tas
     const image = getPhotoImage(store, created.id);
     expect(image).not.toBeNull();
     expect(image!.contentType).toBe("image/webp");
-    expect(isValidWebpBytes(image!.bytes)).toBe(true);
+    expect(await isValidWebpBytes(image!.bytes)).toBe(true);
     expect(tracker.snapshot(["image"]).services).toEqual([{ service: "image", status: "ok" }]);
   });
 
@@ -668,7 +668,7 @@ describe("photos SQLite lifecycle (createPendingPhoto, attach, status/image, tas
     db.run(
       `INSERT INTO photos (id, conversation_id, message_id, character_id, tag, status, reason, image_blob, created_at, updated_at)
        VALUES ('ready000000000000000000000000002', ?, NULL, 'mano', 'shot: other', 'ready', NULL, ?, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')`,
-      [conv.id, makeWebpBytes()],
+      [conv.id, await makeWebpBytes()],
     );
 
     const recovered = await failStaleGeneratingPhotos(store);
