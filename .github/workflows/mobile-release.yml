@@ -251,9 +251,9 @@ jobs:
           CERT_INFO="$("$APKSIGNER_BIN" verify --print-certs mobile/dist/EidolonSC-android.apk)"
           echo "$CERT_INFO"
           if [ "${SIGNING_MODE}" = "release" ]; then
-            ACTUAL_CERT="$(awk '/^Signer #1 certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$CERT_INFO")"
-            if [[ -z "$ACTUAL_CERT" || "$ACTUAL_CERT" != "$EXPECTED_CERT_SHA256" || "$CERT_INFO" == *"CN=Android Debug"* ]]; then
-              echo "::error::Android APK 证书与配置的正式密钥不匹配或使用了调试证书"
+            ACTUAL_CERTS="$(awk '/certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$CERT_INFO" | sort -u)"
+            if [[ -z "$ACTUAL_CERTS" || "$ACTUAL_CERTS" != "$EXPECTED_CERT_SHA256" || "$CERT_INFO" == *"CN=Android Debug"* ]]; then
+              echo "::error::Android APK 证书与配置的正式密钥不匹配或使用了调试证书（actual=${ACTUAL_CERTS:-empty}, expected=${EXPECTED_CERT_SHA256}）"
               exit 1
             fi
           fi
