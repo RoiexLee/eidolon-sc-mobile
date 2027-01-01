@@ -11,7 +11,16 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mobileRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(mobileRoot, "..");
 const htmlPath = path.join(mobileRoot, "web-shell", "dist", "index.html");
+const spineRuntimePath = path.join(
+  repoRoot,
+  "frontend",
+  "public",
+  "vendor",
+  "spine-3.6",
+  "spine-webgl.js",
+);
 const outPath = path.join(mobileRoot, "src", "generated", "webShellHtml.ts");
 
 function main() {
@@ -21,7 +30,20 @@ function main() {
     );
   }
 
-  const html = readFileSync(htmlPath, "utf8");
+  let html = readFileSync(htmlPath, "utf8");
+
+  // Inline Spine 3.6 WebGL runtime directly into offline single-file HTML so `window.spine`
+  // is ready immediately without requesting `/vendor/spine-3.6/spine-webgl.js` from `https://eidolon.local`.
+  if (existsSync(spineRuntimePath)) {
+    const spineJs = readFileSync(spineRuntimePath, "utf8").replace(
+      /<\/script>/gi,
+      "<\\/script>",
+    );
+    const headClose = html.indexOf("</head>");
+    if (headClose >= 0) {
+      html = `${html.slice(0, headClose)}<script>${spineJs}</script>${html.slice(headClose)}`;
+    }
+  }
   mkdirSync(path.dirname(outPath), { recursive: true });
 
   const content = [

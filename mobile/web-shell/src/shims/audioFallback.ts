@@ -498,6 +498,7 @@ function installBundleImageResolver(): void {
       if (img.dataset.eidolonBundleSrc !== source.key) return;
       if (!resolvedUri) {
         delete img.dataset.eidolonBundleSrc;
+        img.dispatchEvent(new Event("error"));
         return;
       }
       if (originalSrcSet) {
@@ -791,10 +792,14 @@ function installLocalPackXhrShim(): void {
     const packPath = method.toUpperCase() === "GET" ? toLocalPackFilePath(rawUrl) : null;
     if (packPath) {
       xhrPaths.set(this, packPath);
-    } else {
-      xhrPaths.delete(this);
+      return;
     }
-    originalOpen.call(this, method, rawUrl, Boolean(async), username ?? null, password ?? null);
+    xhrPaths.delete(this);
+    if (username !== undefined || password !== undefined) {
+      originalOpen.call(this, method, rawUrl, Boolean(async), username ?? null, password ?? null);
+    } else {
+      originalOpen.call(this, method, rawUrl, Boolean(async));
+    }
   } as typeof XMLHttpRequest.prototype.open;
 
   XMLHttpRequest.prototype.send = function patchedSend(
