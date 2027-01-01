@@ -151,9 +151,14 @@ const RECENT_MOMENTS_LOOKING_FORWARD =
 
 const MS_PER_HOUR = 60 * 60 * 1000;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
+const MOMENT_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
 
 /** Per-store single-flight lock preventing concurrent foreground moment posting overlap. */
 const inFlightMomentStores = new WeakSet<LocalStore>();
+/** Per-store timestamp of the latest expired-moments prune check for background throttling. */
+const lastPruneAtByStore = new WeakMap<LocalStore, number>();
+/** Per-store guard preventing overlapping background prune transactions. */
+const pruningMomentStores = new WeakSet<LocalStore>();
 
 export type MapSite = "amap" | "google" | "osm";
 
@@ -504,6 +509,88 @@ function cutoffIso(now: Date): string {
   return new Date(now.getTime() - MOMENTS_KEPT_MS).toISOString();
 }
 
+function hasExpiredMomentsOrOrphans(db: SqlDatabase, cutoff: string): boolean {
+  const expired = db.get<{ found: number }>(
+    `SELECT 1 AS found FROM moments WHERE created_at <= ? LIMIT 1`,
+    [cutoff],
+  );
+  if (expired) return true;
+  const orphan = db.get<{ found: number }>(
+    `SELECT 1 AS found
+     FROM moment_comments
+     WHERE moment_id NOT IN (SELECT id FROM moments)
+     LIMIT 1`,
+  );
+  return orphan !== null;
+}
+
+/**
+ * Physically removes moments older than `MOMENTS_KEPT_DAYS` (30 days, including `image_blob`
+ * payloads), their associated `moment_comments`, and any orphaned comments in one write
+ * transaction. Returns the number of deleted moment rows.
+ */
+export async function pruneExpiredMoments(
+  store: LocalStore,
+  now: Date = new Date(),
+): Promise<number> {
+  if (store.isClosed) return 0;
+  const cutoff = cutoffIso(now);
+  const nowMs = now.getTime();
+  if (!hasExpiredMomentsOrOrphans(store.getDatabase(), cutoff)) {
+    lastPruneAtByStore.set(store, nowMs);
+    return 0;
+  }
+
+  const deleted = await store.runWriteTransaction((txDb) => {
+    txDb.run(
+      `DELETE FROM moment_comments
+       WHERE moment_id IN (SELECT id FROM moments WHERE created_at <= ?)
+          OR moment_id NOT IN (SELECT id FROM moments)`,
+      [cutoff],
+    );
+    const res = txDb.run(`DELETE FROM moments WHERE created_at <= ?`, [cutoff]);
+    return res.changes;
+  });
+
+  lastPruneAtByStore.set(store, nowMs);
+  return deleted;
+}
+
+function schedulePruneExpiredMoments(store: LocalStore, now: Date): void {
+  if (store.isClosed || pruningMomentStores.has(store)) return;
+  const nowMs = now.getTime();
+  const lastPruneMs = lastPruneAtByStore.get(store);
+  if (
+    lastPruneMs !== undefined &&
+    nowMs >= lastPruneMs &&
+    nowMs - lastPruneMs < MOMENT_PRUNE_INTERVAL_MS
+  ) {
+    return;
+  }
+
+  const cutoff = cutoffIso(now);
+  let needsPrune = false;
+  try {
+    needsPrune = hasExpiredMomentsOrOrphans(store.getDatabase(), cutoff);
+  } catch {
+    return;
+  }
+  if (!needsPrune) {
+    lastPruneAtByStore.set(store, nowMs);
+    return;
+  }
+
+  lastPruneAtByStore.set(store, nowMs);
+  pruningMomentStores.add(store);
+  void pruneExpiredMoments(store, now)
+    .catch(() => {
+      // Store may close before background cleanup runs; ignore safely.
+    })
+    .finally(() => {
+      pruningMomentStores.delete(store);
+    });
+}
+
 function isWithinKeptWindow(createdAt: string, now: Date): boolean {
   const ts = Date.parse(createdAt);
   if (Number.isNaN(ts)) return false;
@@ -685,6 +772,8 @@ export async function listMoments(
   );
   const nextCursor =
     hasMore && pageRows.length > 0 ? Number(pageRows[pageRows.length - 1].id) : null;
+
+  schedulePruneExpiredMoments(store, now);
 
   return {
     moments,
@@ -1589,6 +1678,7 @@ export async function maybeTriggerLocalMoment(
 
   if (store.isClosed || signal?.aborted) return null;
   if (!isMomentsEnabled(store)) return null;
+  schedulePruneExpiredMoments(store, now);
   if (
     !settings?.chat?.apiKey?.trim() ||
     !settings.chat.baseUrl.trim() ||

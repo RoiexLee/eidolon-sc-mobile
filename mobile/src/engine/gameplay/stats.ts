@@ -23,10 +23,37 @@ interface TurnRow extends Record<string, unknown> {
   created_at: string;
 }
 
-interface GiftHistoryRow extends Record<string, unknown> {
+interface GiftEventRow extends Record<string, unknown> {
   character_id: string;
-  gift_id: string;
+  payload_json: string;
   created_at: string;
+}
+
+function parseGiftLiked(
+  payloadJson: string,
+  likedGifts: ReadonlySet<string> | undefined,
+): boolean {
+  try {
+    const parsed = JSON.parse(payloadJson) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      if (typeof rec.liked === "boolean") {
+        return rec.liked;
+      }
+      const giftId =
+        typeof rec.gift_id === "string"
+          ? rec.gift_id
+          : typeof rec.gift === "string"
+            ? rec.gift
+            : null;
+      if (giftId && likedGifts) {
+        return likedGifts.has(giftId);
+      }
+    }
+  } catch {
+    // Malformed payload_json defaults to not liked.
+  }
+  return false;
 }
 
 interface CallRow extends Record<string, unknown> {
@@ -142,12 +169,18 @@ export function computeLocalStats(
      WHERE m.role = 'user'`,
   );
 
-  const giftRows = db.all<GiftHistoryRow>(
-    `SELECT character_id, gift_id, created_at FROM gift_history`,
+  const giftRows = db.all<GiftEventRow>(
+    `SELECT c.character_id, e.payload_json, e.created_at
+     FROM conversation_events e
+     JOIN conversations c ON c.id = e.conversation_id
+     WHERE e.kind = 'gift'`,
   );
 
   const callRows = db.all<CallRow>(
-    `SELECT character_id, seconds, created_at FROM local_call_log`,
+    `SELECT l.character_id, l.seconds, l.created_at
+     FROM local_call_log l
+     WHERE l.conversation_id IS NULL
+        OR EXISTS (SELECT 1 FROM conversations c WHERE c.id = l.conversation_id)`,
   );
 
   const firstRows = db.all<FirstRow>(
@@ -158,9 +191,10 @@ export function computeLocalStats(
        SELECT c.character_id, e.created_at AS at
          FROM conversations c JOIN conversation_events e ON e.conversation_id = c.id
        UNION ALL
-       SELECT character_id, created_at AS at FROM gift_history
-       UNION ALL
-       SELECT character_id, created_at AS at FROM local_call_log
+       SELECT l.character_id, l.created_at AS at
+         FROM local_call_log l
+         WHERE l.conversation_id IS NULL
+            OR EXISTS (SELECT 1 FROM conversations c WHERE c.id = l.conversation_id)
      ) GROUP BY character_id`,
   );
 
@@ -188,7 +222,7 @@ export function computeLocalStats(
   for (const row of giftRows) {
     const zoned = toZonedDayAndHour(row.created_at, timeZone);
     if (zoned) {
-      const liked = likedByCharacter.get(row.character_id)?.has(row.gift_id) ?? false;
+      const liked = parseGiftLiked(row.payload_json, likedByCharacter.get(row.character_id));
       contacts.push({
         characterId: row.character_id,
         kind: "gift",

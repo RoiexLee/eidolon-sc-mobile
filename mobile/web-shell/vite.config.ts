@@ -112,7 +112,11 @@ export default defineConfig(({ command }) => ({
       { find: "next/navigation", replacement: path.resolve(__dirname, "src/shims/next-navigation.tsx") },
       { find: "next/font/google", replacement: path.resolve(__dirname, "src/shims/next-font.ts") },
 
-      // Exact upstream transport / call / readAloud overrides (MUST come before `@/`!)
+      // Exact upstream transport / call / readAloud / i18n overrides (MUST come before `@/`!)
+      {
+        find: /^@\/i18n$/,
+        replacement: path.resolve(mobileSrc, "i18n/override.ts"),
+      },
       {
         find: "@/lib/apiTransport",
         replacement: path.resolve(__dirname, "src/bridge/apiTransport.webview.ts"),

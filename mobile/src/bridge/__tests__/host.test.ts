@@ -1,12 +1,43 @@
 import { describe, expect, it, vi } from "vitest";
 
+const rnMocks = vi.hoisted(() => ({
+  platformOS: "ios" as "ios" | "android",
+  shareSpy: vi.fn(async () => ({ action: "sharedAction" })),
+  openUrlSpy: vi.fn(async () => {}),
+  canPreviewResult: false,
+  previewSpy: vi.fn(async () => {}),
+  writtenCacheFiles: [] as Array<{ uri: string; bytes: Uint8Array }>,
+}));
+
 vi.mock("react-native", () => ({
-  Linking: { openURL: vi.fn(async () => {}) },
-  Platform: { OS: "ios" },
-  Share: { share: vi.fn(async () => ({ action: "sharedAction" })) },
+  Linking: { openURL: rnMocks.openUrlSpy },
+  Platform: {
+    get OS() {
+      return rnMocks.platformOS;
+    },
+  },
+  Share: { share: rnMocks.shareSpy },
 }));
 vi.mock("expo-file-system", () => ({
-  File: class MockFile {},
+  Directory: {
+    pickDirectoryAsync: vi.fn(async () => null),
+  },
+  File: class MockFile {
+    uri: string;
+    constructor(base: string, name: string) {
+      this.uri = `file://${base}/${name}`;
+    }
+    create() {}
+    async write(bytes: Uint8Array) {
+      rnMocks.writtenCacheFiles.push({ uri: this.uri, bytes });
+    }
+    async canPreview() {
+      return rnMocks.canPreviewResult;
+    }
+    async preview() {
+      await rnMocks.previewSpy();
+    }
+  },
   Paths: { cache: "/tmp" },
 }));
 vi.mock("@mobile/adapters/apiTransport.native", () => ({
@@ -15,6 +46,10 @@ vi.mock("@mobile/adapters/apiTransport.native", () => ({
 }));
 vi.mock("@mobile/adapters/call.native", () => ({
   startCall: vi.fn(),
+}));
+vi.mock("@mobile/adapters/mobileApi", () => ({
+  startMobileOAuth: vi.fn(),
+  devLoginMobile: vi.fn(),
 }));
 vi.mock("@mobile/adapters/readAloud.native", () => ({
   createNativeReadAloudController: vi.fn(),
@@ -30,6 +65,7 @@ vi.mock("@mobile/runtime/storage", () => ({
   clearLocalEnhancementKeys: vi.fn(),
   getAppMode: vi.fn(() => "local"),
   getActiveServerOrigin: vi.fn(() => null),
+  setActiveBearerToken: vi.fn(async () => {}),
   setActiveServerOrigin: vi.fn(),
   setLocalAssetSourceUrl: vi.fn(),
   setLocalEnhancementKeys: vi.fn(),
@@ -391,7 +427,11 @@ describe("NativeBridgeHost", () => {
     });
 
     await flushMicrotasks();
-    expect(syncOwnKeys).toHaveBeenCalledWith(ownKeysPayload);
+    expect(syncOwnKeys).toHaveBeenCalledWith(ownKeysPayload, {
+      userId: "local",
+      mode: "local",
+      serverOrigin: null,
+    });
     expect(sent).toContainEqual({ type: "runtime.mode", id: "m0", mode: "local", serverUrl: null });
     expect(sent).toContainEqual(
       expect.objectContaining({
@@ -1103,6 +1143,337 @@ describe("NativeBridgeHost", () => {
         canceled: false,
       }),
     );
+
+    host.dispose();
+  });
+
+  it("saves real ZIP bytes via Android SAF Directory.pickDirectoryAsync without calling Share.share (P1-02)", async () => {
+    const prevOS = rnMocks.platformOS;
+    rnMocks.platformOS = "android";
+    rnMocks.shareSpy.mockClear();
+    rnMocks.canPreviewResult = false;
+    rnMocks.writtenCacheFiles.length = 0;
+
+    try {
+      const sent: NativeToWebMessage[] = [];
+      const createdFiles: Array<{ name: string; mimeType: string | null; bytes: Uint8Array }> = [];
+      const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+
+      const pickDirectory = vi.fn(async () => ({
+        createFile(name: string, mimeType: string | null) {
+          return {
+            async write(bytes: Uint8Array) {
+              createdFiles.push({ name, mimeType, bytes });
+            },
+          };
+        },
+      }));
+
+      const handleLocalApiRequest = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({
+          "content-type": "application/zip",
+          "content-disposition": 'attachment; filename="eidolon-data-package-2027-01-01.zip"',
+        }),
+        async json() {
+          throw new Error("binary");
+        },
+        async text() {
+          return "";
+        },
+        async arrayBuffer() {
+          return zipBytes.slice().buffer;
+        },
+      }) satisfies LocalTransportResponse);
+
+      const host = createNativeBridgeHost({
+        send: (m) => sent.push(m),
+        getAppMode: () => "local",
+        handleLocalApiRequest,
+        pickDirectory,
+      });
+
+      host.handleMessage({
+        type: "native.saveDownload",
+        id: "dl_android",
+        path: "/api/account/data-package?include=profile",
+      });
+      await flushMicrotasks();
+
+      expect(pickDirectory).toHaveBeenCalledTimes(1);
+      expect(rnMocks.shareSpy).not.toHaveBeenCalled();
+      expect(createdFiles).toHaveLength(1);
+      expect(createdFiles[0].name).toBe("eidolon-data-package-2027-01-01.zip");
+      expect(createdFiles[0].mimeType).toBe("application/zip");
+      expect(Array.from(createdFiles[0].bytes)).toEqual(Array.from(zipBytes));
+      expect(sent).toContainEqual({ type: "native.downloadResult", id: "dl_android", ok: true });
+
+      // User cancelling SAF picker (both returning null and throwing PickerCancelledException) resolves quietly.
+      pickDirectory.mockResolvedValueOnce(null as never);
+      host.handleMessage({
+        type: "native.saveDownload",
+        id: "dl_cancel_null",
+        path: "/api/account/data-package?include=profile",
+      });
+
+      pickDirectory.mockRejectedValueOnce(
+        new Error("The file picker was cancelled by the user"),
+      );
+      host.handleMessage({
+        type: "native.saveDownload",
+        id: "dl_cancel_throw",
+        path: "/api/account/data-package?include=profile",
+      });
+      await flushMicrotasks();
+
+      expect(createdFiles).toHaveLength(1);
+      expect(rnMocks.shareSpy).not.toHaveBeenCalled();
+      expect(sent).toContainEqual({ type: "native.downloadResult", id: "dl_cancel_null", ok: true });
+      expect(sent).toContainEqual({
+        type: "native.downloadResult",
+        id: "dl_cancel_throw",
+        ok: true,
+      });
+
+      // Android native.shareImage falls back to SAF image/png save instead of text-only Share.share when preview is unavailable.
+      host.handleMessage({
+        type: "native.shareImage",
+        filename: "stats-card.png",
+        base64: "iVBORw0KGgo=",
+      });
+      await flushMicrotasks();
+
+      expect(rnMocks.shareSpy).not.toHaveBeenCalled();
+      expect(createdFiles).toHaveLength(2);
+      expect(createdFiles[1].name).toBe("stats-card.png");
+      expect(createdFiles[1].mimeType).toBe("image/png");
+      expect(Array.from(createdFiles[1].bytes)).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+      host.dispose();
+    } finally {
+      rnMocks.platformOS = prevOS;
+    }
+  });
+
+  it("bridges auth.startOAuth and auth.devLogin to mobileApi and persists Bearer tokens (P0-02)", async () => {
+    const sent: NativeToWebMessage[] = [];
+    let activeOrigin: string | null = "https://selfhosted.example.com";
+    const setToken = vi.fn(async (_token: string | null) => {});
+    const startOAuth = vi.fn(async () => ({ ok: true as const, token: "bearer-oauth-123" }));
+    const devLogin = vi.fn(async () => "bearer-dev-456");
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      getAppMode: () => "remote",
+      getActiveServerOrigin: () => activeOrigin,
+      setActiveBearerToken: setToken,
+      startMobileOAuth: startOAuth,
+      devLoginMobile: devLogin,
+    });
+
+    // 1. OAuth success with invite code
+    host.handleMessage({
+      type: "auth.startOAuth",
+      id: "oauth_ok",
+      provider: "github",
+      invite: "INVITE42",
+    });
+    await flushMicrotasks();
+
+    expect(startOAuth).toHaveBeenCalledWith("https://selfhosted.example.com", "github", {
+      invite: "INVITE42",
+    });
+    expect(setToken).toHaveBeenCalledWith("bearer-oauth-123");
+    expect(sent).toContainEqual({ type: "auth.result", id: "oauth_ok", ok: true });
+
+    // 2. OAuth cancelled & refused
+    startOAuth.mockResolvedValueOnce({ ok: false, cancelled: true, error: null } as never);
+    host.handleMessage({ type: "auth.startOAuth", id: "oauth_cancel", provider: "google" });
+
+    startOAuth.mockResolvedValueOnce({
+      ok: false,
+      cancelled: false,
+      error: "not_invited",
+    } as never);
+    host.handleMessage({ type: "auth.startOAuth", id: "oauth_refused", provider: "google" });
+    await flushMicrotasks();
+
+    expect(setToken).toHaveBeenCalledTimes(1);
+    expect(sent).toContainEqual({
+      type: "auth.result",
+      id: "oauth_cancel",
+      ok: false,
+      error: "cancelled",
+    });
+    expect(sent).toContainEqual({
+      type: "auth.result",
+      id: "oauth_refused",
+      ok: false,
+      error: "not_invited",
+    });
+
+    // 3. DevLogin success & failure
+    host.handleMessage({ type: "auth.devLogin", id: "dev_ok", username: "producer-a" });
+    await flushMicrotasks();
+
+    expect(devLogin).toHaveBeenCalledWith("https://selfhosted.example.com", "producer-a");
+    expect(setToken).toHaveBeenCalledWith("bearer-dev-456");
+    expect(sent).toContainEqual({ type: "auth.result", id: "dev_ok", ok: true });
+
+    devLogin.mockRejectedValueOnce(new Error("开发登录已关闭"));
+    host.handleMessage({ type: "auth.devLogin", id: "dev_fail", username: "producer-b" });
+    await flushMicrotasks();
+
+    expect(sent).toContainEqual({
+      type: "auth.result",
+      id: "dev_fail",
+      ok: false,
+      error: "开发登录已关闭",
+    });
+
+    // 4. Missing serverOrigin returns clean failure without invoking mobileApi
+    activeOrigin = null;
+    host.handleMessage({ type: "auth.startOAuth", id: "oauth_no_origin", provider: "github" });
+    host.handleMessage({ type: "auth.devLogin", id: "dev_no_origin", username: "producer-c" });
+    await flushMicrotasks();
+
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "auth.result",
+        id: "oauth_no_origin",
+        ok: false,
+        error: expect.stringContaining("服务器地址"),
+      }),
+    );
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "auth.result",
+        id: "dev_no_origin",
+        ok: false,
+        error: expect.stringContaining("服务器地址"),
+      }),
+    );
+
+    host.dispose();
+  });
+
+  it("passes runtime mode, serverOrigin, and userId into ownKeys sync on ownKeys.sync and call.start (P1-03)", async () => {
+    const sent: NativeToWebMessage[] = [];
+    const syncOwnKeys = vi.fn(async () => {});
+    const startCall = vi.fn(async (): Promise<Call> => ({
+      maxSeconds: 300,
+      exempt: false,
+      mic: { id: "mic-1", fellBack: false },
+      sendText: vi.fn(),
+      setTextOnly: vi.fn(),
+      setMicEnabled: vi.fn(),
+      switchMic: vi.fn(async () => ({ id: "mic-1", fellBack: false })),
+      hangUp: vi.fn(async () => {}),
+      leave: vi.fn(async () => {}),
+    }));
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      getAppMode: () => "remote",
+      getActiveServerOrigin: () => "https://server-a.example.com",
+      syncWebOwnKeysToNativeStorage: syncOwnKeys,
+      startCall,
+    });
+
+    host.handleMessage({
+      type: "ownKeys.sync",
+      userId: "user-remote-1",
+      ownKeys: { tts: { api_key: "fish-remote-1" } },
+    });
+    host.handleMessage({
+      type: "call.start",
+      id: "remote_call_1",
+      conversationId: "conv_1",
+      preferences: { muted: false, quality: "high", micId: "", phoneTexture: false },
+      userId: "user-remote-1",
+      ownKeys: { stt: { api_key: "soniox-remote-1", provider: "soniox" } },
+    });
+    await flushMicrotasks();
+
+    expect(syncOwnKeys).toHaveBeenNthCalledWith(
+      1,
+      { tts: { api_key: "fish-remote-1" } },
+      { userId: "user-remote-1", mode: "remote", serverOrigin: "https://server-a.example.com" },
+    );
+    expect(syncOwnKeys).toHaveBeenNthCalledWith(
+      2,
+      { stt: { api_key: "soniox-remote-1", provider: "soniox" } },
+      { userId: "user-remote-1", mode: "remote", serverOrigin: "https://server-a.example.com" },
+    );
+
+    host.dispose();
+  });
+
+  it("forwards call.switchMic to activeCall.switchMic and returns call.micSwitched (P1-06b)", async () => {
+    const sent: NativeToWebMessage[] = [];
+    const switchMicSpy = vi.fn(async (micId: string) => {
+      if (micId === "broken-mic") {
+        throw new MicUnavailable("无法打开所选麦克风");
+      }
+      return { id: micId, fellBack: micId === "missing-mic" };
+    });
+
+    const startCall = vi.fn(async (): Promise<Call> => ({
+      maxSeconds: null,
+      exempt: true,
+      mic: { id: "default", fellBack: false },
+      sendText: vi.fn(),
+      setTextOnly: vi.fn(),
+      setMicEnabled: vi.fn(),
+      switchMic: switchMicSpy,
+      hangUp: vi.fn(async () => {}),
+      leave: vi.fn(async () => {}),
+    }));
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      startCall,
+    });
+
+    // No active call yet -> returns null mic + error
+    host.handleMessage({ type: "call.switchMic", id: "sw_idle", micId: "bt-1" });
+    await flushMicrotasks();
+    expect(sent).toContainEqual({
+      type: "call.micSwitched",
+      id: "sw_idle",
+      mic: null,
+      error: "the call is over",
+    });
+
+    // Start call and switch mic successfully
+    host.handleMessage({
+      type: "call.start",
+      id: "call_sw",
+      conversationId: "conv_sw",
+      preferences: { muted: false, quality: "high", micId: "", phoneTexture: false },
+      userId: "local",
+    });
+    await flushMicrotasks();
+
+    host.handleMessage({ type: "call.switchMic", id: "sw_ok", micId: "bt-headset" });
+    host.handleMessage({ type: "call.switchMic", id: "sw_fail", micId: "broken-mic" });
+    await flushMicrotasks();
+
+    expect(switchMicSpy).toHaveBeenNthCalledWith(1, "bt-headset");
+    expect(switchMicSpy).toHaveBeenNthCalledWith(2, "broken-mic");
+    expect(sent).toContainEqual({
+      type: "call.micSwitched",
+      id: "sw_ok",
+      mic: { id: "bt-headset", label: "", fellBack: false },
+    });
+    expect(sent).toContainEqual({
+      type: "call.micSwitched",
+      id: "sw_fail",
+      mic: null,
+      error: "无法打开所选麦克风",
+    });
 
     host.dispose();
   });

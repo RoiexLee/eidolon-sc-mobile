@@ -1,10 +1,13 @@
 // Unified realtime streaming STT client for standalone local voice calls:
-// - Alibaba Cloud Model Studio (DashScope `qwen-audio-3.1-asr-flash-streaming`, Beijing / Singapore)
+// - Alibaba Cloud Model Studio (DashScope `qwen-audio-4-asr-streaming`, backward-compatible
+//   with `qwen-audio-3.1-asr-flash-streaming`, Beijing / Singapore)
 // - Soniox Realtime WebSocket (`stt-rt-v5`)
 //
 // Also provides zero-cost API key verification (`checkBailianSttKey`, `checkSonioxSttKey`).
 
+import type { Message, Recorded } from "@/lib/api";
 import type { BailianRegion, SttProvider } from "@/lib/localOwnKeys";
+import { stripDeliveryCues } from "@mobile/engine/conversation/deliveryCues";
 import { LlmClientError } from "@mobile/engine/llm/types";
 import { buildBailianVocabulary } from "@mobile/engine/voice/hotWords";
 
@@ -18,7 +21,50 @@ const BAILIAN_REGION_LABELS: Record<BailianRegion, string> = {
   singapore: "新加坡",
 };
 
-export const BAILIAN_STT_MODEL = "qwen-audio-3.1-asr-flash-streaming";
+export const DEFAULT_BAILIAN_STT_MODEL = "qwen-audio-4-asr-streaming";
+export const BAILIAN_STT_MODEL = DEFAULT_BAILIAN_STT_MODEL;
+export const BAILIAN_STT_MODELS = [
+  DEFAULT_BAILIAN_STT_MODEL,
+  "qwen-audio-3.1-asr-flash-streaming",
+] as const;
+export type BailianSttModel = (typeof BAILIAN_STT_MODELS)[number] | (string & {});
+
+/**
+ * Model-specific task parameters aligned with upstream `backend/src/eidolon/bailian.py:MODEL_PARAMETERS`.
+ * Sending `intermediate_result_enabled: true` only for 4-asr guarantees live interim transcripts
+ * across Beijing & Singapore without sending a 4-only parameter to 3.1.
+ */
+export const BAILIAN_MODEL_PARAMETERS: Readonly<
+  Record<string, Readonly<Record<string, unknown>>>
+> = {
+  "qwen-audio-4-asr-streaming": { intermediate_result_enabled: true },
+};
+
+/**
+ * Models that receive conversation context (`input.context` and `continue-task`).
+ * 4-asr bills audio duration only; 3.1 bills input tokens.
+ */
+export const BAILIAN_CONTEXT_MODELS: ReadonlySet<string> = new Set([
+  "qwen-audio-4-asr-streaming",
+]);
+
+export const MAX_CONTEXT_TURNS = 5;
+export const MAX_CONTEXT_TURN_CHARS = 400;
+export const MAX_CONTEXT_USER_CHARS = 200;
+
+export interface BailianContextTurn {
+  user: string;
+  assistant?: string;
+}
+
+export interface BailianContextMessage {
+  role: "user" | "assistant";
+  content: Array<
+    | { type: "input_text"; text: string }
+    | { type: "text"; text: string }
+  >;
+}
+
 export const SONIOX_WS_URL = "wss://stt-rt.soniox.com/transcribe-websocket";
 export const SONIOX_MODELS_URL = "https://api.soniox.com/v1/models";
 export const SONIOX_STT_MODEL = "stt-rt-v5";
@@ -30,6 +76,7 @@ const BAILIAN_KEEPALIVE_MS = 1000;
 const BAILIAN_START_TIMEOUT_MS = 10_000;
 const BAILIAN_FINISH_TIMEOUT_MS = 3_000;
 const BAILIAN_CHECK_TIMEOUT_MS = 15_000;
+const DEFAULT_BAILIAN_MAX_RECONNECTS = 1;
 
 const SONIOX_KEEPALIVE_MS = 5000;
 const SONIOX_CONNECT_TIMEOUT_MS = 10_000;
@@ -50,6 +97,8 @@ export interface LocalSttSession {
   sendPcm(int16Bytes: Uint8Array): void;
   setMuted(muted: boolean): void;
   finalize(): void;
+  /** Appends a completed dialogue turn to the sliding ASR context window (Bailian 4-asr). */
+  addContext?(turn: BailianContextTurn): void;
   close(): Promise<void>;
 }
 
@@ -57,7 +106,13 @@ export interface ConnectLocalSttOptions {
   provider: SttProvider;
   apiKey: string;
   region?: BailianRegion | null;
+  /** Optional Bailian STT model override (defaults to `qwen-audio-4-asr-streaming`). */
+  model?: BailianSttModel | null;
   hotWords: readonly string[];
+  /** Optional initial dialogue turns passed as Bailian 4-asr recognition context. */
+  context?: readonly BailianContextTurn[];
+  /** Max automatic reconnect attempts after an unexpected Bailian socket drop (default `1`). */
+  maxReconnectAttempts?: number;
   callbacks: LocalSttCallbacks;
   signal?: AbortSignal;
   WebSocketImpl?: typeof WebSocket;
@@ -129,18 +184,169 @@ function formatBailianFailure(header: Record<string, unknown>, apiKey: string): 
   return maskKey(combined, apiKey);
 }
 
-function buildBailianRunTask(taskId: string, hotWords: readonly string[]): string {
+function normalizeContextWhitespace(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Formats up to `MAX_CONTEXT_TURNS` valid turns for DashScope `input.context`, keeping each turn
+ * within `MAX_CONTEXT_TURN_CHARS` characters (1:1 port of upstream `bailian.py:format_context`).
+ */
+export function formatBailianContext(
+  turns: readonly BailianContextTurn[],
+): BailianContextMessage[] {
+  const valid: Array<[string, string]> = [];
+  for (const turn of turns) {
+    const user = normalizeContextWhitespace(turn.user ?? "");
+    if (!user) continue;
+    const assistant = normalizeContextWhitespace(turn.assistant ?? "");
+    valid.push([user, assistant]);
+  }
+
+  const encoded: BailianContextMessage[] = [];
+  const recent = valid.slice(-MAX_CONTEXT_TURNS);
+  for (let [user, assistant] of recent) {
+    if (!assistant) {
+      user = user.slice(0, MAX_CONTEXT_TURN_CHARS);
+    } else if (user.length + assistant.length > MAX_CONTEXT_TURN_CHARS) {
+      const userLimit = Math.max(
+        MAX_CONTEXT_USER_CHARS,
+        MAX_CONTEXT_TURN_CHARS - assistant.length,
+      );
+      user = user.slice(0, userLimit);
+      assistant = assistant.slice(0, MAX_CONTEXT_TURN_CHARS - user.length);
+    }
+    encoded.push({ role: "user", content: [{ type: "input_text", text: user }] });
+    if (assistant) {
+      encoded.push({ role: "assistant", content: [{ type: "text", text: assistant }] });
+    }
+  }
+  return encoded;
+}
+
+/**
+ * Builds an ASR context turn from a user message and its recorded character reply, stripping
+ * delivery cues and balancing `zh` and `ja` within `MAX_CONTEXT_TURN_CHARS`
+ * (1:1 port of upstream `call.py:context_turn_from_reply`).
+ */
+export function buildBailianContextTurnFromReply(
+  userText: string,
+  reply: Pick<Message, "ja" | "zh" | "segments"> | null | undefined,
+): BailianContextTurn | null {
+  const userClean = normalizeContextWhitespace(userText);
+  if (!userClean) return null;
+  if (!reply) return { user: userClean, assistant: "" };
+
+  const rawZh =
+    reply.zh ??
+    (reply.segments && reply.segments.length > 0
+      ? reply.segments
+          .map((s) => s.zh)
+          .filter(Boolean)
+          .join("\n")
+      : "");
+  const rawJa =
+    reply.ja ??
+    (reply.segments && reply.segments.length > 0
+      ? reply.segments
+          .map((s) => s.ja)
+          .filter(Boolean)
+          .join("\n")
+      : "");
+
+  let zh = normalizeContextWhitespace(stripDeliveryCues(rawZh));
+  let ja = normalizeContextWhitespace(stripDeliveryCues(rawJa));
+  const full = zh && ja ? `${zh} ${ja}` : zh || ja;
+  if (!full) return { user: userClean, assistant: "" };
+
+  const userLimit = Math.max(MAX_CONTEXT_USER_CHARS, MAX_CONTEXT_TURN_CHARS - full.length);
+  const budget = MAX_CONTEXT_TURN_CHARS - Math.min(userClean.length, userLimit);
+  let assistant: string;
+  if (zh && ja && full.length > budget) {
+    const avail = Math.max(0, budget - 1);
+    const half = Math.floor(avail / 2);
+    if (zh.length <= half) {
+      ja = ja.slice(0, Math.max(0, avail - zh.length));
+    } else if (ja.length <= half) {
+      zh = zh.slice(0, Math.max(0, avail - ja.length));
+    } else {
+      zh = zh.slice(0, half);
+      ja = ja.slice(0, Math.max(0, avail - half));
+    }
+    assistant = `${zh} ${ja}`.trim();
+  } else {
+    assistant = full.slice(0, Math.max(0, budget));
+  }
+  return { user: userClean, assistant };
+}
+
+/**
+ * Pairs recent chronological user/character messages into up to `MAX_CONTEXT_TURNS` ASR context
+ * turns, skipping conversation events, reach-outs, and orphan character messages
+ * (1:1 port of upstream `call.py:recent_context_turns`).
+ */
+export function extractRecentBailianContextTurns(
+  recorded: readonly Recorded[],
+): BailianContextTurn[] {
+  const messages = recorded.filter(
+    (entry): entry is Message => !("type" in entry),
+  );
+  const turns: BailianContextTurn[] = [];
+  let i = messages.length - 1;
+  while (i >= 0 && turns.length < MAX_CONTEXT_TURNS) {
+    const message = messages[i];
+    let userMsg: Message;
+    let reply: Message | null;
+    if (message.role === "character") {
+      if (i > 0 && messages[i - 1].role === "user") {
+        userMsg = messages[i - 1];
+        reply = message;
+        i -= 2;
+      } else {
+        i -= 1;
+        continue;
+      }
+    } else {
+      userMsg = message;
+      reply = null;
+      i -= 1;
+    }
+    const turn = buildBailianContextTurnFromReply(userMsg.text ?? "", reply);
+    if (turn !== null) {
+      turns.push(turn);
+    }
+  }
+  turns.reverse();
+  return turns;
+}
+
+function buildBailianRunTask(
+  taskId: string,
+  hotWords: readonly string[],
+  model: string = BAILIAN_STT_MODEL,
+  context: readonly BailianContextTurn[] = [],
+): string {
+  const effectiveModel = model.trim() || BAILIAN_STT_MODEL;
+  const modelParameters = BAILIAN_MODEL_PARAMETERS[effectiveModel] ?? {};
   const parameters: Record<string, unknown> = {
     format: "pcm",
     sample_rate: STT_SAMPLE_RATE,
     vad_model: "near_meeting_16k",
     language_hints: ["zh", "ja"],
     heartbeat: true,
+    ...modelParameters,
   };
   if (hotWords.length > 0) {
     const vocabulary = buildBailianVocabulary(hotWords);
     if (Object.keys(vocabulary).length > 0) {
       parameters.vocabulary = vocabulary;
+    }
+  }
+  const taskInput: Record<string, unknown> = {};
+  if (BAILIAN_CONTEXT_MODELS.has(effectiveModel) && context.length > 0) {
+    const encoded = formatBailianContext(context);
+    if (encoded.length > 0) {
+      taskInput.context = encoded;
     }
   }
   return JSON.stringify({
@@ -149,10 +355,20 @@ function buildBailianRunTask(taskId: string, hotWords: readonly string[]): strin
       task_group: "audio",
       task: "asr",
       function: "recognition",
-      model: BAILIAN_STT_MODEL,
+      model: effectiveModel,
       parameters,
-      input: {},
+      input: taskInput,
     },
+  });
+}
+
+export function buildBailianContinueTask(
+  taskId: string,
+  context: readonly BailianContextMessage[],
+): string {
+  return JSON.stringify({
+    header: { action: "continue-task", task_id: taskId, streaming: "duplex" },
+    payload: { input: { context } },
   });
 }
 
@@ -195,7 +411,10 @@ function openBailianTaskOnRegion(
   hotWords: readonly string[],
   timeoutMs: number,
   signal?: AbortSignal,
+  model: string = BAILIAN_STT_MODEL,
+  context: readonly BailianContextTurn[] = [],
 ): Promise<{ ws: WebSocket; taskId: string; region: BailianRegion }> {
+  const effectiveModel = model.trim() || BAILIAN_STT_MODEL;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }));
@@ -262,7 +481,7 @@ function openBailianTaskOnRegion(
 
     ws.onopen = () => {
       try {
-        ws.send(buildBailianRunTask(taskId, hotWords));
+        ws.send(buildBailianRunTask(taskId, hotWords, effectiveModel, context));
       } catch (err) {
         fail(
           new LlmClientError(
@@ -293,7 +512,7 @@ function openBailianTaskOnRegion(
         const reason = formatBailianFailure(header ?? {}, apiKey);
         fail(
           new LlmClientError(
-            `阿里云百炼启动不了 ${BAILIAN_STT_MODEL} 识别任务（${reason}）`,
+            `阿里云百炼启动不了 ${effectiveModel} 识别任务（${reason}）`,
             422,
             "own_key",
           ),
@@ -340,8 +559,27 @@ async function connectBailianStt(opts: ConnectLocalSttOptions): Promise<LocalStt
   if (!apiKey) {
     throw new LlmClientError("请先在「设置 → 自带密钥」填写阿里云百炼 API Key", 422, "own_key");
   }
+  const effectiveModel = opts.model?.trim() || BAILIAN_STT_MODEL;
+  const supportsContext = BAILIAN_CONTEXT_MODELS.has(effectiveModel);
+  const maxReconnects = Math.max(
+    0,
+    Math.trunc(opts.maxReconnectAttempts ?? DEFAULT_BAILIAN_MAX_RECONNECTS),
+  );
+  const contextWindow: BailianContextTurn[] = [];
+  if (supportsContext && opts.context && opts.context.length > 0) {
+    for (const turn of opts.context) {
+      if (turn.user.trim()) {
+        contextWindow.push({ user: turn.user, assistant: turn.assistant ?? "" });
+      }
+    }
+    if (contextWindow.length > MAX_CONTEXT_TURNS) {
+      contextWindow.splice(0, contextWindow.length - MAX_CONTEXT_TURNS);
+    }
+  }
+
   const WsCtor = (opts.WebSocketImpl ?? WebSocket) as unknown as RNWebSocketConstructor;
   const regions: BailianRegion[] = opts.region ? [opts.region] : ["beijing", "singapore"];
+  const initialContext = supportsContext ? [...contextWindow] : [];
 
   let started: { ws: WebSocket; taskId: string; region: BailianRegion } | null = null;
   let lastError: Error | null = null;
@@ -357,6 +595,8 @@ async function connectBailianStt(opts: ConnectLocalSttOptions): Promise<LocalStt
         opts.hotWords,
         BAILIAN_START_TIMEOUT_MS,
         opts.signal,
+        effectiveModel,
+        initialContext,
       );
       break;
     } catch (err) {
@@ -380,21 +620,44 @@ async function connectBailianStt(opts: ConnectLocalSttOptions): Promise<LocalStt
     throw createAbortError();
   }
 
-  const { ws, taskId } = started;
+  const activeRegion = started.region;
   const { callbacks } = opts;
 
+  let activeWs: WebSocket = started.ws;
+  let activeTaskId: string = started.taskId;
   let closing = false;
   let closed = false;
   let closeNotified = false;
   let finishSent = false;
+  let fatalError = false;
+  let reconnecting = false;
+  let reconnectAttempts = 0;
+  let reconnectAbort: AbortController | null = null;
   let muted = false;
   let speaking = false;
   let held: Uint8Array = new Uint8Array(0);
   let lastSentAt = Date.now();
+  let contextVersion = 0;
+  let contextPending = false;
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
   let resolveFinished: (() => void) | null = null;
-  const finishedPromise = new Promise<void>((resolve) => {
+  let finishedPromise = new Promise<void>((resolve) => {
     resolveFinished = resolve;
   });
+
+  const resetFinishedSignal = () => {
+    finishedPromise = new Promise<void>((resolve) => {
+      resolveFinished = resolve;
+    });
+  };
+
+  const stopKeepalive = () => {
+    if (keepaliveTimer !== null) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  };
 
   const notifyCloseOnce = () => {
     if (closeNotified) return;
@@ -408,127 +671,267 @@ async function connectBailianStt(opts: ConnectLocalSttOptions): Promise<LocalStt
     callbacks.onSpeechEnd();
   };
 
-  const sendPacket = (packet: Uint8Array) => {
-    if (closing || closed || finishSent || ws.readyState !== 1) return;
+  const canSendContext = (): boolean =>
+    supportsContext &&
+    !closing &&
+    !closed &&
+    !finishSent &&
+    !reconnecting &&
+    activeWs.readyState === 1;
+
+  const flushContextIfNeeded = () => {
+    if (!contextPending || !canSendContext()) return;
+    contextPending = false;
+    const encoded = formatBailianContext(contextWindow);
+    if (encoded.length === 0) return;
     try {
-      ws.send(toArrayBuffer(packet));
+      activeWs.send(buildBailianContinueTask(activeTaskId, encoded));
+    } catch {
+      // Errors will be surfaced via ws.onerror / ws.onclose.
+    }
+  };
+
+  const sendPacket = (packet: Uint8Array) => {
+    if (closing || closed || finishSent || reconnecting || activeWs.readyState !== 1) return;
+    try {
+      activeWs.send(toArrayBuffer(packet));
       lastSentAt = Date.now();
     } catch {
       // Errors will be surfaced via ws.onerror / ws.onclose.
     }
   };
 
-  // DashScope terminates tasks silent for 23s; send 100 ms (3200 B) of zero-padded PCM every 1.0 s.
-  const keepaliveTimer = setInterval(() => {
-    if (closing || closed || finishSent || ws.readyState !== 1) return;
-    if (Date.now() - lastSentAt < BAILIAN_KEEPALIVE_MS - 50) return;
-    const packet = new Uint8Array(BAILIAN_PACKET_BYTES);
-    if (held.byteLength > 0) {
-      const len = Math.min(held.byteLength, BAILIAN_PACKET_BYTES);
-      packet.set(held.subarray(0, len), 0);
-      held = held.byteLength > len ? held.subarray(len) : new Uint8Array(0);
-    }
-    sendPacket(packet);
-  }, BAILIAN_KEEPALIVE_MS);
-
-  ws.onmessage = (event) => {
-    if (closed) return;
-    const data = parseJsonMessage(event.data);
-    if (!data) return;
-    const header =
-      typeof data.header === "object" && data.header !== null
-        ? (data.header as Record<string, unknown>)
-        : {};
-    const evName = header.event;
-
-    if (evName === "task-finished") {
-      endUtterance();
-      resolveFinished?.();
-      return;
-    }
-
-    if (evName === "task-failed") {
-      endUtterance();
-      resolveFinished?.();
-      if (!closing) {
-        callbacks.onError(
-          new LlmClientError(
-            `阿里云百炼识别任务失败：${formatBailianFailure(header, apiKey)}`,
-            422,
-            "own_key",
-          ),
-        );
+  const startKeepalive = () => {
+    stopKeepalive();
+    lastSentAt = Date.now();
+    // DashScope terminates tasks silent for 23s; send 100 ms (3200 B) of zero-padded PCM every 1.0 s.
+    keepaliveTimer = setInterval(() => {
+      if (closing || closed || finishSent || reconnecting || activeWs.readyState !== 1) return;
+      if (Date.now() - lastSentAt < BAILIAN_KEEPALIVE_MS - 50) return;
+      const packet = new Uint8Array(BAILIAN_PACKET_BYTES);
+      if (held.byteLength > 0) {
+        const len = Math.min(held.byteLength, BAILIAN_PACKET_BYTES);
+        packet.set(held.subarray(0, len), 0);
+        held = held.byteLength > len ? held.subarray(len) : new Uint8Array(0);
       }
+      sendPacket(packet);
+    }, BAILIAN_KEEPALIVE_MS);
+  };
+
+  const detachSocket = (socket: WebSocket) => {
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+  };
+
+  const handleUnexpectedDisconnect = (fromError: boolean) => {
+    if (closing || closed || reconnecting) return;
+
+    stopKeepalive();
+    endUtterance();
+    held = new Uint8Array(0);
+
+    const canReconnect =
+      !finishSent &&
+      !fatalError &&
+      !opts.signal?.aborted &&
+      reconnectAttempts < maxReconnects;
+
+    if (!canReconnect) {
+      closed = true;
+      resolveFinished?.();
+      if (fromError && !finishSent && !fatalError) {
+        callbacks.onError(new LlmClientError("阿里云百炼语音识别连接异常中断", 502, "network"));
+      }
+      notifyCloseOnce();
       return;
     }
 
-    if (closing) return;
+    reconnecting = true;
+    reconnectAttempts += 1;
+    const controller = new AbortController();
+    reconnectAbort = controller;
+    const onParentAbort = () => controller.abort();
+    opts.signal?.addEventListener("abort", onParentAbort, { once: true });
 
-    if (evName === "result-generated") {
-      const payload =
-        typeof data.payload === "object" && data.payload !== null
-          ? (data.payload as Record<string, unknown>)
-          : null;
-      const output =
-        payload && typeof payload.output === "object" && payload.output !== null
-          ? (payload.output as Record<string, unknown>)
-          : null;
-      const sentence =
-        output && typeof output.sentence === "object" && output.sentence !== null
-          ? (output.sentence as Record<string, unknown>)
-          : null;
-      if (!sentence) return;
-      if (sentence.heartbeat === true) return;
+    const sentVersion = contextVersion;
+    const sentContext = supportsContext ? [...contextWindow] : [];
 
-      const text = typeof sentence.text === "string" ? sentence.text : "";
-      const isEnd = sentence.sentence_end === true;
+    void openBailianTaskOnRegion(
+      WsCtor,
+      apiKey,
+      activeRegion,
+      opts.hotWords,
+      BAILIAN_START_TIMEOUT_MS,
+      controller.signal,
+      effectiveModel,
+      sentContext,
+    )
+      .then((restarted) => {
+        opts.signal?.removeEventListener("abort", onParentAbort);
+        if (reconnectAbort === controller) {
+          reconnectAbort = null;
+        }
+        if (closing || closed || opts.signal?.aborted) {
+          try {
+            restarted.ws.close();
+          } catch {
+            // Ignore close errors.
+          }
+          reconnecting = false;
+          notifyCloseOnce();
+          return;
+        }
+        activeWs = restarted.ws;
+        activeTaskId = restarted.taskId;
+        finishSent = false;
+        fatalError = false;
+        reconnecting = false;
+        reconnectAttempts = 0;
+        resetFinishedSignal();
+        attachSocket(activeWs);
+        startKeepalive();
+        // Flush any context updates appended while reconnecting.
+        contextPending = supportsContext && (contextPending || contextVersion !== sentVersion);
+        flushContextIfNeeded();
+      })
+      .catch((err) => {
+        opts.signal?.removeEventListener("abort", onParentAbort);
+        if (reconnectAbort === controller) {
+          reconnectAbort = null;
+        }
+        reconnecting = false;
+        if (closing || closed) {
+          notifyCloseOnce();
+          return;
+        }
+        closed = true;
+        resolveFinished?.();
+        const errorObj =
+          err instanceof Error
+            ? err
+            : new LlmClientError("阿里云百炼语音识别重连失败", 502, "network");
+        callbacks.onError(errorObj);
+        notifyCloseOnce();
+      });
+  };
 
-      if (isEnd) {
-        if (hasWords(text)) {
+  const attachSocket = (socket: WebSocket) => {
+    socket.onmessage = (event) => {
+      if (closed || socket !== activeWs) return;
+      const data = parseJsonMessage(event.data);
+      if (!data) return;
+      const header =
+        typeof data.header === "object" && data.header !== null
+          ? (data.header as Record<string, unknown>)
+          : {};
+      const evName = header.event;
+
+      if (evName === "task-finished") {
+        endUtterance();
+        resolveFinished?.();
+        return;
+      }
+
+      if (evName === "task-failed") {
+        fatalError = true;
+        endUtterance();
+        resolveFinished?.();
+        if (!closing) {
+          callbacks.onError(
+            new LlmClientError(
+              `阿里云百炼识别任务失败：${formatBailianFailure(header, apiKey)}`,
+              422,
+              "own_key",
+            ),
+          );
+        }
+        return;
+      }
+
+      if (closing) return;
+
+      if (evName === "result-generated") {
+        const payload =
+          typeof data.payload === "object" && data.payload !== null
+            ? (data.payload as Record<string, unknown>)
+            : null;
+        const output =
+          payload && typeof payload.output === "object" && payload.output !== null
+            ? (payload.output as Record<string, unknown>)
+            : null;
+        const sentence =
+          output && typeof output.sentence === "object" && output.sentence !== null
+            ? (output.sentence as Record<string, unknown>)
+            : null;
+        if (!sentence) return;
+        if (sentence.heartbeat === true) return;
+
+        const text = typeof sentence.text === "string" ? sentence.text : "";
+        const isEnd = sentence.sentence_end === true;
+
+        if (isEnd) {
+          if (hasWords(text)) {
+            if (!speaking) {
+              speaking = true;
+              callbacks.onSpeechStart();
+            }
+            callbacks.onFinal(text);
+          }
+          endUtterance();
+        } else if (hasWords(text)) {
           if (!speaking) {
             speaking = true;
             callbacks.onSpeechStart();
           }
-          callbacks.onFinal(text);
+          callbacks.onInterim(text);
         }
-        endUtterance();
-      } else if (hasWords(text)) {
-        if (!speaking) {
-          speaking = true;
-          callbacks.onSpeechStart();
-        }
-        callbacks.onInterim(text);
       }
-    }
+    };
+
+    socket.onerror = () => {
+      if (socket !== activeWs) return;
+      if (closing || closed) {
+        resolveFinished?.();
+        return;
+      }
+      detachSocket(socket);
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors.
+      }
+      handleUnexpectedDisconnect(true);
+    };
+
+    socket.onclose = () => {
+      if (socket !== activeWs) return;
+      detachSocket(socket);
+      if (closing || closed || finishSent || fatalError) {
+        stopKeepalive();
+        endUtterance();
+        resolveFinished?.();
+        notifyCloseOnce();
+        return;
+      }
+      handleUnexpectedDisconnect(false);
+    };
   };
 
-  ws.onerror = () => {
-    if (closing || closed) {
-      resolveFinished?.();
-      return;
-    }
-    endUtterance();
-    resolveFinished?.();
-    callbacks.onError(new LlmClientError("阿里云百炼语音识别连接异常中断", 502, "network"));
-  };
-
-  ws.onclose = () => {
-    clearInterval(keepaliveTimer);
-    endUtterance();
-    resolveFinished?.();
-    notifyCloseOnce();
-  };
+  attachSocket(activeWs);
+  startKeepalive();
 
   const flushAndFinishTask = () => {
-    if (finishSent || ws.readyState !== 1) return;
+    if (finishSent || reconnecting || activeWs.readyState !== 1) return;
     finishSent = true;
-    clearInterval(keepaliveTimer);
+    stopKeepalive();
     try {
       if (held.byteLength > 0) {
-        ws.send(toArrayBuffer(held));
+        activeWs.send(toArrayBuffer(held));
         held = new Uint8Array(0);
       }
-      ws.send(buildBailianFinishTask(taskId));
+      activeWs.send(buildBailianFinishTask(activeTaskId));
     } catch {
       resolveFinished?.();
     }
@@ -536,7 +939,9 @@ async function connectBailianStt(opts: ConnectLocalSttOptions): Promise<LocalStt
 
   return {
     sendPcm(int16Bytes: Uint8Array): void {
-      if (closing || closed || finishSent || muted || int16Bytes.byteLength === 0) return;
+      if (closing || closed || finishSent || reconnecting || muted || int16Bytes.byteLength === 0) {
+        return;
+      }
       held = concatBytes(held, int16Bytes);
       while (held.byteLength >= BAILIAN_PACKET_BYTES) {
         const packet = held.subarray(0, BAILIAN_PACKET_BYTES);
@@ -554,11 +959,26 @@ async function connectBailianStt(opts: ConnectLocalSttOptions): Promise<LocalStt
       if (closing || closed) return;
       flushAndFinishTask();
     },
+    addContext(turn: BailianContextTurn): void {
+      if (!supportsContext || closing || closed) return;
+      if (!turn.user.trim()) return;
+      contextWindow.push({ user: turn.user, assistant: turn.assistant ?? "" });
+      if (contextWindow.length > MAX_CONTEXT_TURNS) {
+        contextWindow.splice(0, contextWindow.length - MAX_CONTEXT_TURNS);
+      }
+      contextVersion += 1;
+      contextPending = true;
+      flushContextIfNeeded();
+    },
     async close(): Promise<void> {
       if (closing || closed) return;
       closing = true;
-      clearInterval(keepaliveTimer);
-      if (ws.readyState === 1) {
+      stopKeepalive();
+      if (reconnectAbort) {
+        reconnectAbort.abort();
+        reconnectAbort = null;
+      }
+      if (!reconnecting && activeWs.readyState === 1) {
         flushAndFinishTask();
         let waitTimer: ReturnType<typeof setTimeout> | null = null;
         await Promise.race([
@@ -570,8 +990,9 @@ async function connectBailianStt(opts: ConnectLocalSttOptions): Promise<LocalStt
         if (waitTimer) clearTimeout(waitTimer);
       }
       closed = true;
+      detachSocket(activeWs);
       try {
-        ws.close();
+        activeWs.close();
       } catch {
         // Ignore close errors on already-closed sockets.
       }
@@ -878,6 +1299,7 @@ export async function checkBailianSttKey(
   apiKey: string,
   signal?: AbortSignal,
   WebSocketImpl?: typeof WebSocket,
+  model?: BailianSttModel | null,
 ): Promise<{ region: "beijing" | "singapore" }> {
   const trimmedKey = apiKey.trim();
   if (!trimmedKey) {
@@ -915,6 +1337,7 @@ export async function checkBailianSttKey(
           [],
           remaining,
           controller.signal,
+          model?.trim() || BAILIAN_STT_MODEL,
         );
         try {
           if (ws.readyState === 1) {

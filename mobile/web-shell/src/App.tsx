@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Component, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 
 import NavLayout from "@/app/(app)/(nav)/layout";
 import ConversationsLayout from "@/app/(app)/(nav)/(conversations)/layout";
@@ -25,14 +25,18 @@ import { SettingsCategoryPage } from "@/components/settings/SettingsCategoryPage
 import { SettingsPane } from "@/components/settings/SettingsPane";
 import { SignInSettings } from "@/components/SignInSettings";
 import { SignOutSettings } from "@/components/SignOutSettings";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/i18n";
 import { giftsFor } from "@/lib/gifts";
 import { isInShell } from "@/lib/navShell";
 import { playSubpage } from "@/lib/playRoute";
 import { calendarWho } from "@/lib/schedule";
 import { settingsCategory, type SettingsCategory } from "@/lib/settingsCategory";
+import { PROVIDER_LABELS, signInFailure, type Provider } from "@/lib/signIn";
+import { CloseIcon, FailureIcon } from "@/theme/icons";
 
 import {
   pushAssetSourceUrlToBackend,
@@ -51,10 +55,16 @@ import {
 } from "./bridge/localEnhancementKeys";
 import { syncAllStoredOwnKeys } from "./bridge/ownKeysSync";
 import {
+  getCachedRuntimeMode,
   getRuntimeMode,
   isNativeWebView,
   onNativeMessageType,
+  openNativeUrl,
+  setRuntimeMode,
+  startNativeOAuth,
+  subscribeRuntimeMode,
   type RuntimeModeKind,
+  type RuntimeModeSnapshot,
 } from "./bridge/transportClient";
 import { ExternalAssetSourceSection } from "./components/ExternalAssetSourceSection";
 import { LocalEnhancementKeysSection } from "./components/LocalEnhancementKeysSection";
@@ -77,6 +87,7 @@ import {
   useRouter,
   useSearchParams,
 } from "./shims/next-navigation";
+import { parseOAuthStartHref } from "./shims/signIn";
 
 type SearchObject = Record<string, string | string[] | undefined>;
 
@@ -132,22 +143,24 @@ function NotFoundScreen() {
   );
 }
 
-function useRuntimeModeKind(): RuntimeModeKind {
+function useRuntimeModeSnapshot(): RuntimeModeSnapshot {
   const inWebView = isNativeWebView();
-  const [mode, setMode] = useState<RuntimeModeKind>("local");
+  const [snapshot, setSnapshot] = useState<RuntimeModeSnapshot>(
+    () => getCachedRuntimeMode() ?? { mode: "local", serverUrl: null },
+  );
 
   useEffect(() => {
     if (!inWebView) {
-      setMode("local");
+      setSnapshot({ mode: "local", serverUrl: null });
       return;
     }
     let active = true;
-    const off = onNativeMessageType("runtime.mode", (msg) => {
-      if (active) setMode(msg.mode);
+    const off = subscribeRuntimeMode((next) => {
+      if (active) setSnapshot(next);
     });
     getRuntimeMode().then(
-      (snapshot) => {
-        if (active) setMode(snapshot.mode);
+      (next) => {
+        if (active) setSnapshot(next);
       },
       () => {},
     );
@@ -157,7 +170,166 @@ function useRuntimeModeKind(): RuntimeModeKind {
     };
   }, [inWebView]);
 
-  return mode;
+  return snapshot;
+}
+
+function useRuntimeModeKind(): RuntimeModeKind {
+  return useRuntimeModeSnapshot().mode;
+}
+
+const KNOWN_SIGN_IN_REASONS = new Set([
+  "too_new",
+  "email_unverified",
+  "banned",
+  "not_invited",
+  "invite_invalid",
+  "state",
+  "cancelled",
+  "provider",
+  "taken",
+  "already_linked",
+]);
+
+function formatMobileOAuthError(error?: string | null): string {
+  const trimmed = error?.trim();
+  if (!trimmed) return "登录失败，请稍后重试。";
+  if (KNOWN_SIGN_IN_REASONS.has(trimmed)) {
+    return signInFailure(trimmed) ?? "登录失败，请稍后重试。";
+  }
+  return trimmed;
+}
+
+function MobileLoginScreen() {
+  const runtime = useRuntimeModeSnapshot();
+  const [oauthBusy, setOauthBusy] = useState<Provider | null>(null);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [switchingLocal, setSwitchingLocal] = useState(false);
+
+  async function handleSwitchBackToLocal() {
+    if (switchingLocal) return;
+    setSwitchingLocal(true);
+    setOauthError(null);
+    try {
+      await setRuntimeMode("local", null);
+      navigateTo("/conversations", true);
+    } catch (err) {
+      setOauthError(err instanceof Error ? err.message : "切回纯本地模式失败，请重试");
+      setSwitchingLocal(false);
+    }
+  }
+
+  function handleOAuthClickCapture(event: MouseEvent<HTMLDivElement>) {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const anchor = target.closest("a");
+    if (!(anchor instanceof HTMLAnchorElement)) return;
+
+    const rawHref = anchor.getAttribute("href") ?? anchor.href;
+    const parsed = parseOAuthStartHref(rawHref);
+    if (!parsed) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (parsed.link) {
+      if (runtime.serverUrl) {
+        openNativeUrl(`${runtime.serverUrl}/settings/sign-in`);
+      } else {
+        setOauthError("移动端请前往网页端「设置 → 登录与数据」绑定新的登录方式。");
+      }
+      return;
+    }
+
+    if (oauthBusy || switchingLocal) return;
+    setOauthBusy(parsed.provider);
+    setOauthError(null);
+
+    void startNativeOAuth(parsed.provider, parsed.invite)
+      .then((res) => {
+        if (res.ok) {
+          navigateTo("/conversations", true);
+          return;
+        }
+        setOauthError(formatMobileOAuthError(res.error));
+      })
+      .catch((err: unknown) => {
+        setOauthError(err instanceof Error ? err.message : "登录失败，请稍后重试。");
+      })
+      .finally(() => {
+        setOauthBusy(null);
+      });
+  }
+
+  return (
+    <div
+      className="flex h-dvh flex-col bg-background text-foreground"
+      onClickCapture={handleOAuthClickCapture}
+    >
+      <header className="shrink-0 border-b">
+        <div className="mx-auto flex w-full max-w-160 flex-wrap items-center justify-between gap-2 px-4 py-3">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="text-sm font-medium">
+              {runtime.mode === "remote" ? "自托管服务器登录" : "纯本地独立运行"}
+            </span>
+            <span className="truncate text-xs text-muted-foreground">
+              {runtime.serverUrl ? runtime.serverUrl : "可随时切回纯本地模式"}
+            </span>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={switchingLocal || oauthBusy !== null}
+            aria-busy={switchingLocal}
+            onClick={handleSwitchBackToLocal}
+          >
+            {switchingLocal && <Spinner data-icon="inline-start" aria-hidden />}
+            切回纯本地模式
+          </Button>
+        </div>
+      </header>
+
+      {(oauthBusy || oauthError) && (
+        <div className="shrink-0 border-b">
+          <div className="mx-auto flex w-full max-w-160 flex-col gap-2 px-4 py-3">
+            {oauthBusy && (
+              <Alert role="status">
+                <Spinner aria-hidden />
+                <AlertTitle>
+                  正在通过 {PROVIDER_LABELS[oauthBusy]} 登录…
+                </AlertTitle>
+                <AlertDescription>
+                  请在打开的系统浏览器中完成授权，完成后将自动返回应用。
+                </AlertDescription>
+              </Alert>
+            )}
+            {oauthError && (
+              <Alert>
+                <FailureIcon />
+                <AlertTitle>未能完成登录</AlertTitle>
+                <AlertDescription>{oauthError}</AlertDescription>
+                <AlertAction>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={copy.common.close}
+                    onClick={() => setOauthError(null)}
+                  >
+                    <CloseIcon />
+                  </Button>
+                </AlertAction>
+              </Alert>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="min-h-0 flex-1 overflow-hidden [&>div]:h-full">
+        <LoginPage />
+      </div>
+    </div>
+  );
 }
 
 function SettingsRouteContent({ category }: { category: SettingsCategory }) {
@@ -305,7 +477,9 @@ function AppRoutes() {
   const pathname = usePathname();
 
   if (pathname === "/consent") return <ConsentPage />;
-  if (pathname === "/login") return <LoginPage />;
+  if (pathname === "/login") {
+    return isNativeWebView() ? <MobileLoginScreen /> : <LoginPage />;
+  }
   if (pathname === "/privacy") return <PrivacyPage />;
   if (pathname === "/terms") return <TermsPage />;
   if (pathname === "/about") return <UpstreamAboutPage />;

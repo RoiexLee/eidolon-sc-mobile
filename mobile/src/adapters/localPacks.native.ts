@@ -36,7 +36,29 @@ const ASSETS_DIR_NAME = "assets";
 const STORIES_DIR_NAME = "stories";
 const STAGING_DIR_NAME = "staging";
 const STORIES_DB_NAME = "stories.sqlite";
+const STORIES_DB_BACKUP_NAME = `${STORIES_DB_NAME}.bak`;
+const INSTALLING_SUFFIX = ".installing";
 const META_FILE_NAME = "meta.json";
+const ZIP_EOCD_MIN_BYTES = 22;
+const ZIP_EOCD_MAX_SEARCH_BYTES = 65_557;
+
+function hasValidZipEocd(tail: Uint8Array): boolean {
+  if (tail.byteLength < ZIP_EOCD_MIN_BYTES) return false;
+  for (let i = tail.byteLength - ZIP_EOCD_MIN_BYTES; i >= 0; i -= 1) {
+    if (
+      tail[i] === 0x50 &&
+      tail[i + 1] === 0x4b &&
+      tail[i + 2] === 0x05 &&
+      tail[i + 3] === 0x06
+    ) {
+      const commentLen = tail[i + 20] | (tail[i + 21] << 8);
+      if (i + ZIP_EOCD_MIN_BYTES + commentLen === tail.byteLength) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function toBindParams(params?: readonly SqlParam[]): SQLiteBindValue[] {
   if (!params || params.length === 0) return [];
@@ -124,6 +146,16 @@ function ensureDir(dir: Directory): void {
   }
 }
 
+async function moveFilePreservingRef(
+  source: File,
+  destination: File,
+  options?: { overwrite?: boolean },
+): Promise<void> {
+  // `expo-file-system` mutates `this.uri` in place on `.move()`; use fresh handles so caller refs stay stable.
+  const srcHandle = new File(source.uri);
+  await srcHandle.move(new File(destination.uri), options);
+}
+
 function walkDirectory(
   dir: Directory,
   prefix: string,
@@ -135,6 +167,10 @@ function walkDirectory(
       const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
       walkDirectory(entry, nextPrefix, out);
     } else if (entry instanceof File) {
+      if (entry.name.endsWith(INSTALLING_SUFFIX)) {
+        safeDeleteFile(entry);
+        continue;
+      }
       const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
       out.push({ relPath, bytes: entry.size ?? 0 });
     }
@@ -224,6 +260,21 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
     }
     if (audio) {
       empty.audio = { ...audio, updatedAt: timestamps.audio ?? audio.updatedAt };
+    }
+
+    const storiesBackupFile = new File(storiesDir, STORIES_DB_BACKUP_NAME);
+    if (storiesBackupFile.exists) {
+      if (!storiesDbFile.exists) {
+        try {
+          new File(storiesBackupFile.uri).moveSync(new File(storiesDbFile.uri), {
+            overwrite: true,
+          });
+        } catch {
+          // Keep backup intact if recovery fails.
+        }
+      } else {
+        safeDeleteFile(storiesBackupFile);
+      }
     }
 
     if (storiesDbFile.exists) {
@@ -317,10 +368,38 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       opts?.onProgress?.(75, "正在安装剧情库…");
       closeStoryDb();
       ensureDir(storiesDir);
-      safeDeleteFile(storiesDbFile);
+
+      const backupFile = new File(storiesDir, STORIES_DB_BACKUP_NAME);
+      safeDeleteFile(backupFile);
+      const hadExistingDb = storiesDbFile.exists;
+      if (hadExistingDb) {
+        try {
+          await moveFilePreservingRef(storiesDbFile, backupFile, { overwrite: true });
+        } catch (backupErr) {
+          if (tempCopy) safeDeleteFile(tempCopy);
+          throw backupErr;
+        }
+      }
+
       safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-wal`));
       safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-shm`));
-      await workingFile.move(storiesDbFile, { overwrite: true });
+
+      try {
+        await moveFilePreservingRef(workingFile, storiesDbFile, { overwrite: true });
+      } catch (moveErr) {
+        if (hadExistingDb && backupFile.exists) {
+          try {
+            await moveFilePreservingRef(backupFile, storiesDbFile, { overwrite: true });
+          } catch {
+            // Best-effort rollback; preserve the original install failure.
+          }
+        }
+        if (tempCopy) safeDeleteFile(tempCopy);
+        throw moveErr;
+      }
+
+      safeDeleteFile(backupFile);
+      if (tempCopy) safeDeleteFile(tempCopy);
       saveTimestamps({ stories: new Date().toISOString() });
       const status = refreshStatus();
       opts?.onProgress?.(100, "安装完成");
@@ -331,14 +410,56 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       throw new LocalPackError("请导入 .zip 素材包（立绘/音频）或 .sqlite 剧情库文件", 422);
     }
 
+    // Verify ZIP End-of-Central-Directory record so archives truncated between entries fail fast.
+    if (totalSize < ZIP_EOCD_MIN_BYTES) {
+      throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+    }
+    const tailLen = Math.min(totalSize, ZIP_EOCD_MAX_SEARCH_BYTES);
+    const tailHandle = stagedFile.open(FileMode.ReadOnly);
+    let tailBytes: Uint8Array;
+    try {
+      tailHandle.offset = totalSize - tailLen;
+      tailBytes = tailHandle.readBytesSync(tailLen);
+    } finally {
+      tailHandle.close();
+    }
+    if (!hasValidZipEocd(tailBytes)) {
+      throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+    }
+
     // Stream-decompress ZIP in 1 MB chunks to keep peak RAM < 30 MB even on 1 GB+ full stand packs.
+    // Every file writes to a sibling `<name>.installing` temp file first and is only renamed into
+    // place after the whole archive extracts cleanly, avoiding truncated production files on error.
     const extractedKinds = new Set<"stand" | "audio">();
     let seenEntries = 0;
     let extractedFiles = 0;
     let streamErr: Error | null = null;
     const openHandles = new Set<FileHandle>();
+    const createdTempFiles = new Map<string, File>();
+    const stagedEntries = new Map<
+      string,
+      {
+        tmpFile: File;
+        targetFile: File;
+        kind: "stand" | "audio";
+        completed: boolean;
+        handle: FileHandle | null;
+      }
+    >();
+
+    const closeEntryHandle = (handle: FileHandle | null) => {
+      if (!handle) return;
+      if (openHandles.delete(handle)) {
+        try {
+          handle.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
 
     const unzipper = new Unzip((entry) => {
+      if (streamErr) return;
       seenEntries += 1;
       if (seenEntries > MAX_PACK_ZIP_ENTRIES) {
         streamErr = new LocalPackError(
@@ -354,30 +475,74 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       if (!kind) return;
       if (hintKind && hintKind !== "stories" && kind !== hintKind) return;
 
-      const targetFile = new File(assetsDir, ...rel.split("/"));
-      targetFile.create({ intermediates: true, overwrite: true });
-      const outHandle = targetFile.open(FileMode.Truncate);
+      const segments = rel.split("/");
+      const targetFile = new File(assetsDir, ...segments);
+      const tmpSegments = [...segments];
+      tmpSegments[tmpSegments.length - 1] =
+        `${tmpSegments[tmpSegments.length - 1]}${INSTALLING_SUFFIX}`;
+      const tmpFile = new File(assetsDir, ...tmpSegments);
+
+      const previous = stagedEntries.get(rel);
+      if (previous?.handle) {
+        closeEntryHandle(previous.handle);
+        previous.handle = null;
+      }
+
+      let outHandle: FileHandle;
+      try {
+        tmpFile.create({ intermediates: true, overwrite: true });
+        createdTempFiles.set(rel, tmpFile);
+        outHandle = tmpFile.open(FileMode.Truncate);
+      } catch (openErr) {
+        streamErr =
+          openErr instanceof Error ? openErr : new LocalPackError("创建临时素材文件失败", 500);
+        return;
+      }
+
       openHandles.add(outHandle);
+      const staged: {
+        tmpFile: File;
+        targetFile: File;
+        kind: "stand" | "audio";
+        completed: boolean;
+        handle: FileHandle | null;
+      } = {
+        tmpFile,
+        targetFile,
+        kind,
+        completed: false,
+        handle: outHandle,
+      };
+      stagedEntries.set(rel, staged);
       extractedKinds.add(kind);
-      extractedFiles += 1;
+      extractedFiles = stagedEntries.size;
 
       entry.ondata = (err, data, final) => {
+        if (streamErr) {
+          closeEntryHandle(staged.handle);
+          staged.handle = null;
+          return;
+        }
         if (err) {
           streamErr = new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
-          if (openHandles.delete(outHandle)) outHandle.close();
+          closeEntryHandle(staged.handle);
+          staged.handle = null;
           return;
         }
         try {
           if (data && data.byteLength > 0) {
             outHandle.writeBytesSync(data);
           }
-          if (final && openHandles.delete(outHandle)) {
-            outHandle.close();
+          if (final) {
+            closeEntryHandle(staged.handle);
+            staged.handle = null;
+            staged.completed = true;
           }
         } catch (writeErr) {
           streamErr =
             writeErr instanceof Error ? writeErr : new LocalPackError("写入素材文件失败", 500);
-          if (openHandles.delete(outHandle)) outHandle.close();
+          closeEntryHandle(staged.handle);
+          staged.handle = null;
         }
       };
       entry.start();
@@ -386,47 +551,59 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
     unzipper.register(UnzipInflate);
 
     const CHUNK_SIZE = 1024 * 1024;
-    const inHandle = stagedFile.open(FileMode.ReadOnly);
     let lastReportedPercent = -1;
     try {
-      let readTotal = 0;
-      while (readTotal < totalSize) {
-        if (streamErr) throw streamErr;
-        const chunk = await inHandle.readBytes(Math.min(CHUNK_SIZE, totalSize - readTotal));
-        if (chunk.byteLength === 0) break;
-        readTotal += chunk.byteLength;
-        const isFinal = readTotal >= totalSize;
-        try {
-          unzipper.push(chunk, isFinal);
-        } catch {
-          throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
-        }
-        if (opts?.onProgress) {
-          const pct = Math.min(98, Math.round((readTotal / totalSize) * 98));
-          if (pct !== lastReportedPercent && (pct - lastReportedPercent >= 2 || isFinal)) {
-            lastReportedPercent = pct;
-            opts.onProgress(pct, `正在解压 ${pct}%（已解出 ${extractedFiles} 个文件）…`);
+      const inHandle = stagedFile.open(FileMode.ReadOnly);
+      try {
+        let readTotal = 0;
+        while (readTotal < totalSize) {
+          if (streamErr) throw streamErr;
+          const chunk = await inHandle.readBytes(Math.min(CHUNK_SIZE, totalSize - readTotal));
+          if (chunk.byteLength === 0) break;
+          readTotal += chunk.byteLength;
+          const isFinal = readTotal >= totalSize;
+          try {
+            unzipper.push(chunk, isFinal);
+          } catch {
+            throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+          }
+          if (opts?.onProgress) {
+            const pct = Math.min(95, Math.round((readTotal / totalSize) * 95));
+            if (pct !== lastReportedPercent && (pct - lastReportedPercent >= 2 || isFinal)) {
+              lastReportedPercent = pct;
+              opts.onProgress(pct, `正在解压 ${pct}%（已解出 ${extractedFiles} 个文件）…`);
+            }
           }
         }
-      }
-      if (streamErr) throw streamErr;
-    } finally {
-      inHandle.close();
-      for (const h of Array.from(openHandles)) {
-        openHandles.delete(h);
-        try {
-          h.close();
-        } catch {
-          // ignore
+        if (streamErr) throw streamErr;
+      } finally {
+        inHandle.close();
+        for (const h of Array.from(openHandles)) {
+          closeEntryHandle(h);
         }
       }
-    }
 
-    if (extractedFiles === 0) {
-      throw new LocalPackError(
-        "素材包里没有找到可识别的立绘（outfits/、spine/）或音频（bar/、letters/）文件",
-        422,
-      );
+      if (stagedEntries.size === 0) {
+        throw new LocalPackError(
+          "素材包里没有找到可识别的立绘（outfits/、spine/）或音频（bar/、letters/）文件",
+          422,
+        );
+      }
+
+      for (const staged of stagedEntries.values()) {
+        if (!staged.completed) {
+          throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+        }
+      }
+
+      opts?.onProgress?.(97, `正在提交 ${stagedEntries.size} 个素材文件…`);
+      for (const staged of stagedEntries.values()) {
+        await moveFilePreservingRef(staged.tmpFile, staged.targetFile, { overwrite: true });
+      }
+    } finally {
+      for (const tmp of createdTempFiles.values()) {
+        safeDeleteFile(tmp);
+      }
     }
 
     const ts = new Date().toISOString();
@@ -571,6 +748,7 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       if (kind === "stories") {
         closeStoryDb();
         safeDeleteFile(storiesDbFile);
+        safeDeleteFile(new File(storiesDir, STORIES_DB_BACKUP_NAME));
         safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-wal`));
         safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-shm`));
         saveTimestamps({ stories: null });

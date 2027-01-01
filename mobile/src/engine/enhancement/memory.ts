@@ -3,7 +3,7 @@
 
 import type { Memory } from "@/lib/api";
 import { stripDeliveryCues } from "@mobile/engine/conversation/deliveryCues";
-import type { LocalStore } from "@mobile/engine/db/store";
+import { MEMORY_CLEARINGS_PREF_KEY, type LocalStore } from "@mobile/engine/db/store";
 import type { SqlDatabase } from "@mobile/engine/db/types";
 import { completeLlmChat } from "@mobile/engine/llm/client";
 import type { LlmEndpointConfig, LlmMessage } from "@mobile/engine/llm/types";
@@ -30,7 +30,7 @@ export const MAX_NEW_MEMORIES = 5;
 export const MAX_MEMORY_LENGTH = 200;
 export const ANOTHER_IDOL = "事务所的另一位偶像";
 
-export const MEMORY_CLEARINGS_PREF_KEY = "memory_clearings";
+export { MEMORY_CLEARINGS_PREF_KEY };
 
 const FTS_SEGMENT_RE =
   /[\u3005-\u3007\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+|[A-Za-z0-9]+/g;
@@ -188,19 +188,20 @@ function clearMemoriesFtsSafe(db: SqlDatabase): void {
   }
 }
 
-function readClearingsInTx(db: SqlDatabase): number {
+function readClearingsInTx(db: SqlDatabase, floor = 0): number {
   const row = db.get<{ value: string }>(
     `SELECT value FROM local_preferences WHERE key = ?`,
     [MEMORY_CLEARINGS_PREF_KEY],
   );
-  if (!row) return 0;
+  if (!row) return Math.max(0, floor);
   const parsed = Number.parseInt(row.value, 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  const dbVal = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  return Math.max(dbVal, floor);
 }
 
 /** Returns the monotonic clearing counter stored in SQLite (`local_preferences.memory_clearings`). */
 export function getMemoryClearingsVersion(store: LocalStore): number {
-  return readClearingsInTx(store.getDatabase());
+  return readClearingsInTx(store.getDatabase(), store.getMemoryClearingsFloor());
 }
 
 /** Lists all user memories (active and superseded), newest first, matching `frontend/src/lib/api.ts:Memory`. */
@@ -257,20 +258,16 @@ export async function deleteMemory(store: LocalStore, id: number): Promise<boole
  * in-flight background extraction from before the clearing drops its output instead of reviving data.
  */
 export async function clearAllMemories(store: LocalStore): Promise<void> {
-  await store.enqueueWrite(() =>
-    store.getDatabase().transaction(() => {
+  await store.enqueueWrite(() => {
+    const nextClearings = store.getDatabase().transaction(() => {
       const db = store.getDatabase();
       db.run(`DELETE FROM memory_vectors`);
       db.run(`DELETE FROM memories`);
       clearMemoriesFtsSafe(db);
-      const nextClearings = readClearingsInTx(db) + 1;
-      db.run(
-        `INSERT INTO local_preferences (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-        [MEMORY_CLEARINGS_PREF_KEY, String(nextClearings)],
-      );
-    }),
-  );
+      return store.bumpMemoryClearingsInTx();
+    });
+    store.syncMemoryClearingsFloor(nextClearings);
+  });
 }
 
 export interface ReembedMemoriesOptions extends EmbeddingRequestOptions {
@@ -680,7 +677,7 @@ export async function extractMemoriesAfterTurn(
   const writeResult = await store.enqueueWrite(() =>
     store.getDatabase().transaction(() => {
       const db = store.getDatabase();
-      if (readClearingsInTx(db) !== expectedClearings) {
+      if (readClearingsInTx(db, store.getMemoryClearingsFloor()) !== expectedClearings) {
         return { added: [] as Memory[], revived: [] as Memory[], skippedByClear: true };
       }
 
@@ -768,7 +765,7 @@ export async function extractMemoriesAfterTurn(
       await store.enqueueWrite(() =>
         store.getDatabase().transaction(() => {
           const db = store.getDatabase();
-          if (readClearingsInTx(db) !== expectedClearings) return;
+          if (readClearingsInTx(db, store.getMemoryClearingsFloor()) !== expectedClearings) return;
           for (let i = 0; i < toEmbed.length; i += 1) {
             const memoryId = toEmbed[i].id;
             db.run(

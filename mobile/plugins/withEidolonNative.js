@@ -9,6 +9,8 @@
 // - Declares foregroundServiceType="microphone" on Notifee's ForegroundService (Android 14/15/16)
 // - Configures network_security_config + installs EidolonOkHttpFactory in MainApplication
 //   so OkHttp enforces CookieJar.NO_COOKIES, cache(null), and LAN-only cleartext HTTP.
+// - Configures Android release signing in android/app/build.gradle via EIDOLON_UPLOAD_* env vars
+//   (falling back to debug keystore only when release signing env vars are absent).
 
 const fs = require("fs");
 const path = require("path");
@@ -16,6 +18,7 @@ const {
   withInfoPlist,
   withEntitlementsPlist,
   withAndroidManifest,
+  withAppBuildGradle,
   withMainApplication,
   withDangerousMod,
 } = require("@expo/config-plugins");
@@ -201,8 +204,174 @@ function withAndroidFgsAndNetwork(config) {
   return config;
 }
 
+function findGroovyBlockRange(src, headerRegex, startFrom = 0) {
+  const slice = src.slice(startFrom);
+  const match = headerRegex.exec(slice);
+  if (!match) {
+    return null;
+  }
+  const headerStart = startFrom + match.index;
+  const openBrace = src.indexOf("{", headerStart);
+  if (openBrace === -1) {
+    return null;
+  }
+
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = openBrace; i < src.length; i += 1) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { headerStart, openBrace, closeBrace: i };
+      }
+    }
+  }
+  return null;
+}
+
+function applyAndroidReleaseSigning(contents) {
+  if (contents.includes("hasEidolonReleaseSigning")) {
+    return contents;
+  }
+
+  const signingHelpers = [
+    "    def eidolonStoreFilePath = System.getenv('EIDOLON_UPLOAD_STORE_FILE')?.trim()",
+    "    def eidolonStorePassword = System.getenv('EIDOLON_UPLOAD_STORE_PASSWORD')",
+    "    def eidolonKeyAlias = System.getenv('EIDOLON_UPLOAD_KEY_ALIAS')?.trim()",
+    "    def eidolonKeyPassword = System.getenv('EIDOLON_UPLOAD_KEY_PASSWORD')",
+    "    def hasEidolonReleaseSigning = Boolean.valueOf(",
+    "        (eidolonStoreFilePath ? file(eidolonStoreFilePath).isFile() : false) &&",
+    "        (eidolonStorePassword != null && !eidolonStorePassword.isEmpty()) &&",
+    "        (eidolonKeyAlias != null && !eidolonKeyAlias.isEmpty()) &&",
+    "        (eidolonKeyPassword != null && !eidolonKeyPassword.isEmpty())",
+    "    )",
+  ].join("\n");
+
+  const releaseSigningBlock = [
+    "        release {",
+    "            if (hasEidolonReleaseSigning) {",
+    "                storeFile file(eidolonStoreFilePath)",
+    "                storePassword eidolonStorePassword",
+    "                keyAlias eidolonKeyAlias",
+    "                keyPassword eidolonKeyPassword",
+    "            }",
+    "        }",
+  ].join("\n");
+
+  let next = contents;
+
+  const signingRange = findGroovyBlockRange(next, /^[ \t]*signingConfigs\s*\{/m);
+  if (!signingRange) {
+    throw new Error("withAndroidReleaseSigning: failed to locate signingConfigs block in android/app/build.gradle");
+  }
+
+  const signingBlockBody = next.slice(signingRange.openBrace, signingRange.closeBrace + 1);
+  if (!/\brelease\s*\{/.test(signingBlockBody)) {
+    const closeLineStart = next.lastIndexOf("\n", signingRange.closeBrace);
+    const insertAt = closeLineStart === -1 ? signingRange.closeBrace : closeLineStart + 1;
+    next = `${next.slice(0, insertAt)}${releaseSigningBlock}\n${next.slice(insertAt)}`;
+  }
+
+  next = `${next.slice(0, signingRange.headerStart)}${signingHelpers}\n${next.slice(signingRange.headerStart)}`;
+
+  const buildTypesRange = findGroovyBlockRange(next, /^[ \t]*buildTypes\s*\{/m);
+  if (!buildTypesRange) {
+    throw new Error("withAndroidReleaseSigning: failed to locate buildTypes block in android/app/build.gradle");
+  }
+
+  const buildTypesContent = next.slice(buildTypesRange.openBrace, buildTypesRange.closeBrace + 1);
+  const relReleaseRange = findGroovyBlockRange(buildTypesContent, /^[ \t]*release\s*\{/m);
+  if (!relReleaseRange) {
+    throw new Error("withAndroidReleaseSigning: failed to locate buildTypes.release block in android/app/build.gradle");
+  }
+
+  const releaseStart = buildTypesRange.openBrace + relReleaseRange.openBrace;
+  const releaseEnd = buildTypesRange.openBrace + relReleaseRange.closeBrace + 1;
+  const releaseSection = next.slice(releaseStart, releaseEnd);
+  const updatedReleaseSection = releaseSection.replace(
+    /signingConfig\s+signingConfigs\.debug/,
+    "signingConfig hasEidolonReleaseSigning ? signingConfigs.release : signingConfigs.debug",
+  );
+  if (updatedReleaseSection === releaseSection) {
+    throw new Error(
+      "withAndroidReleaseSigning: failed to locate 'signingConfig signingConfigs.debug' inside buildTypes.release",
+    );
+  }
+
+  return `${next.slice(0, releaseStart)}${updatedReleaseSection}${next.slice(releaseEnd)}`;
+}
+
+function withAndroidReleaseSigning(config) {
+  return withAppBuildGradle(config, (cfg) => {
+    if (cfg.modResults.language !== "groovy") {
+      throw new Error(
+        `withAndroidReleaseSigning: expected groovy android/app/build.gradle, got ${cfg.modResults.language}`,
+      );
+    }
+    cfg.modResults.contents = applyAndroidReleaseSigning(cfg.modResults.contents);
+    return cfg;
+  });
+}
+
 module.exports = function withEidolonNative(config) {
   config = withSideStoreIOS(config);
   config = withAndroidFgsAndNetwork(config);
+  config = withAndroidReleaseSigning(config);
   return config;
 };
+module.exports.applyAndroidReleaseSigning = applyAndroidReleaseSigning;

@@ -7,8 +7,6 @@
 
 import type { SqlDatabase } from "@mobile/engine/db/types";
 import {
-  cosineSimilarity,
-  decodeFloat32Vector,
   embedTexts,
   embeddingModelKey,
   hasUsableEmbeddingConfig,
@@ -135,6 +133,165 @@ interface PassageRow extends Record<string, unknown> {
   text: string;
   score?: number;
   embedding?: Uint8Array | ArrayBuffer | null;
+}
+
+interface PassageVectorRow extends Record<string, unknown> {
+  episode_id: string;
+  seq: number;
+  embedding: Uint8Array | ArrayBuffer | ArrayBufferView | null;
+}
+
+interface PassageTextRow extends Record<string, unknown> {
+  episode_id: string;
+  seq: number;
+  text: string;
+}
+
+const STORY_VECTOR_CACHE_MAX_ENTRIES_PER_DB = 4;
+const PASSAGE_TEXT_FETCH_BATCH = 200;
+
+interface CachedCharacterVectors {
+  dim: number;
+  count: number;
+  /** Contiguous L2-normalized vectors (`count * dim`); zero vectors remain all zeros. */
+  vectors: Float32Array;
+  episodeIds: string[];
+  seqs: number[];
+}
+
+/**
+ * Per-database LRU cache of normalized story passage vectors (max 4 entries per DB).
+ * Held in a `WeakMap` so closing/replacing a `SqlDatabase` instance releases it automatically.
+ */
+const storyVectorCache = new WeakMap<SqlDatabase, Map<string, CachedCharacterVectors>>();
+
+function asEmbeddingBytes(raw: unknown): Uint8Array | null {
+  if (raw == null) return null;
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  return null;
+}
+
+function getOrLoadCharacterVectors(
+  db: SqlDatabase,
+  characterId: string,
+  uniqueModels: readonly string[],
+  dim: number,
+): CachedCharacterVectors {
+  const sortedModels = [...uniqueModels].sort();
+  const cacheKey = `${characterId}\u0000${dim}\u0000${sortedModels.join("\u0000")}`;
+
+  let dbCache = storyVectorCache.get(db);
+  if (dbCache) {
+    const cached = dbCache.get(cacheKey);
+    if (cached) {
+      dbCache.delete(cacheKey);
+      dbCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+
+  const placeholders = uniqueModels.map(() => "?").join(", ");
+  const rows = db.all<PassageVectorRow>(
+    `SELECT p.episode_id, p.seq, p.embedding
+     FROM episode_passages p
+     JOIN episode_cast c ON c.episode_id = p.episode_id
+     WHERE c.character_id = ?
+       AND p.model IN (${placeholders})
+       AND p.embedding IS NOT NULL
+       AND length(p.embedding) > 0`,
+    [characterId, ...uniqueModels],
+  );
+
+  const expectedBytes = dim * 4;
+  const validRows: Array<{ episodeId: string; seq: number; bytes: Uint8Array }> = [];
+  for (const row of rows) {
+    const bytes = asEmbeddingBytes(row.embedding);
+    if (!bytes || bytes.byteLength !== expectedBytes) continue;
+    validRows.push({
+      episodeId: row.episode_id,
+      seq: Number(row.seq),
+      bytes,
+    });
+  }
+
+  const vectors = new Float32Array(validRows.length * dim);
+  const episodeIds: string[] = [];
+  const seqs: number[] = [];
+  let kept = 0;
+
+  for (let i = 0; i < validRows.length; i += 1) {
+    const { episodeId, seq, bytes } = validRows[i];
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const base = kept * dim;
+    let normSq = 0;
+    for (let d = 0; d < dim; d += 1) {
+      const v = view.getFloat32(d * 4, true);
+      vectors[base + d] = v;
+      normSq += v * v;
+    }
+    if (!Number.isFinite(normSq)) continue;
+
+    if (normSq > 0) {
+      const invNorm = 1 / Math.sqrt(normSq);
+      for (let d = 0; d < dim; d += 1) {
+        vectors[base + d] *= invNorm;
+      }
+    } else {
+      vectors.fill(0, base, base + dim);
+    }
+    episodeIds.push(episodeId);
+    seqs.push(seq);
+    kept += 1;
+  }
+
+  const entry: CachedCharacterVectors = {
+    dim,
+    count: kept,
+    vectors: kept === validRows.length ? vectors : vectors.subarray(0, kept * dim),
+    episodeIds,
+    seqs,
+  };
+
+  if (!dbCache) {
+    dbCache = new Map();
+    storyVectorCache.set(db, dbCache);
+  } else if (dbCache.size >= STORY_VECTOR_CACHE_MAX_ENTRIES_PER_DB) {
+    const oldestKey = dbCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      dbCache.delete(oldestKey);
+    }
+  }
+  dbCache.set(cacheKey, entry);
+  return entry;
+}
+
+function fetchPassageTexts(
+  db: SqlDatabase,
+  episodeIds: readonly string[],
+  seqs: readonly number[],
+  indices: readonly number[],
+): Map<string, string> {
+  const textMap = new Map<string, string>();
+  for (let start = 0; start < indices.length; start += PASSAGE_TEXT_FETCH_BATCH) {
+    const batch = indices.slice(start, start + PASSAGE_TEXT_FETCH_BATCH);
+    const whereClause = batch.map(() => `(episode_id = ? AND seq = ?)`).join(" OR ");
+    const params: (string | number)[] = [];
+    for (const idx of batch) {
+      params.push(episodeIds[idx], seqs[idx]);
+    }
+    const rows = db.all<PassageTextRow>(
+      `SELECT episode_id, seq, text FROM episode_passages WHERE ${whereClause}`,
+      params,
+    );
+    for (const row of rows) {
+      textMap.set(`${row.episode_id}\u0000${Number(row.seq)}`, row.text);
+    }
+  }
+  return textMap;
 }
 
 const REQUIRED_TABLES = [
@@ -330,6 +487,8 @@ export function searchStoryPassagesByText(
 /**
  * Vector similarity search against `episode_passages` rows whose stored `model` matches the
  * active embedding model (`embeddingModelKey` or bare model name, matching upstream `corpus.py`).
+ * Caches L2-normalized Float32 vectors per `(db, characterId, dim, modelKeys)` and only fetches
+ * passage text for the final Top-K hits.
  */
 export function searchStoryPassagesByVector(
   db: SqlDatabase,
@@ -338,43 +497,78 @@ export function searchStoryPassagesByVector(
   characterId: string,
   limit = STORY_CANDIDATES_LIMIT,
 ): StoryPassageHit[] {
-  if (limit <= 0 || queryVector.length === 0 || modelKeys.length === 0) return [];
+  const dim = queryVector.length;
+  if (limit <= 0 || dim === 0 || modelKeys.length === 0) return [];
   const uniqueModels = Array.from(new Set(modelKeys.filter(Boolean)));
-  const placeholders = uniqueModels.map(() => "?").join(", ");
-  try {
-    const rows = db.all<PassageRow>(
-      `SELECT p.episode_id, p.seq, p.text, p.embedding
-       FROM episode_passages p
-       JOIN episode_cast c ON c.episode_id = p.episode_id
-       WHERE c.character_id = ?
-         AND p.model IN (${placeholders})
-         AND p.embedding IS NOT NULL
-         AND length(p.embedding) > 0`,
-      [characterId, ...uniqueModels],
-    );
-    if (rows.length === 0) return [];
+  if (uniqueModels.length === 0) return [];
 
-    const scored: StoryPassageHit[] = [];
-    for (const row of rows) {
-      if (!row.embedding) continue;
-      const bytes =
-        row.embedding instanceof Uint8Array
-          ? row.embedding
-          : new Uint8Array(row.embedding as ArrayBuffer);
-      const vec = decodeFloat32Vector(bytes);
-      if (vec.length !== queryVector.length) continue;
-      const sim = cosineSimilarity(queryVector, vec);
-      if (Number.isFinite(sim)) {
-        scored.push({
-          episodeId: row.episode_id,
-          seq: Number(row.seq),
-          text: row.text,
-          score: sim,
-        });
+  let qNormSq = 0;
+  for (let d = 0; d < dim; d += 1) {
+    const q = Number(queryVector[d]);
+    qNormSq += q * q;
+  }
+  if (!Number.isFinite(qNormSq)) return [];
+
+  const qNorm = new Float32Array(dim);
+  if (qNormSq > 0) {
+    const qInvNorm = 1 / Math.sqrt(qNormSq);
+    for (let d = 0; d < dim; d += 1) {
+      qNorm[d] = Number(queryVector[d]) * qInvNorm;
+    }
+  }
+
+  try {
+    const cached = getOrLoadCharacterVectors(db, characterId, uniqueModels, dim);
+    if (cached.count === 0) return [];
+
+    const { count, vectors, episodeIds, seqs } = cached;
+    const topIndices: number[] = [];
+    const topScores: number[] = [];
+
+    for (let i = 0; i < count; i += 1) {
+      const base = i * dim;
+      let dot = 0;
+      for (let d = 0; d < dim; d += 1) {
+        dot += vectors[base + d] * qNorm[d];
+      }
+      if (!Number.isFinite(dot)) continue;
+
+      if (topScores.length < limit) {
+        let pos = topScores.length;
+        while (pos > 0 && dot > topScores[pos - 1]) {
+          pos -= 1;
+        }
+        topScores.splice(pos, 0, dot);
+        topIndices.splice(pos, 0, i);
+      } else if (dot > topScores[limit - 1]) {
+        let pos = limit - 1;
+        while (pos > 0 && dot > topScores[pos - 1]) {
+          pos -= 1;
+        }
+        topScores.splice(pos, 0, dot);
+        topScores.length = limit;
+        topIndices.splice(pos, 0, i);
+        topIndices.length = limit;
       }
     }
-    scored.sort((a, b) => b.score - a.score);
-    return scored.slice(0, limit);
+
+    if (topIndices.length === 0) return [];
+    const textMap = fetchPassageTexts(db, episodeIds, seqs, topIndices);
+    const hits: StoryPassageHit[] = [];
+    for (let i = 0; i < topIndices.length; i += 1) {
+      const idx = topIndices[i];
+      const episodeId = episodeIds[idx];
+      const seq = seqs[idx];
+      const text = textMap.get(`${episodeId}\u0000${seq}`);
+      if (text === undefined) continue;
+      hits.push({
+        episodeId,
+        seq,
+        text,
+        score: topScores[i],
+      });
+    }
+    return hits;
   } catch {
     return [];
   }

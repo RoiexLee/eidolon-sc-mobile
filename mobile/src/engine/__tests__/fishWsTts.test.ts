@@ -247,15 +247,17 @@ describe("FishWsConnectionPool", () => {
 });
 
 describe("OrderedTtsPlayer WebSocket streaming & HTTP fallback", () => {
-  it("streams multi-chunk PCM audio and emits onSegmentPlaying once per segment", async () => {
+  it("streams multi-chunk PCM audio, reports onSynthesisOutcome(true) once, and emits onSegmentPlaying once per segment", async () => {
     FakeFishWs.instances = [];
     FakeFishWs.nextBehavior = null;
 
     const audio = makeFakeStreamingAudioContext();
     const playing: Array<[number, number]> = [];
+    const outcomes: boolean[] = [];
     const started = vi.fn();
     const stopped = vi.fn();
     const onError = vi.fn();
+    const fetchMock = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), { status: 200 }));
 
     const player = new OrderedTtsPlayer({
       apiKey: "fish-key",
@@ -265,14 +267,17 @@ describe("OrderedTtsPlayer WebSocket streaming & HTTP fallback", () => {
       phoneTexture: false,
       textOnly: false,
       transport: "ws",
+      fetchImpl: fetchMock as unknown as typeof fetch,
       webSocketImpl: FakeFishWs as unknown as typeof WebSocket,
       createAudioContext: () => audio.context,
       onSegmentPlaying: (r, s) => playing.push([r, s]),
       onBotStartedSpeaking: started,
       onBotStoppedSpeaking: stopped,
       onError,
+      onSynthesisOutcome: (ok) => outcomes.push(ok),
     });
 
+    expect(player.usesWebSocket).toBe(true);
     player.enqueueSegment(1, 0, "おはよう");
     await new Promise((r) => setTimeout(r, 15));
 
@@ -284,6 +289,8 @@ describe("OrderedTtsPlayer WebSocket streaming & HTTP fallback", () => {
 
     await new Promise((r) => setTimeout(r, 15));
     expect(onError).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(outcomes).toEqual([true]);
     expect(audio.enqueued).toHaveLength(2);
     expect(started).toHaveBeenCalledTimes(1);
     expect(playing).toEqual([[1, 0]]);
@@ -300,7 +307,7 @@ describe("OrderedTtsPlayer WebSocket streaming & HTTP fallback", () => {
     await player.dispose();
   });
 
-  it("transparently falls back to HTTP TTS if WS fails before first audio chunk", async () => {
+  it("transparently falls back to HTTP TTS if WS fails before first audio chunk and reports outcome once", async () => {
     FakeFishWs.instances = [];
     FakeFishWs.nextBehavior = (ws) => {
       ws.emitError("ws connect refused");
@@ -309,6 +316,7 @@ describe("OrderedTtsPlayer WebSocket streaming & HTTP fallback", () => {
     const audio = makeFakeStreamingAudioContext();
     const fetchMock = vi.fn(async () => new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200 }));
     const playing: Array<[number, number]> = [];
+    const outcomes: boolean[] = [];
     const onError = vi.fn();
 
     const player = new OrderedTtsPlayer({
@@ -326,6 +334,7 @@ describe("OrderedTtsPlayer WebSocket streaming & HTTP fallback", () => {
       onBotStartedSpeaking: vi.fn(),
       onBotStoppedSpeaking: vi.fn(),
       onError,
+      onSynthesisOutcome: (ok) => outcomes.push(ok),
     });
 
     player.enqueueSegment(1, 0, "こんにちは");
@@ -333,10 +342,67 @@ describe("OrderedTtsPlayer WebSocket streaming & HTTP fallback", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(onError).not.toHaveBeenCalled();
+    expect(outcomes).toEqual([true]);
     expect(playing).toEqual([[1, 0]]);
 
     FakeFishWs.nextBehavior = null;
     await player.dispose();
+  });
+
+  it("respects transport='http' even with webSocketImpl and reports WS own_key failures as false without HTTP fallback", async () => {
+    FakeFishWs.instances = [];
+    FakeFishWs.nextBehavior = (ws) => {
+      ws.emitError("401 Unauthorized");
+    };
+
+    const audio = makeFakeStreamingAudioContext();
+    const fetchMock = vi.fn(async () => new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), { status: 200 }));
+    const httpPlayer = new OrderedTtsPlayer({
+      apiKey: "fish-key",
+      voiceId: "voice-1",
+      sampleRate: 24000,
+      phoneTexture: false,
+      textOnly: false,
+      transport: "http",
+      webSocketImpl: FakeFishWs as unknown as typeof WebSocket,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      createAudioContext: () => audio.context,
+      onSegmentPlaying: vi.fn(),
+      onBotStartedSpeaking: vi.fn(),
+      onBotStoppedSpeaking: vi.fn(),
+      onError: vi.fn(),
+    });
+    expect(httpPlayer.usesWebSocket).toBe(false);
+    await httpPlayer.dispose();
+
+    const outcomes: boolean[] = [];
+    const onError = vi.fn();
+    const wsAuthFailPlayer = new OrderedTtsPlayer({
+      apiKey: "fish-bad-key",
+      voiceId: "voice-1",
+      sampleRate: 24000,
+      phoneTexture: false,
+      textOnly: false,
+      transport: "ws",
+      webSocketImpl: FakeFishWs as unknown as typeof WebSocket,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      createAudioContext: () => audio.context,
+      onSegmentPlaying: vi.fn(),
+      onBotStartedSpeaking: vi.fn(),
+      onBotStoppedSpeaking: vi.fn(),
+      onError,
+      onSynthesisOutcome: (ok) => outcomes.push(ok),
+    });
+
+    wsAuthFailPlayer.enqueueSegment(1, 0, "テスト");
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(outcomes).toEqual([false]);
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    FakeFishWs.nextBehavior = null;
+    await wsAuthFailPlayer.dispose();
   });
 
   it("handles odd-byte PCM chunk boundaries cleanly", () => {

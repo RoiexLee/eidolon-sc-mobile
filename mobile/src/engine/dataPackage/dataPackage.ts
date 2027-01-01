@@ -17,7 +17,7 @@ import type {
 import type { Category } from "@/lib/dataPackage";
 import { stripDeliveryCues } from "@mobile/engine/conversation/deliveryCues";
 import { formatReply, ReplyStreamParser } from "@mobile/engine/conversation/replyFormat";
-import type { ImportedCallSessionInput, LocalStore } from "@mobile/engine/db/store";
+import type { LocalStore } from "@mobile/engine/db/store";
 import type { SqlDatabase } from "@mobile/engine/db/types";
 import {
   hasMemoriesFtsTable,
@@ -28,6 +28,7 @@ import { beijingDayOf } from "@mobile/engine/gameplay/affinity";
 import { FEWEST_DAYS, isValidIsoDay, MOST_DAYS } from "@mobile/engine/gameplay/cycles";
 import { detectImageMime } from "@mobile/engine/photos/imageGeneration";
 import { generatePhotoId } from "@mobile/engine/photos/photos";
+import { ensureWebpBytes, isValidWebpBytes } from "@mobile/engine/photos/webpCodec";
 import { getBundledCharacter, getBundledGift } from "@mobile/engine/prompt/catalog";
 import { DEFAULT_TIMEZONE, effectiveTimeZone } from "@mobile/engine/prompt/producer";
 import { getZonedDateTimeParts } from "@mobile/engine/prompt/today";
@@ -720,9 +721,15 @@ function exportConversations(
           const photoUpdatedAt = formatExportTime(photoRow.updated_at);
 
           if (photoRow.status === "ready") {
-            const bytes = toBlobBytes(photoRow.image_blob);
-            if (bytes && bytes.byteLength > 0 && detectImageMime(bytes) !== null) {
-              photoFiles.set(exportPhotoId, bytes);
+            const rawBytes = toBlobBytes(photoRow.image_blob);
+            const webpBytes =
+              rawBytes && rawBytes.byteLength > 0 ? ensureWebpBytes(rawBytes) : null;
+            if (
+              webpBytes &&
+              webpBytes.byteLength > 0 &&
+              webpBytes.byteLength <= MAX_PHOTO_BYTES
+            ) {
+              photoFiles.set(exportPhotoId, webpBytes);
               packagedPhoto = {
                 id: exportPhotoId,
                 tag: photoRow.tag,
@@ -732,7 +739,7 @@ function exportConversations(
                 updated_at: photoUpdatedAt,
               };
             } else {
-              // Matches upstream `_write_pictures`: missing/corrupt picture exports as timeout failure.
+              // Matches upstream `_write_pictures`: missing/corrupt/unconvertible picture exports as timeout failure.
               packagedPhoto = {
                 id: exportPhotoId,
                 tag: photoRow.tag,
@@ -1763,7 +1770,7 @@ function readAndValidateZip(zipBytes: Uint8Array): ParsedZipContents {
     const match = PHOTO_ENTRY_RE.exec(rec.name);
     if (!match) throw brokenPackageError();
     const bytes = concatChunks(rec.chunks, rec.size);
-    if (detectImageMime(bytes) === null) {
+    if (detectImageMime(bytes) !== "image/webp" || !isValidWebpBytes(bytes)) {
       throw brokenPackageError();
     }
     photoEntries.set(match[1], bytes);
@@ -1979,6 +1986,13 @@ function producerTodayInTx(
   return `${pad4(parts.year)}-${pad2(parts.month)}-${pad2(parts.day)}`;
 }
 
+function letterDedupeKey(characterId: string, writtenAt: string): string {
+  const micros = toEpochMicros(writtenAt);
+  return micros !== null
+    ? `${characterId}\u0000t:${micros.toString()}`
+    : `${characterId}\u0000s:${writtenAt}`;
+}
+
 /**
  * Validates and atomically imports selected categories from an upstream-compatible
  * FORMAT 1-5 `.zip` data package inside a single SQLite write transaction.
@@ -1997,7 +2011,7 @@ export async function importLocalDataPackage(
   const now = opts.now ?? new Date();
   const nowIso = formatDateAsUtcMicros(now);
 
-  const { result, importedCalls } = await store.runWriteTransaction((db) => {
+  return store.runWriteTransaction((db) => {
     let profileUpdated = false;
     let conversationsAdded = 0;
     let photosAdded = 0;
@@ -2007,7 +2021,6 @@ export async function importLocalDataPackage(
     let lettersAdded = 0;
     let lettersSkipped = 0;
     const skippedByName = new Map<string, number>();
-    const callsToInsert: ImportedCallSessionInput[] = [];
 
     // 1. Producer profile
     let activeProfile = store.getProfile();
@@ -2212,12 +2225,14 @@ export async function importLocalDataPackage(
         }
 
         for (const call of conv.calls) {
-          callsToInsert.push({
-            characterId: conv.character_id,
-            conversationId: newConvId,
-            connectedAt: call.connected_at,
-            durationS: call.duration_s,
-          });
+          const duration = Number.isFinite(call.duration_s)
+            ? Math.max(0, Math.round(call.duration_s))
+            : 0;
+          db.run(
+            `INSERT INTO local_call_log (character_id, conversation_id, seconds, created_at)
+             VALUES (?, ?, ?, ?)`,
+            [conv.character_id, newConvId, duration, call.connected_at],
+          );
         }
 
         charConvs.push({ id: newConvId, micros: convMicros });
@@ -2309,7 +2324,7 @@ export async function importLocalDataPackage(
       }
     }
 
-    // 5. Letters (persisted into v4 `letters` table or delegated via `opts.importLetters`)
+    // 5. Letters (persisted into v5 `letters` table or delegated via `opts.importLetters`)
     if (target.has("letters") && parsed.letters !== null) {
       if (opts.importLetters) {
         const delegated = opts.importLetters(db, parsed.letters, nowIso);
@@ -2317,11 +2332,11 @@ export async function importLocalDataPackage(
         lettersSkipped = delegated.letters_skipped;
       } else {
         const existingLetterKeys = new Set<string>();
-        const existingLetters = db.all<{ character_id: string; day: string }>(
-          `SELECT character_id, day FROM letters`,
+        const existingLetters = db.all<{ character_id: string; day: string; written_at: string }>(
+          `SELECT character_id, day, written_at FROM letters`,
         );
         for (const row of existingLetters) {
-          existingLetterKeys.add(`${row.character_id}\u0000${row.day}`);
+          existingLetterKeys.add(letterDedupeKey(row.character_id, row.written_at));
         }
 
         for (const letter of parsed.letters) {
@@ -2329,7 +2344,7 @@ export async function importLocalDataPackage(
             lettersSkipped += 1;
             continue;
           }
-          const dedupeKey = `${letter.character_id}\u0000${letter.day}`;
+          const dedupeKey = letterDedupeKey(letter.character_id, letter.written_at);
           if (existingLetterKeys.has(dedupeKey)) {
             continue;
           }
@@ -2359,27 +2374,15 @@ export async function importLocalDataPackage(
     );
 
     return {
-      result: {
-        conversations: conversationsAdded,
-        photos: photosAdded,
-        memories: memoriesAdded,
-        profile: profileUpdated,
-        skipped,
-        cycles: cyclesAdded,
-        cycles_skipped: cyclesSkipped,
-        letters: lettersAdded,
-        letters_skipped: lettersSkipped,
-      },
-      importedCalls: callsToInsert,
+      conversations: conversationsAdded,
+      photos: photosAdded,
+      memories: memoriesAdded,
+      profile: profileUpdated,
+      skipped,
+      cycles: cyclesAdded,
+      cycles_skipped: cyclesSkipped,
+      letters: lettersAdded,
+      letters_skipped: lettersSkipped,
     };
   });
-
-  // Persist imported call sessions through `LocalStore.insertImportedCallSession` outside the
-  // transaction callback so `SerialWriteQueue` stays deadlock-free while transaction aborts
-  // never reach this loop.
-  for (const call of importedCalls) {
-    await store.insertImportedCallSession(call);
-  }
-
-  return result;
 }

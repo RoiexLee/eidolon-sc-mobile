@@ -11,6 +11,7 @@ import {
   computeAffinityJudgement,
   CONSIDERATE,
   CONSIDERATE_KEY,
+  createCallHurtWindow,
   INCONSIDERATE,
   interpretAffinityJudgement,
   interpretRetrievalDecision,
@@ -884,6 +885,90 @@ describe("Affinity judgement & transactional turn updates", () => {
       thawed: false,
     });
     expect(cooled.status.cooldown_until).toBe("2026-12-13T08:00:00.000Z");
+  });
+
+  it("isolates in-memory CallHurtWindow completely from SQLite affinity_hurts (P1-04a)", async () => {
+    const now = new Date("2026-12-12T08:00:00.000Z");
+    const conv = await store.createConversation("sakuya");
+    const ool = computeAffinityJudgement({ level: 0, outOfLine: true, manipulation: false });
+    const neutral = computeAffinityJudgement({ level: 2, outOfLine: false, manipulation: false });
+
+    const callWindow = createCallHurtWindow();
+
+    // 1st out-of-line in call warns only, writes 0 rows to SQLite affinity_hurts.
+    const c1 = await applyJudgedAffinityTurn(store, {
+      characterId: "sakuya",
+      conversationId: conv.id,
+      judgement: ool,
+      now,
+      callHurtWindow: callWindow,
+    });
+    expect(c1.warns).toBe(true);
+    expect(c1.ends).toBe(false);
+    expect(callWindow).toEqual({ outOfLine: 1, hurts: [10] });
+
+    // 2nd out-of-line in same call ends for out_of_line, still 0 rows in SQLite affinity_hurts.
+    const c2Preview = previewJudgedAffinityTurn(store, {
+      characterId: "sakuya",
+      conversationId: conv.id,
+      judgement: ool,
+      now,
+      callHurtWindow: callWindow,
+    });
+    expect(c2Preview).toEqual({
+      warns: false,
+      ends: true,
+      endsFor: "out_of_line",
+      cooledDown: false,
+    });
+    const c2 = await applyJudgedAffinityTurn(store, {
+      characterId: "sakuya",
+      conversationId: conv.id,
+      judgement: ool,
+      now,
+      callHurtWindow: callWindow,
+    });
+    expect(c2.ends).toBe(true);
+    expect(c2.endsFor).toBe("out_of_line");
+
+    const dbCount = store
+      .getDatabase()
+      .get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM affinity_hurts WHERE conversation_id = ?`, [
+        conv.id,
+      ]);
+    expect(dbCount?.cnt).toBe(0);
+
+    // Typed neutral turn immediately after call hang-up reads empty SQLite window -> never ends.
+    const typedNeutral = await applyJudgedAffinityTurn(store, {
+      characterId: "sakuya",
+      conversationId: conv.id,
+      judgement: neutral,
+      now,
+    });
+    expect(typedNeutral.warns).toBe(false);
+    expect(typedNeutral.ends).toBe(false);
+
+    // First typed out-of-line turn only warns (1/2 in SQLite), never inherits call's out-of-line count.
+    const typedOol1 = await applyJudgedAffinityTurn(store, {
+      characterId: "sakuya",
+      conversationId: conv.id,
+      judgement: ool,
+      now,
+    });
+    expect(typedOol1.warns).toBe(true);
+    expect(typedOol1.ends).toBe(false);
+
+    // Fresh call window does not inherit the typed out-of-line stored in SQLite either.
+    const freshCallWindow = createCallHurtWindow();
+    const freshCallPreview = previewJudgedAffinityTurn(store, {
+      characterId: "sakuya",
+      conversationId: conv.id,
+      judgement: ool,
+      now,
+      callHurtWindow: freshCallWindow,
+    });
+    expect(freshCallPreview.ends).toBe(false);
+    expect(freshCallPreview.warns).toBe(true);
   });
 });
 

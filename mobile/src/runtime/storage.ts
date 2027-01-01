@@ -200,6 +200,12 @@ export type SyncableWebOwnKeys = Omit<LocalOwnKeys, "tts"> & {
   tts?: LocalTtsKey & { voice_ids?: Record<string, string> };
 };
 
+export type SyncWebOwnKeysOptions = {
+  userId?: string;
+  mode?: AppMode;
+  serverOrigin?: string | null;
+};
+
 function sanitizeVoiceOverrides(value: unknown): Record<string, string> | undefined {
   if (!isPlainRecord(value)) return undefined;
   const clean: Record<string, string> = {};
@@ -255,26 +261,10 @@ function buildMobileEndpointFromWebModel(
   return endpoint;
 }
 
-/**
- * Pure vault synchronization helper (exported for unit tests without native MMKV).
- * Losslessly merges WebView `LocalOwnKeys` (`llm`, `memory_llm`, `tts` with optional `voice_ids`,
- * `stt` with provider/region, `image`) into both the encrypted upstream-compatible record
- * (`eidolon.ownKeys.local`) and native `LocalLlmSettings` (`eidolon.ownKeys.local.mobile`),
- * preserving unrelated native settings (`assetSourceUrl`, `voiceOverrides`) and clearing any
- * service whose key was removed in `ownKeys`.
- */
-export function syncWebOwnKeysToVault(
-  vault: StorageBackend | null,
+function buildSanitizedCompatOwnKeys(
+  prevCompat: Record<string, unknown>,
   ownKeys: SyncableWebOwnKeys,
-): void {
-  if (!vault) throw new StorageNotReadyError();
-
-  const mobilePhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_LLM_MOBILE_KEY);
-  const compatPhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_OWN_KEYS_COMPAT_KEY);
-
-  // 1. Update upstream-compatible `eidolon.ownKeys.local` (read immediately by `localCall.ts`,
-  //    `readAloud.native.ts`, and `localRouter.ts` via `localOwnKeys("local")`).
-  const prevCompat = readJsonRecord(vault, compatPhysicalKey) ?? {};
+): { nextCompat: Record<string, unknown>; hasLlm: boolean } {
   const nextCompat: Record<string, unknown> = { ...prevCompat };
 
   const rawLlm = ownKeys.llm;
@@ -392,6 +382,61 @@ export function syncWebOwnKeysToVault(
     delete nextCompat.image;
   }
 
+  return { nextCompat, hasLlm };
+}
+
+/**
+ * Pure vault synchronization helper (exported for unit tests without native MMKV).
+ * Strictly scopes synced WebView `LocalOwnKeys` by runtime mode + userId:
+ * - `mode === "local"` (with omitted or `"local"` userId): writes both upstream-compatible
+ *   `eidolon.ownKeys.local` and native `LocalLlmSettings` (`eidolon.ownKeys.local.mobile`) under
+ *   `LOCAL_SCOPE_ID`, preserving unrelated native settings (`assetSourceUrl`, `voiceOverrides`).
+ * - `mode === "remote"` (with a valid `serverOrigin` and non-`"local"` `userId`): writes ONLY
+ *   `eidolon.ownKeys.<userId>` inside the `originNamespace(serverOrigin)` namespace so native
+ *   remote calls (`call.native.ts`) and read-aloud (`readAloud.native.ts`) read the right keys
+ *   without ever touching `LOCAL_SCOPE_ID`.
+ * - Mismatched `(mode, userId)` pairs are ignored to prevent cross-mode overwriting.
+ */
+export function syncWebOwnKeysToVault(
+  vault: StorageBackend | null,
+  ownKeys: SyncableWebOwnKeys,
+  opts?: SyncWebOwnKeysOptions,
+): void {
+  if (!vault) throw new StorageNotReadyError();
+
+  const mode: AppMode = opts?.mode ?? "local";
+  const rawUserId = typeof opts?.userId === "string" ? opts.userId.trim() : "";
+
+  if (mode === "remote") {
+    const serverOrigin =
+      typeof opts?.serverOrigin === "string" ? opts.serverOrigin.trim() : "";
+    if (!serverOrigin || !rawUserId || rawUserId === LOCAL_USER_ID) {
+      return;
+    }
+    const remoteCompatPhysicalKey = scopedKey(serverOrigin, `${OWN_KEYS_PREFIX}${rawUserId}`);
+    const prevRemote = readJsonRecord(vault, remoteCompatPhysicalKey) ?? {};
+    const { nextCompat } = buildSanitizedCompatOwnKeys(prevRemote, ownKeys);
+    if (Object.keys(nextCompat).length > 0) {
+      vault.set(remoteCompatPhysicalKey, JSON.stringify(nextCompat));
+    } else {
+      vault.remove(remoteCompatPhysicalKey);
+    }
+    return;
+  }
+
+  // Local mode: reject any non-local userId to prevent remote keys from clobbering LOCAL_SCOPE_ID.
+  if (rawUserId && rawUserId !== LOCAL_USER_ID) {
+    return;
+  }
+
+  const mobilePhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_LLM_MOBILE_KEY);
+  const compatPhysicalKey = scopedKey(LOCAL_SCOPE_ID, LOCAL_OWN_KEYS_COMPAT_KEY);
+
+  // 1. Update upstream-compatible `eidolon.ownKeys.local` (read immediately by `localCall.ts`,
+  //    `readAloud.native.ts`, and `localRouter.ts` via `localOwnKeys("local")`).
+  const prevCompat = readJsonRecord(vault, compatPhysicalKey) ?? {};
+  const { nextCompat, hasLlm } = buildSanitizedCompatOwnKeys(prevCompat, ownKeys);
+
   if (Object.keys(nextCompat).length > 0) {
     vault.set(compatPhysicalKey, JSON.stringify(nextCompat));
   } else {
@@ -405,6 +450,7 @@ export function syncWebOwnKeysToVault(
   const prevChat = isValidEndpoint(prevMobile.chat) ? prevMobile.chat : null;
   const prevBg = isValidEndpoint(prevMobile.background) ? prevMobile.background : null;
 
+  const rawLlm = ownKeys.llm;
   const nextChat = hasLlm ? buildMobileEndpointFromWebModel(rawLlm, prevChat) : null;
   if (nextChat) {
     nextMobile.chat = nextChat;
@@ -419,6 +465,7 @@ export function syncWebOwnKeysToVault(
     delete nextMobile.background;
   }
 
+  const rawTts = ownKeys.tts;
   if (isPlainRecord(rawTts) && isPlainRecord(rawTts.voice_ids)) {
     const existingOverrides = sanitizeVoiceOverrides(prevMobile.voiceOverrides) ?? {};
     const mergedOverrides: Record<string, string> = { ...existingOverrides };
@@ -1074,11 +1121,19 @@ export async function setLocalAssetSourceUrl(url: string | null): Promise<void> 
 
 /**
  * Synchronizes WebView-stored `LocalOwnKeys` (`llm`, `tts`, `stt`, `memory_llm`, `image`) into
- * the native encrypted Vault so native voice calls (`localCall.ts`), read-aloud
- * (`readAloud.native.ts`), and local turns immediately pick up the latest credentials.
+ * the native encrypted Vault scoped strictly by runtime mode & userId so local and remote
+ * credentials stay completely isolated while native voice calls (`localCall.ts` / `call.native.ts`),
+ * read-aloud (`readAloud.native.ts`), and local turns immediately pick up the latest keys.
  */
-export async function syncWebOwnKeysToNativeStorage(ownKeys: SyncableWebOwnKeys): Promise<void> {
-  syncWebOwnKeysToVault(vaultStore, ownKeys);
+export async function syncWebOwnKeysToNativeStorage(
+  ownKeys: SyncableWebOwnKeys,
+  opts?: SyncWebOwnKeysOptions,
+): Promise<void> {
+  syncWebOwnKeysToVault(vaultStore, ownKeys, {
+    userId: opts?.userId,
+    mode: opts?.mode ?? appMode,
+    serverOrigin: opts?.serverOrigin !== undefined ? opts.serverOrigin : activeOrigin,
+  });
 }
 
 export function hasLocalLlmKey(): boolean {

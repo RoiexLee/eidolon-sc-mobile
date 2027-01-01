@@ -79,7 +79,10 @@ import type { PublicCatalog } from "@mobile/engine/catalogTypes";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
+import { tokenizeForFts } from "@mobile/engine/enhancement/memory";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
+import { RECALL_STORY_TOOL } from "@mobile/engine/stories/storyCorpus";
+import { readAffinityInTx } from "@mobile/engine/gameplay/affinity";
 import { LlmClientError, type LocalLlmSettings } from "@mobile/engine/llm/types";
 import { listBundledCharacters } from "@mobile/engine/prompt/catalog";
 import { clearWeatherCacheForTest } from "@mobile/engine/prompt/weather";
@@ -93,6 +96,8 @@ import {
   spokenByModel,
   synthesizeFishTts,
 } from "@mobile/engine/voice/fishTts";
+import { FISH_TTS_WS_URL } from "@mobile/engine/voice/fishWsTts";
+import { decodeMsgPack, encodeMsgPack } from "@mobile/engine/voice/msgpack";
 import {
   buildBailianVocabulary,
   buildHotWords,
@@ -1789,6 +1794,13 @@ describe("localCall emotion judging, status tracking, call session logging, rewa
 
     // Conversation itself remains open (`ended === false`), call log linked to `conversationId`, reward fired.
     expect(store.getConversation(conv.id)?.ended).toBe(false);
+    // P1-04a: Call turns must never pollute SQLite `affinity_hurts`.
+    const hurtCount = store
+      .getDatabase()
+      .get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM affinity_hurts WHERE conversation_id = ?`, [
+        conv.id,
+      ]);
+    expect(hurtCount?.cnt).toBe(0);
     const loggedCalls = store.listCallsForConversation(conv.id);
     expect(loggedCalls).toHaveLength(1);
     expect(loggedCalls[0].duration_s).toBe(600);
@@ -1796,5 +1808,654 @@ describe("localCall emotion judging, status tracking, call session logging, rewa
     expect(callRewards[0].achievements.some((a) => a.achievement === "call_time")).toBe(true);
 
     await store.close();
+  });
+
+  it("P1-05: enables Fish Audio WebSocket streaming pool by default in native calls (no deps.fetchImpl) and reports tts ok", async () => {
+    class NativeFakeFishWs {
+      static instances: NativeFakeFishWs[] = [];
+      readonly url: string;
+      readonly sentFrames: unknown[] = [];
+      readyState = 0;
+      binaryType = "arraybuffer";
+      onopen: ((ev: unknown) => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+
+      constructor(url: string) {
+        this.url = url;
+        NativeFakeFishWs.instances.push(this);
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.({});
+        });
+      }
+
+      send(data: Uint8Array | ArrayBuffer): void {
+        const frame = decodeMsgPack(data) as { event?: string };
+        this.sentFrames.push(frame);
+        if (frame.event === "stop") {
+          queueMicrotask(() => {
+            this.onmessage?.({ data: encodeMsgPack({ event: "audio", audio: new Uint8Array(128) }) });
+            this.onmessage?.({ data: encodeMsgPack({ event: "finish", reason: "stop" }) });
+          });
+        }
+      }
+
+      close(code = 1000, reason = ""): void {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose?.({ code, reason });
+      }
+    }
+
+    const origWs = globalThis.WebSocket;
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = NativeFakeFishWs;
+
+    const store = new LocalStore(openNodeSqlite(":memory:"));
+    await store.setLocalPref("cycles_enabled", "0");
+    const characterId = listBundledCharacters()[0].id;
+    const conv = await store.createConversation(characterId);
+    const statusTracker = createServiceStatusTracker();
+    const encoder = new TextEncoder();
+
+    const llmSettings: LocalLlmSettings = {
+      chat: {
+        providerId: "openai",
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-chat-ws-call",
+        model: "gpt-4.1-mini",
+      },
+    };
+
+    const httpTtsCalls: string[] = [];
+    const engineFetch = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.startsWith(FISH_TTS_HTTP_URL)) {
+        httpTtsCalls.push(target);
+        return new Response("unexpected HTTP TTS", { status: 500 });
+      }
+      if (target.includes("api.open-meteo.com")) {
+        return new Response("{}", { status: 500 });
+      }
+      const sse =
+        `data: ${JSON.stringify({
+          choices: [{ delta: { content: "<ja>おはよう！</ja><zh>早上好！</zh>" } }],
+        })}\n\n` + "data: [DONE]\n\n";
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            ctrl.enqueue(encoder.encode(sse));
+            ctrl.close();
+          },
+        }) as unknown as BodyInit,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    });
+
+    const engine = new LocalConversationEngine({
+      store,
+      getSettings: () => llmSettings,
+      statusTracker,
+      enableMemoryExtraction: false,
+      fetchImpl: engineFetch as unknown as typeof fetch,
+    });
+
+    const mockAudio = makeMockQueueAudioContext();
+    (mockAudio.context as unknown as { createBuffer: unknown }).createBuffer = (
+      channels: number,
+      length: number,
+      sampleRate: number,
+    ) => {
+      const data = Array.from({ length: channels }, () => new Float32Array(length));
+      return {
+        numberOfChannels: channels,
+        length,
+        sampleRate,
+        duration: length / sampleRate,
+        getChannelData: (ch: number) => data[ch],
+      } as unknown as AudioBuffer;
+    };
+
+    const mockAudioApi = {
+      AudioManager: {
+        requestRecordingPermissions: vi.fn(async () => "Granted"),
+        setSystemOptions: vi.fn(),
+        setAudioSessionActivity: vi.fn(async () => {}),
+        setCommunicationDevice: vi.fn(async () => {}),
+        setInputDevice: vi.fn(async () => {}),
+      },
+      AudioRecorder: class {
+        onAudioReady() {
+          return { status: "success" as const };
+        }
+        onError() {}
+        clearOnAudioReady() {}
+        clearOnError() {}
+        async start() {
+          return { status: "success" as const };
+        }
+        async stop() {}
+      },
+    } as unknown as typeof import("react-native-audio-api");
+
+    let constructedPlayer: OrderedTtsPlayer | null = null;
+    let passedTransport: string | undefined;
+
+    try {
+      const call = await startLocalCall(
+        conv.id,
+        { muted: false, quality: "standard", phoneTexture: false, micId: "" },
+        {
+          onMicOpen: () => {},
+          onEvent: () => {},
+          onHearing: () => {},
+          onCharacterAudio: () => {},
+          onDropped: () => {},
+          onMicLost: () => {},
+        },
+        "local",
+        undefined,
+        {
+          store,
+          engine,
+          llmSettings,
+          ownKeys: {
+            stt: { provider: "soniox", api_key: "soniox-key" },
+            tts: { api_key: "fish-ws-key", model: "s3-pro-free" },
+          },
+          getEnhancementKeys: () => null,
+          statusTracker,
+          audioApi: mockAudioApi,
+          // Intentionally omit `fetchImpl` to mirror native runtime call setup!
+          connectStt: async () => ({
+            sendPcm: () => {},
+            setMuted: () => {},
+            finalize: () => {},
+            close: async () => {},
+          }),
+          createTtsPlayer: (opts) => {
+            passedTransport = opts.transport;
+            constructedPlayer = new OrderedTtsPlayer({
+              ...opts,
+              createAudioContext: () => mockAudio.context,
+            });
+            return constructedPlayer;
+          },
+        },
+      );
+
+      expect(passedTransport).toBe("ws");
+      expect(constructedPlayer).not.toBeNull();
+      expect(constructedPlayer!.usesWebSocket).toBe(true);
+
+      call.sendText("早上好");
+      await vi.waitFor(() => {
+        expect(mockAudio.enqueued.length).toBeGreaterThanOrEqual(1);
+        expect(statusTracker.snapshot(["tts"]).services).toEqual([{ service: "tts", status: "ok" }]);
+      });
+
+      expect(NativeFakeFishWs.instances.length).toBeGreaterThanOrEqual(1);
+      expect(NativeFakeFishWs.instances[0].url).toBe(FISH_TTS_WS_URL);
+      expect(httpTtsCalls).toHaveLength(0);
+
+      await call.hangUp();
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
+      await store.close();
+    }
+  });
+
+  it("P1-04b: keeps affinity strictly unchanged at 50.0 (no +0.1 fallback) when configured Judge returns HTTP 500 during a call", async () => {
+    const store = new LocalStore(openNodeSqlite(":memory:"));
+    await store.setLocalPref("cycles_enabled", "0");
+    const characterId = listBundledCharacters()[0].id;
+    const conv = await store.createConversation(characterId);
+    const fixedNowMs = Date.parse("2026-05-10T10:00:00.000Z");
+    const encoder = new TextEncoder();
+
+    const enhancementKeys: LocalEnhancementKeys = {
+      judge: {
+        provider: "jev",
+        apiKey: "sk-judge-500-call",
+        baseUrl: "https://judge.example.com/v1",
+        model: "typesafe/jev-1.16",
+      },
+    };
+    const llmSettings: LocalLlmSettings = {
+      chat: {
+        providerId: "openai",
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-chat-call-500",
+        model: "gpt-4.1-mini",
+      },
+    };
+
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.includes("api.open-meteo.com")) {
+        return new Response("{}", { status: 500 });
+      }
+      if (target.endsWith("/systemone")) {
+        return new Response("Judge Unavailable", { status: 500 });
+      }
+      if (target.endsWith("/chat/completions")) {
+        const sse =
+          `data: ${JSON.stringify({
+            choices: [{ delta: { content: "<ja>こんにちは！</ja><zh>你好！</zh>" } }],
+          })}\n\n` + "data: [DONE]\n\n";
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              ctrl.enqueue(encoder.encode(sse));
+              ctrl.close();
+            },
+          }) as unknown as BodyInit,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const engine = new LocalConversationEngine({
+      store,
+      getSettings: () => llmSettings,
+      getEnhancementKeys: () => enhancementKeys,
+      enableMemoryExtraction: false,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => new Date(fixedNowMs),
+    });
+
+    const mockAudioApi = {
+      AudioManager: {
+        requestRecordingPermissions: vi.fn(async () => "Granted"),
+        setSystemOptions: vi.fn(),
+        setAudioSessionActivity: vi.fn(async () => {}),
+        setCommunicationDevice: vi.fn(async () => {}),
+        setInputDevice: vi.fn(async () => {}),
+      },
+      AudioRecorder: class {
+        onAudioReady() {
+          return { status: "success" as const };
+        }
+        onError() {}
+        clearOnAudioReady() {}
+        clearOnError() {}
+        async start() {
+          return { status: "success" as const };
+        }
+        async stop() {}
+      },
+    } as unknown as typeof import("react-native-audio-api");
+
+    const callEvents: CallEvent[] = [];
+    const call = await startLocalCall(
+      conv.id,
+      { muted: true, quality: "standard", phoneTexture: false, micId: "" },
+      {
+        onMicOpen: () => {},
+        onEvent: (ev) => callEvents.push(ev),
+        onHearing: () => {},
+        onCharacterAudio: () => {},
+        onDropped: () => {},
+        onMicLost: () => {},
+      },
+      "local",
+      undefined,
+      {
+        store,
+        engine,
+        llmSettings,
+        ownKeys: {
+          stt: { provider: "soniox", api_key: "soniox-key" },
+        },
+        getEnhancementKeys: () => enhancementKeys,
+        audioApi: mockAudioApi,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        now: () => fixedNowMs,
+        connectStt: async () => ({
+          sendPcm: () => {},
+          setMuted: () => {},
+          finalize: () => {},
+          close: async () => {},
+        }),
+      },
+    );
+
+    expect(readAffinityInTx(store.getDatabase(), characterId, new Date(fixedNowMs)).score).toBe(50.0);
+
+    call.sendText("你好呀");
+    await vi.waitFor(() => {
+      expect(callEvents.some((e) => e.type === "done")).toBe(true);
+    });
+
+    const doneEv = callEvents.find((e) => e.type === "done");
+    expect(doneEv?.type).toBe("done");
+    if (doneEv?.type === "done") {
+      expect("judgeConfigured" in doneEv).toBe(false);
+      expect(doneEv.message.affinity).toBeNull();
+      expect(doneEv.affinity).toEqual({ tier: "trust", cooldown_until: null });
+    }
+    expect(readAffinityInTx(store.getDatabase(), characterId, new Date(fixedNowMs)).score).toBe(50.0);
+
+    await call.hangUp();
+    await store.close();
+  });
+
+  it("P1-06a + Bailian 4-asr: handles looking-up without disrupting TTS and feeds initial + per-turn dialogue context to Bailian STT", async () => {
+    MockWebSocket.instances = [];
+    const store = new LocalStore(openNodeSqlite(":memory:"));
+    await store.setLocalPref("cycles_enabled", "0");
+    const characterId = listBundledCharacters()[0].id;
+    const conv = await store.createConversation(characterId);
+
+    // Seed prior conversation history before starting the call.
+    await store.appendTurnMessages(conv.id, {
+      userText: "昨天排练辛苦啦",
+      userCreatedAt: "2026-05-10T09:00:00.000Z",
+      reply: {
+        ja: "ありがとう！楽しかったよ。",
+        zh: "谢谢！很开心哦。",
+        segments: [{ ja: "ありがとう！楽しかったよ。", zh: "谢谢！很开心哦。" }],
+        rawContent: "<ja>[happily] ありがとう！楽しかったよ。</ja><zh>谢谢！很开心哦。</zh>",
+        createdAt: "2026-05-10T09:00:05.000Z",
+      },
+    });
+
+    // Seed a minimal story DB for `recall_story` during the call (no Judge configured).
+    const storyDb = openNodeSqlite(":memory:");
+    storyDb.exec(`
+      CREATE TABLE episodes (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        imported_from TEXT NOT NULL DEFAULT 'csv',
+        imported_at TEXT NOT NULL
+      );
+      CREATE TABLE episode_cast (
+        episode_id TEXT NOT NULL,
+        character_id TEXT NOT NULL,
+        PRIMARY KEY (episode_id, character_id)
+      );
+      CREATE TABLE episode_lines (
+        episode_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        speaker TEXT NOT NULL,
+        ja TEXT NOT NULL,
+        zh TEXT NOT NULL,
+        PRIMARY KEY (episode_id, seq)
+      );
+      CREATE TABLE episode_passages (
+        episode_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        model TEXT NOT NULL,
+        embedding BLOB NOT NULL,
+        PRIMARY KEY (episode_id, seq)
+      );
+      CREATE VIRTUAL TABLE episode_passages_fts USING fts5(
+        tokens,
+        tokenize='unicode61 remove_diacritics 0',
+        content=''
+      );
+    `);
+    storyDb.run(
+      `INSERT INTO episodes (id, category, source, title, imported_from, imported_at)
+       VALUES ('ep_call_story', 'EVENT', '夏日合宿', '海边烟花', 'csv', '2026-01-01T00:00:00Z')`,
+    );
+    storyDb.run(`INSERT INTO episode_cast (episode_id, character_id) VALUES ('ep_call_story', ?)`, [
+      characterId,
+    ]);
+    storyDb.run(
+      `INSERT INTO episode_lines (episode_id, seq, speaker, ja, zh)
+       VALUES ('ep_call_story', 0, '偶像', '海辺の花火、きれいだったね！', '海边的烟花真漂亮呀！')`,
+    );
+    const passageText = "夏日合宿 海边烟花 海辺の花火 きれいだったね";
+    const passRow = storyDb.run(
+      `INSERT INTO episode_passages (episode_id, seq, text, model, embedding)
+       VALUES ('ep_call_story', 0, ?, '', X'')`,
+      [passageText],
+    );
+    storyDb.run(`INSERT INTO episode_passages_fts (rowid, tokens) VALUES (?, ?)`, [
+      passRow.lastInsertRowid,
+      tokenizeForFts(passageText),
+    ]);
+
+    const encoder = new TextEncoder();
+    let llmCall = 0;
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.startsWith(FISH_TTS_HTTP_URL)) {
+        return new Response(new Uint8Array([0x49, 0x44, 0x33, 2]).buffer, {
+          status: 200,
+          headers: { "content-type": "audio/mpeg" },
+        });
+      }
+      if (target.endsWith("/chat/completions")) {
+        llmCall += 1;
+        if (llmCall === 1) {
+          const toolSse =
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_hanabi",
+                        type: "function",
+                        function: {
+                          name: RECALL_STORY_TOOL.name,
+                          arguments: JSON.stringify({ query: "海边烟花" }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}\n\n` + "data: [DONE]\n\n";
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(ctrl) {
+                ctrl.enqueue(encoder.encode(toolSse));
+                ctrl.close();
+              },
+            }) as unknown as BodyInit,
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        const replySse =
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content:
+                    "<ja>海辺の花火、覚えてるよ！</ja><zh>海边的烟花我记得哦！</zh>" +
+                    "<ja>すごくきれいだったよね。</ja><zh>当时真的超级漂亮呢。</zh>",
+                },
+              },
+            ],
+          })}\n\n` + "data: [DONE]\n\n";
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              ctrl.enqueue(encoder.encode(replySse));
+              ctrl.close();
+            },
+          }) as unknown as BodyInit,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const llmSettings: LocalLlmSettings = {
+      chat: {
+        providerId: "openai",
+        protocol: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-chat-bailian-call",
+        model: "gpt-4.1-mini",
+      },
+    };
+    const engine = new LocalConversationEngine({
+      store,
+      getSettings: () => llmSettings,
+      getStoryDatabase: () => storyDb,
+      enableMemoryExtraction: false,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const mockAudio = makeMockQueueAudioContext();
+    const mockAudioApi = {
+      AudioManager: {
+        requestRecordingPermissions: vi.fn(async () => "Granted"),
+        setSystemOptions: vi.fn(),
+        setAudioSessionActivity: vi.fn(async () => {}),
+        setCommunicationDevice: vi.fn(async () => {}),
+        setInputDevice: vi.fn(async () => {}),
+      },
+      AudioRecorder: class {
+        onAudioReady() {
+          return { status: "success" as const };
+        }
+        onError() {}
+        clearOnAudioReady() {}
+        clearOnError() {}
+        async start() {
+          return { status: "success" as const };
+        }
+        async stop() {}
+      },
+    } as unknown as typeof import("react-native-audio-api");
+
+    class AutoStartBailianWs extends MockWebSocket {
+      override send(data: string | ArrayBuffer): void {
+        super.send(data);
+        if (typeof data === "string") {
+          const parsed = JSON.parse(data) as { header?: { action?: string; task_id?: string } };
+          if (parsed.header?.action === "run-task") {
+            queueMicrotask(() => {
+              this.emitMessage({
+                header: { event: "task-started", task_id: parsed.header?.task_id },
+              });
+            });
+          } else if (parsed.header?.action === "finish-task") {
+            queueMicrotask(() => {
+              this.emitMessage({
+                header: { event: "task-finished", task_id: parsed.header?.task_id },
+              });
+            });
+          }
+        }
+      }
+      constructor(
+        url: string,
+        protocols?: unknown,
+        options?: { headers?: Record<string, string> },
+      ) {
+        super(url, protocols, options);
+        queueMicrotask(() => this.emitOpen());
+      }
+    }
+
+    const callEvents: CallEvent[] = [];
+    try {
+      const call = await startLocalCall(
+        conv.id,
+        { muted: false, quality: "standard", phoneTexture: false, micId: "" },
+        {
+          onMicOpen: () => {},
+          onEvent: (ev) => callEvents.push(ev),
+          onHearing: () => {},
+          onCharacterAudio: () => {},
+          onDropped: () => {},
+          onMicLost: () => {},
+        },
+        "local",
+        undefined,
+        {
+          store,
+          engine,
+          llmSettings,
+          ownKeys: {
+            stt: { provider: "bailian", api_key: "sk-bailian-ctx", region: "beijing" },
+            tts: { api_key: "fish-key", model: "s3-pro-free" },
+          },
+          getEnhancementKeys: () => null,
+          audioApi: mockAudioApi,
+          fetchImpl: fetchMock as unknown as typeof fetch,
+          connectStt: (opts) =>
+            connectLocalStt({
+              ...opts,
+              WebSocketImpl: AutoStartBailianWs as unknown as typeof WebSocket,
+            }),
+          createTtsPlayer: (opts) =>
+            new OrderedTtsPlayer({
+              ...opts,
+              createAudioContext: () => mockAudio.context,
+            }),
+        },
+      );
+
+      // Initial Bailian 4-asr run-task must carry prior conversation history as `input.context`.
+      expect(MockWebSocket.instances).toHaveLength(1);
+      const ws = MockWebSocket.instances[0];
+      const runTask = JSON.parse(String(ws.sent[0]));
+      expect(runTask.header.action).toBe("run-task");
+      expect(runTask.payload.model).toBe("qwen-audio-4-asr-streaming");
+      expect(runTask.payload.parameters.intermediate_result_enabled).toBe(true);
+      expect(runTask.payload.input.context).toEqual([
+        { role: "user", content: [{ type: "input_text", text: "昨天排练辛苦啦" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "谢谢！很开心哦。 ありがとう！楽しかったよ。" }],
+        },
+      ]);
+
+      // Trigger a turn that invokes `recall_story` -> emits `looking-up`, plays both TTS segments,
+      // and pushes the completed turn to Bailian via `continue-task`.
+      call.sendText("还记得夏日合宿的海边烟花吗？");
+      await vi.waitFor(() => {
+        expect(mockAudio.enqueued).toHaveLength(2);
+        expect(callEvents.some((e) => e.type === "done")).toBe(true);
+      });
+
+      expect(
+        callEvents.some((e) => e.type === "looking-up" && e.what.join(",") === "story"),
+      ).toBe(true);
+      expect(callEvents.some((e) => e.type === "error")).toBe(false);
+
+      const continueFrames = ws.sent
+        .filter((f): f is string => typeof f === "string")
+        .map((f) => JSON.parse(f) as { header: { action: string }; payload: { input?: { context?: unknown[] } } })
+        .filter((f) => f.header.action === "continue-task");
+      expect(continueFrames).toHaveLength(1);
+      expect(continueFrames[0].payload.input?.context).toEqual([
+        { role: "user", content: [{ type: "input_text", text: "昨天排练辛苦啦" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "谢谢！很开心哦。 ありがとう！楽しかったよ。" }],
+        },
+        { role: "user", content: [{ type: "input_text", text: "还记得夏日合宿的海边烟花吗？" }] },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "text",
+              text: "海边的烟花我记得哦！ 当时真的超级漂亮呢。 海辺の花火、覚えてるよ！ すごくきれいだったよね。",
+            },
+          ],
+        },
+      ]);
+
+      await call.hangUp();
+    } finally {
+      storyDb.close();
+      await store.close();
+    }
   });
 });

@@ -31,10 +31,12 @@ import {
   applyJudgedAffinityTurn,
   buildAffinityPromptLines,
   buildTurnJudgeQuestions,
+  createCallHurtWindow,
   interpretAffinityJudgement,
   interpretRetrievalDecision,
   previewJudgedAffinityTurn,
   type AffinityJudgement,
+  type CallHurtWindow,
   type Parting,
   type RetrievalNeed,
 } from "@mobile/engine/enhancement/affinityJudge";
@@ -158,6 +160,8 @@ export type EngineTurnDoneEvent = Extract<TurnEvent, { type: "done" }> & {
   hungUp?: ConversationEvent | null;
   /** Distinguishes a cooldown hang-up (`"cooldown"`) from a regular hang-up (`"she_hung_up"`). */
   hungUpReason?: "she_hung_up" | "cooldown" | null;
+  /** Internal flag marking whether a Judge model was configured for this turn (stripped before wire SSE). */
+  judgeConfigured?: boolean;
 };
 
 export type EngineTurnEvent = Exclude<TurnEvent, { type: "done" }> | EngineTurnDoneEvent;
@@ -181,6 +185,8 @@ export interface RunTurnOptions {
   timeZone?: string;
   /** Whether this turn is part of a realtime local voice call. */
   forCall?: boolean;
+  /** Per-call in-memory hurt/out-of-line window (isolates call turns from SQLite `affinity_hurts`). */
+  callHurtWindow?: CallHurtWindow;
   /** Called once per completed reply segment with its voiced Japanese text (delivery cues intact) and Chinese subtitle. */
   onSegmentComplete?: (segment: number, voicedJa: string, segmentZh?: string) => void;
   /** Optional call-specific reasoning effort overriding `settings.chat.reasoningEffort`. */
@@ -201,7 +207,7 @@ export interface RunTurnOptions {
   imageConfig?: LocalImage | null;
   /** Optional active Fish Audio TTS model tailoring delivery cue instructions (A2). */
   ttsModel?: FishAudioModel | null;
-  /** Whether to enable on-demand `look_up_weather` / `look_up_schedule` tools in typed turns (defaults to `true`). */
+  /** Whether to enable on-demand tools (`look_up_weather`, `look_up_schedule`, `recall_story`) for typed and call turns (defaults to `true`). */
   enableTools?: boolean;
   /** Optional callback invoked once an asynchronous background photo task settles (`ready` or `failed`). */
   onPhotoResult?: (photo: Photo) => void;
@@ -464,6 +470,18 @@ function formatLookedUpWeather(
   return lines.length > 0 ? lines.join("\n") : WEATHER_NOT_SEEN;
 }
 
+function extractUnderWayScheduleBlock(
+  store: LocalStore,
+  characterId: string,
+  timezone: string,
+  now: Date,
+): string | null {
+  const full = formatCharacterScheduleForPrompt(store, characterId, timezone, now);
+  if (!full) return null;
+  const underWayLines = full.split("\n").filter((line) => line.startsWith("现在（"));
+  return underWayLines.length > 0 ? underWayLines.join("\n") : null;
+}
+
 function mergeUsage(acc: LlmUsage | undefined, next: LlmUsage): LlmUsage {
   if (!acc) return { ...next };
   const merged: LlmUsage = {
@@ -624,10 +642,11 @@ export class LocalConversationEngine {
       hasUsableImageConfig(imageConfig) &&
       Boolean(character.photo_tag?.trim() && character.photo_appearance?.trim());
 
-    // A7: On-demand tool mode for typed turns (unless explicitly disabled).
-    const useTools = !opts?.forCall && opts?.enableTools !== false;
+    // A7 / ADR-0033: Enable on-demand tools (`recall_story`, `look_up_weather`, `look_up_schedule`)
+    // uniformly for both typed turns and voice calls unless explicitly disabled.
+    const useTools = opts?.enableTools !== false;
 
-    // Only pre-fetch weather eagerly when tools are NOT active (calls or `enableTools: false`).
+    // Only pre-fetch weather eagerly when tools are NOT active (`enableTools: false`).
     const eagerTokyoWeatherPromise = useTools
       ? Promise.resolve<TokyoWeather | null>(null)
       : fetchWeatherWithTimeout((sig) => fetchTokyoWeather(effectiveFetch, sig), opts?.signal);
@@ -809,6 +828,9 @@ export class LocalConversationEngine {
         : null;
 
     // Build affinity prompt lines (tier + judged turn feelings + warning/parting cues).
+    const effectiveCallHurtWindow = opts?.forCall
+      ? (opts.callHurtWindow ?? createCallHurtWindow())
+      : undefined;
     let affinityLines: string[] | null = null;
     const currentAffinity = getAffinityStatus(this.store, character.id, nowDate);
     if (affinityJudgement) {
@@ -818,6 +840,7 @@ export class LocalConversationEngine {
         judgement: affinityJudgement,
         herDays,
         now: nowDate,
+        callHurtWindow: effectiveCallHurtWindow,
       });
       const partingKind: Parting = opts?.forCall ? "hangs_up" : "parts";
       const lines = buildAffinityPromptLines(currentAffinity.tier, affinityJudgement, {
@@ -909,7 +932,7 @@ export class LocalConversationEngine {
     };
 
     const eagerScheduleBlock = useTools
-      ? null
+      ? extractUnderWayScheduleBlock(this.store, character.id, resolvedTimeZone, nowDate)
       : formatCharacterScheduleForPrompt(this.store, character.id, resolvedTimeZone, nowDate);
 
     const chatConfig: LlmEndpointConfig =
@@ -1080,7 +1103,7 @@ export class LocalConversationEngine {
         const loopMessages: LlmMessage[] = buildTurnMessages({
           tokyoWeather: null,
           producerWeather: null,
-          scheduleBlock: null,
+          scheduleBlock: eagerScheduleBlock,
           withToolHint: true,
         });
 
@@ -1170,6 +1193,14 @@ export class LocalConversationEngine {
               if (turnEvent) yield turnEvent;
             }
             break;
+          }
+
+          // Close any open text segment emitted before tool calls (matching upstream `engine.py:939`).
+          if (roundText.trim().length > 0) {
+            for (const parsed of parser.finish()) {
+              const turnEvent = await handleParsedEvent(parsed);
+              if (turnEvent) yield turnEvent;
+            }
           }
 
           const looks: Look[] = [];
@@ -1348,6 +1379,7 @@ export class LocalConversationEngine {
           judgement: affinityJudgement,
           herDays,
           now: replyDate,
+          callHurtWindow: effectiveCallHurtWindow,
         });
         doneAffinity = judged.status;
         if (judged.change !== null || judged.ends) {
@@ -1473,6 +1505,7 @@ export class LocalConversationEngine {
       type: "done",
       message: doneMessage,
       affinity: doneAffinity,
+      judgeConfigured: hasJudge,
       ...(doneEnded ? { ended: doneEnded } : {}),
       ...(doneUnwell ? { unwell: doneUnwell } : {}),
       ...(doneHungUp ? { hungUp: doneHungUp, hungUpReason: doneHungUpReason } : {}),

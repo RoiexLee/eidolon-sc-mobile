@@ -49,6 +49,8 @@ export interface OrderedTtsPlayerCallbacks {
   onBotStartedSpeaking: () => void;
   onBotStoppedSpeaking: () => void;
   onError: (err: Error) => void;
+  /** Optional hook reporting each segment's synthesis outcome (WS or HTTP fallback) for service health tracking. */
+  onSynthesisOutcome?: (ok: boolean) => void;
 }
 
 export interface OrderedTtsPlayerOptions extends OrderedTtsPlayerCallbacks {
@@ -164,6 +166,7 @@ export class OrderedTtsPlayer {
   private readonly onBotStartedSpeaking: () => void;
   private readonly onBotStoppedSpeaking: () => void;
   private readonly onError: (err: Error) => void;
+  private readonly onSynthesisOutcome?: (ok: boolean) => void;
   private readonly fetchImpl?: typeof fetch;
   private readonly useWebSocket: boolean;
   private readonly wsPool: FishWsConnectionPool | null;
@@ -196,15 +199,18 @@ export class OrderedTtsPlayer {
     this.onBotStartedSpeaking = opts.onBotStartedSpeaking;
     this.onBotStoppedSpeaking = opts.onBotStoppedSpeaking;
     this.onError = opts.onError;
+    this.onSynthesisOutcome = opts.onSynthesisOutcome;
     this.fetchImpl = opts.fetchImpl;
     this.createAudioContext = opts.createAudioContext ?? createDefaultAudioContext;
 
     const transport = opts.transport ?? "auto";
     this.useWebSocket =
-      transport === "ws" ||
-      (transport === "auto" &&
-        (Boolean(opts.webSocketImpl) ||
-          (!opts.fetchImpl && typeof globalThis.WebSocket === "function")));
+      transport === "ws"
+        ? true
+        : transport === "http"
+          ? false
+          : Boolean(opts.webSocketImpl) ||
+            (!opts.fetchImpl && typeof globalThis.WebSocket === "function");
 
     this.wsPool = this.useWebSocket
       ? new FishWsConnectionPool({
@@ -217,6 +223,11 @@ export class OrderedTtsPlayer {
           webSocketImpl: opts.webSocketImpl,
         })
       : null;
+  }
+
+  /** Whether this player initialized the live Fish Audio WebSocket connection pool. */
+  get usesWebSocket(): boolean {
+    return this.wsPool !== null;
   }
 
   private ensureAudioGraph(): { context: AudioContext; queueSource: AudioBufferQueueSourceNode } {
@@ -318,6 +329,7 @@ export class OrderedTtsPlayer {
           if (this.disposed || myGen !== this.generation || this.activeReply !== reply) {
             return;
           }
+          this.onSynthesisOutcome?.(true);
           entry.done = true;
           this.flushReadySegments(reply, myGen);
         } catch (err) {
@@ -335,6 +347,7 @@ export class OrderedTtsPlayer {
             await this.synthesizeHttpFallback(context, reply, segment, preparedText, abort, myGen);
             return;
           }
+          this.onSynthesisOutcome?.(false);
           if (this.activeReply === reply) {
             if (receivedAnyChunk) {
               entry.done = true;
@@ -361,6 +374,7 @@ export class OrderedTtsPlayer {
     abort: AbortController,
     myGen: number,
   ): Promise<void> {
+    let synthesized = false;
     try {
       const audioBytes = await synthesizeFishTts({
         apiKey: this.apiKey,
@@ -373,6 +387,10 @@ export class OrderedTtsPlayer {
         fetchImpl: this.fetchImpl,
         signal: abort.signal,
       });
+      synthesized = true;
+      if (!this.disposed && myGen === this.generation && !abort.signal.aborted) {
+        this.onSynthesisOutcome?.(true);
+      }
 
       if (this.disposed || myGen !== this.generation || this.activeReply !== reply) {
         return;
@@ -389,6 +407,9 @@ export class OrderedTtsPlayer {
     } catch (err) {
       if (this.disposed || myGen !== this.generation || isAbortError(err, abort.signal)) {
         return;
+      }
+      if (!synthesized) {
+        this.onSynthesisOutcome?.(false);
       }
       if (this.activeReply === reply) {
         this.pending.set(segment, { status: "skipped" });

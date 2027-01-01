@@ -73,6 +73,7 @@ import {
   LOCAL_SCOPE_ID,
   LOCAL_USER_ID,
   saveLocalLlmSettings,
+  setActiveServerOrigin,
   setAppMode,
   setLocalAssetSourceUrl,
   setLocalEnhancementKeys,
@@ -727,5 +728,154 @@ describe("bootstrapMobileStorage & dual-mode lifecycle", () => {
     expect(unready.get()).toBeNull();
     expect(() => unready.set("https://assets.example.com")).toThrow(StorageNotReadyError);
     expect(() => unready.clear()).toThrow(StorageNotReadyError);
+  });
+
+  it("strictly isolates local and remote ownKeys by mode, serverOrigin, and userId without cross-overwrite (P1-03)", async () => {
+    await bootstrapMobileStorage();
+
+    // 1. Seed local mode keys + native settings
+    saveLocalLlmSettings({
+      chat: {
+        providerId: "deepseek",
+        protocol: "openai",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "sk-local-chat-keep",
+        model: "deepseek-chat",
+      },
+      assetSourceUrl: "https://cdn.local.example.com",
+      voiceOverrides: { mano: "voice-local-mano" },
+    });
+    await syncWebOwnKeysToNativeStorage(
+      {
+        llm: {
+          protocol: "chat-completions",
+          base_url: "https://api.deepseek.com/v1",
+          api_key: "sk-local-chat-keep",
+          model: "deepseek-chat",
+        },
+        tts: { api_key: "fish-local-keep", model: "s3-pro-free" },
+      },
+      { userId: LOCAL_USER_ID, mode: "local", serverOrigin: null },
+    );
+
+    // Local mode ignores any stray remote userId sync
+    await syncWebOwnKeysToNativeStorage(
+      { tts: { api_key: "fish-stray-remote" } },
+      { userId: "user-alpha", mode: "local", serverOrigin: null },
+    );
+    expect(localOwnKeys(LOCAL_USER_ID).tts?.api_key).toBe("fish-local-keep");
+
+    // 2. Switch to Remote Server A and sync two distinct remote accounts
+    await setActiveServerOrigin("https://server-a.example.com");
+    setAppMode("remote");
+
+    await syncWebOwnKeysToNativeStorage(
+      {
+        tts: { api_key: "fish-remote-alpha", model: "s3-pro" },
+        stt: { api_key: "soniox-remote-alpha", provider: "soniox" },
+      },
+      {
+        userId: "user-alpha",
+        mode: "remote",
+        serverOrigin: "https://server-a.example.com",
+      },
+    );
+
+    await syncWebOwnKeysToNativeStorage(
+      {
+        tts: { api_key: "fish-remote-beta", model: "s2-pro" },
+      },
+      {
+        userId: "user-beta",
+        mode: "remote",
+        serverOrigin: "https://server-a.example.com",
+      },
+    );
+
+    // Remote mode ignores any stray `userId: "local"` sync and never touches local Vault
+    await syncWebOwnKeysToNativeStorage(
+      { tts: { api_key: "fish-bad-overwrite" } },
+      {
+        userId: LOCAL_USER_ID,
+        mode: "remote",
+        serverOrigin: "https://server-a.example.com",
+      },
+    );
+
+    // Native remote callers (`call.native.ts` / `readAloud.native.ts`) read the exact remote user's keys
+    expect(localOwnKeys("user-alpha")).toEqual({
+      tts: { api_key: "fish-remote-alpha", model: "s3-pro" },
+      stt: { api_key: "soniox-remote-alpha", provider: "soniox" },
+    });
+    expect(localOwnKeys("user-beta")).toEqual({
+      tts: { api_key: "fish-remote-beta", model: "s2-pro" },
+    });
+    expect(localOwnKeys(LOCAL_USER_ID)).toEqual({});
+
+    // Local Vault LLM settings & assetSourceUrl / voiceOverrides remain 100% untouched
+    expect(getLocalLlmSettings()).toEqual({
+      chat: {
+        providerId: "deepseek",
+        protocol: "openai",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiKey: "sk-local-chat-keep",
+        model: "deepseek-chat",
+      },
+      assetSourceUrl: "https://cdn.local.example.com",
+      voiceOverrides: { mano: "voice-local-mano" },
+    });
+
+    // 3. Switch to Remote Server B with the SAME userId ("user-alpha"): isolated by originNamespace
+    await setActiveServerOrigin("https://server-b.example.com");
+    expect(localOwnKeys("user-alpha")).toEqual({});
+
+    await syncWebOwnKeysToNativeStorage(
+      { tts: { api_key: "fish-server-b-alpha" } },
+      {
+        userId: "user-alpha",
+        mode: "remote",
+        serverOrigin: "https://server-b.example.com",
+      },
+    );
+    expect(localOwnKeys("user-alpha")).toEqual({
+      tts: { api_key: "fish-server-b-alpha" },
+    });
+
+    // Clearing Server B's user-alpha does not affect Server A or Local
+    await syncWebOwnKeysToNativeStorage(
+      {},
+      {
+        userId: "user-alpha",
+        mode: "remote",
+        serverOrigin: "https://server-b.example.com",
+      },
+    );
+    expect(localOwnKeys("user-alpha")).toEqual({});
+
+    await setActiveServerOrigin("https://server-a.example.com");
+    expect(localOwnKeys("user-alpha").tts?.api_key).toBe("fish-remote-alpha");
+
+    // 4. Switch back to Local mode: original local keys are completely intact
+    setAppMode("local");
+    expect(localOwnKeys(LOCAL_USER_ID)).toEqual({
+      llm: {
+        protocol: "chat-completions",
+        base_url: "https://api.deepseek.com/v1",
+        api_key: "sk-local-chat-keep",
+        model: "deepseek-chat",
+      },
+      tts: { api_key: "fish-local-keep", model: "s3-pro-free" },
+    });
+
+    // Plain MMKV never leaks any remote or local secret
+    const plainValues = Array.from(mockState.mmkvStores.get("eidolon-prefs")?.values() ?? []);
+    expect(
+      plainValues.some(
+        (v) =>
+          v.includes("fish-remote-alpha") ||
+          v.includes("soniox-remote-alpha") ||
+          v.includes("sk-local-chat-keep"),
+      ),
+    ).toBe(false);
   });
 });

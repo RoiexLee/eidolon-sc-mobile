@@ -17,6 +17,7 @@ import {
   buildOpenAiImagePrompt,
   type PhotoCharacter,
 } from "./photoPrompt";
+import { ensureWebpBytes } from "./webpCodec";
 
 interface PhotoStatusRow extends Record<string, unknown> {
   id: string;
@@ -210,7 +211,7 @@ export function listPhotosByMessageIds(
   return out;
 }
 
-/** Marks a pending photo as ready with its generated image bytes. */
+/** Marks a pending photo as ready with its generated image bytes (converting valid PNG/JPEG to WebP). */
 export async function completePhoto(
   store: LocalStore,
   photoId: string,
@@ -218,6 +219,7 @@ export async function completePhoto(
   opts?: { prompt?: string | null; now?: Date | string },
 ): Promise<boolean> {
   const ts = toIsoTimestamp(opts?.now);
+  const storedBytes = ensureWebpBytes(bytes) ?? bytes;
   return store.enqueueWrite(() => {
     const res = store.getDatabase().run(
       `UPDATE photos
@@ -227,7 +229,7 @@ export async function completePhoto(
            prompt = COALESCE(?, prompt),
            updated_at = ?
        WHERE id = ? AND status IN ('pending', 'generating')`,
-      [bytes, opts?.prompt ?? null, ts, photoId],
+      [storedBytes, opts?.prompt ?? null, ts, photoId],
     );
     return res.changes > 0;
   });

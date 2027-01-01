@@ -434,13 +434,14 @@ describe("weather & geocoding", () => {
     }) as unknown as typeof fetch;
 
     const nearest = await nearestCityOpenMeteo(35.6895, 139.6917, revFetch);
+    // Without Open-Meteo geocoding results, falls back to 1-decimal coarse grid coordinates
     expect(nearest).toEqual({
       name: "新宿区",
       adm2: "东京都",
       adm1: "东京都",
       country: "日本",
-      latitude: 35.6895,
-      longitude: 139.6917,
+      latitude: 35.7,
+      longitude: 139.7,
     });
 
     // Out-of-bounds coordinates and network failures return null gracefully

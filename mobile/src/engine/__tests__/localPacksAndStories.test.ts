@@ -8,7 +8,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
-import { encodeFloat32Vector } from "@mobile/engine/enhancement/embedding";
+import type { SqlDatabase } from "@mobile/engine/db/types";
+import {
+  cosineSimilarity,
+  encodeFloat32Vector,
+} from "@mobile/engine/enhancement/embedding";
 import { tokenizeForFts } from "@mobile/engine/enhancement/memory";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import type { LocalLlmSettings } from "@mobile/engine/llm/types";
@@ -24,6 +28,7 @@ import {
   inspectStoryDatabase,
   RECALL_STORY_TOOL,
   recallStoryForCharacter,
+  searchStoryPassagesByVector,
 } from "@mobile/engine/stories/storyCorpus";
 
 const tempDirs: string[] = [];
@@ -545,6 +550,185 @@ describe("storyCorpus & LocalConversationEngine recall_story tool", () => {
     } finally {
       storyDb.close();
       await store.close();
+    }
+  });
+
+  it("caches normalized Float32 story vectors per (db, characterId, model), matches cosineSimilarity, enforces 4-character LRU, and isolates across SqlDatabase instances", () => {
+    const createVectorDb = (seedTextPrefix: string): SqlDatabase => {
+      const db = openNodeSqlite(":memory:");
+      db.exec(`
+        CREATE TABLE episodes (
+          id TEXT PRIMARY KEY,
+          category TEXT NOT NULL,
+          source TEXT NOT NULL,
+          title TEXT NOT NULL,
+          imported_from TEXT NOT NULL DEFAULT 'csv',
+          imported_at TEXT NOT NULL
+        );
+        CREATE TABLE episode_cast (
+          episode_id TEXT NOT NULL,
+          character_id TEXT NOT NULL,
+          PRIMARY KEY (episode_id, character_id)
+        );
+        CREATE TABLE episode_lines (
+          episode_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          speaker TEXT NOT NULL,
+          ja TEXT NOT NULL,
+          zh TEXT NOT NULL,
+          PRIMARY KEY (episode_id, seq)
+        );
+        CREATE TABLE episode_passages (
+          episode_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          text TEXT NOT NULL,
+          model TEXT NOT NULL,
+          embedding BLOB NOT NULL,
+          PRIMARY KEY (episode_id, seq)
+        );
+      `);
+
+      const characters = ["mano", "hiori", "meguru", "kogane", "mamimi"];
+      for (const ch of characters) {
+        const epId = `ep_${ch}`;
+        db.run(
+          `INSERT INTO episodes (id, category, source, title, imported_from, imported_at)
+           VALUES (?, 'WING', 'W.I.N.G.', ?, 'csv', '2026-01-01T00:00:00Z')`,
+          [epId, `${ch} story`],
+        );
+        db.run(`INSERT INTO episode_cast (episode_id, character_id) VALUES (?, ?)`, [epId, ch]);
+      }
+
+      const manoPassages: Array<{ seq: number; text: string; vec: number[] }> = [
+        { seq: 0, text: `${seedTextPrefix}: best match`, vec: [3.0, 4.0, 0.0, 0.0] },
+        { seq: 1, text: `${seedTextPrefix}: second match`, vec: [1.0, 2.0, 1.0, 0.0] },
+        { seq: 2, text: `${seedTextPrefix}: orthogonal`, vec: [0.0, 0.0, 0.0, 5.0] },
+        { seq: 3, text: `${seedTextPrefix}: opposite`, vec: [-2.0, -3.0, 0.0, 0.0] },
+        { seq: 4, text: `${seedTextPrefix}: zero vec`, vec: [0.0, 0.0, 0.0, 0.0] },
+      ];
+      for (const p of manoPassages) {
+        db.run(
+          `INSERT INTO episode_passages (episode_id, seq, text, model, embedding)
+           VALUES ('ep_mano', ?, ?, 'Qwen3-Embedding-0.6B', ?)`,
+          [p.seq, p.text, encodeFloat32Vector(p.vec)],
+        );
+      }
+      // Wrong dimension row & NaN row should be skipped safely.
+      db.run(
+        `INSERT INTO episode_passages (episode_id, seq, text, model, embedding)
+         VALUES ('ep_mano', 99, 'wrong dim', 'Qwen3-Embedding-0.6B', ?)`,
+        [encodeFloat32Vector([1, 0])],
+      );
+      db.run(
+        `INSERT INTO episode_passages (episode_id, seq, text, model, embedding)
+         VALUES ('ep_mano', 100, 'nan vec', 'Qwen3-Embedding-0.6B', ?)`,
+        [encodeFloat32Vector([Number.NaN, 1, 0, 0])],
+      );
+
+      for (const ch of ["hiori", "meguru", "kogane", "mamimi"]) {
+        db.run(
+          `INSERT INTO episode_passages (episode_id, seq, text, model, embedding)
+           VALUES (?, 0, ?, 'Qwen3-Embedding-0.6B', ?)`,
+          [`ep_${ch}`, `${seedTextPrefix}: ${ch} passage`, encodeFloat32Vector([1, 1, 0, 0])],
+        );
+      }
+      return db;
+    };
+
+    const wrapTrackingDb = (inner: SqlDatabase) => {
+      const queries: string[] = [];
+      const tracked: SqlDatabase = {
+        exec: (sql) => inner.exec(sql),
+        run: (sql, params) => inner.run(sql, params),
+        get: (sql, params) => inner.get(sql, params),
+        all: (sql, params) => {
+          queries.push(sql);
+          return inner.all(sql, params);
+        },
+        transaction: (fn) => inner.transaction(fn),
+        close: () => inner.close(),
+      };
+      return { tracked, queries };
+    };
+
+    const rawDb1 = createVectorDb("db1");
+    const rawDb2 = createVectorDb("db2");
+    const { tracked: db1, queries: queries1 } = wrapTrackingDb(rawDb1);
+    const { tracked: db2, queries: queries2 } = wrapTrackingDb(rawDb2);
+
+    try {
+      const queryVec = [0.6, 0.8, 0.0, 0.0];
+      const modelKeys = ["Qwen/Qwen3-Embedding-0.6B", "Qwen3-Embedding-0.6B"];
+
+      // 1. First search loads embeddings WITHOUT selecting p.text, then fetches text only for Top-K.
+      const hits1 = searchStoryPassagesByVector(db1, queryVec, modelKeys, "mano", 3);
+      expect(hits1).toHaveLength(3);
+
+      const embeddingQueries1 = queries1.filter((q) => q.includes("p.embedding"));
+      expect(embeddingQueries1).toHaveLength(1);
+      expect(embeddingQueries1[0]).not.toContain("p.text");
+
+      // Compare ordering and scores against direct cosineSimilarity calculation.
+      const expectedScores = [
+        { seq: 0, score: cosineSimilarity(queryVec, [3.0, 4.0, 0.0, 0.0]) },
+        { seq: 1, score: cosineSimilarity(queryVec, [1.0, 2.0, 1.0, 0.0]) },
+        { seq: 2, score: cosineSimilarity(queryVec, [0.0, 0.0, 0.0, 5.0]) },
+      ];
+      expect(hits1.map((h) => h.seq)).toEqual(expectedScores.map((e) => e.seq));
+      expect(hits1.map((h) => h.text)).toEqual([
+        "db1: best match",
+        "db1: second match",
+        "db1: orthogonal",
+      ]);
+      for (let i = 0; i < expectedScores.length; i += 1) {
+        expect(hits1[i].score).toBeCloseTo(expectedScores[i].score, 5);
+      }
+
+      // 2. Second search for the same character hits memory cache (0 embedding SQL queries).
+      const beforeSecond = queries1.length;
+      const hits2 = searchStoryPassagesByVector(
+        db1,
+        [0.0, 0.0, 0.0, 2.0],
+        ["Qwen3-Embedding-0.6B", "Qwen/Qwen3-Embedding-0.6B"], // reversed order still hits cache
+        "mano",
+        2,
+      );
+      const secondQueries = queries1.slice(beforeSecond);
+      expect(secondQueries.filter((q) => q.includes("p.embedding"))).toHaveLength(0);
+      expect(secondQueries).toHaveLength(1); // single Top-K text fetch
+      expect(hits2[0].seq).toBe(2);
+      expect(hits2[0].text).toBe("db1: orthogonal");
+      expect(hits2[0].score).toBeCloseTo(1.0, 5);
+
+      // 3. LRU capacity = 4 per SqlDatabase: load hiori, meguru, kogane; touch mano; load mamimi -> evicts hiori.
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "hiori", 1);
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "meguru", 1);
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "kogane", 1);
+      // Touch mano so hiori becomes the LRU entry.
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "mano", 1);
+      // Insert 5th character (mamimi) -> evicts hiori.
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "mamimi", 1);
+
+      const countEmbedQueries = () => queries1.filter((q) => q.includes("p.embedding")).length;
+      const embedsBeforeCheck = countEmbedQueries();
+      // mano, meguru, kogane, mamimi must all be cache hits.
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "mano", 1);
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "meguru", 1);
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "kogane", 1);
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "mamimi", 1);
+      expect(countEmbedQueries()).toBe(embedsBeforeCheck);
+
+      // hiori was evicted so querying it reloads from SQLite once.
+      searchStoryPassagesByVector(db1, queryVec, modelKeys, "hiori", 1);
+      expect(countEmbedQueries()).toBe(embedsBeforeCheck + 1);
+
+      // 4. Separate SqlDatabase instance has an isolated cache (zero cross-DB pollution).
+      const db2Hits = searchStoryPassagesByVector(db2, queryVec, modelKeys, "mano", 1);
+      expect(queries2.filter((q) => q.includes("p.embedding"))).toHaveLength(1);
+      expect(db2Hits[0].text).toBe("db2: best match");
+    } finally {
+      db1.close();
+      db2.close();
     }
   });
 });

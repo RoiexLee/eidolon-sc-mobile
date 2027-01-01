@@ -262,14 +262,61 @@ function formatSegmentsAsRaw(segments: readonly Segment[], ja: string | null, zh
   return `<ja>${ja ?? ""}</ja><zh>${zh ?? ""}</zh>`;
 }
 
+export const MEMORY_CLEARINGS_PREF_KEY = "memory_clearings";
+
 export class LocalStore {
   private readonly db: SqlDatabase;
   private readonly queue = new SerialWriteQueue();
   private closed = false;
+  private memoryClearingsFloor = 0;
 
   constructor(db: SqlDatabase) {
     this.db = db;
     migrateUserDatabase(db);
+    this.memoryClearingsFloor = this.readRawMemoryClearingsInTx();
+  }
+
+  private readRawMemoryClearingsInTx(): number {
+    const row = this.db.get<{ value: string }>(
+      `SELECT value FROM local_preferences WHERE key = ?`,
+      [MEMORY_CLEARINGS_PREF_KEY],
+    );
+    if (!row) return 0;
+    const parsed = Number.parseInt(row.value, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  }
+
+  /** Returns the in-memory monotonic floor for `memory_clearings` on this store instance. */
+  getMemoryClearingsFloor(): number {
+    return this.memoryClearingsFloor;
+  }
+
+  /** Returns the effective monotonic `memory_clearings` version across SQLite and this instance. */
+  getMemoryClearingsVersion(): number {
+    this.assertOpen();
+    return Math.max(this.readRawMemoryClearingsInTx(), this.memoryClearingsFloor);
+  }
+
+  /**
+   * Increments `memory_clearings` in the active SQLite write transaction without regressing below
+   * `this.memoryClearingsFloor`, returning the new version so callers can sync the floor on commit.
+   */
+  bumpMemoryClearingsInTx(): number {
+    const prevDbVal = this.readRawMemoryClearingsInTx();
+    const nextClearings = Math.max(prevDbVal, this.memoryClearingsFloor) + 1;
+    this.db.run(
+      `INSERT INTO local_preferences (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [MEMORY_CLEARINGS_PREF_KEY, String(nextClearings)],
+    );
+    return nextClearings;
+  }
+
+  /** Advances the in-memory floor after a committed clearing transaction. */
+  syncMemoryClearingsFloor(version: number): void {
+    if (Number.isFinite(version) && version > this.memoryClearingsFloor) {
+      this.memoryClearingsFloor = Math.trunc(version);
+    }
   }
 
   get isClosed(): boolean {
@@ -501,8 +548,11 @@ export class LocalStore {
   /** Atomically wipes all local user business tables and restores default preferences. */
   async resetAllUserData(): Promise<void> {
     const nowIso = new Date().toISOString();
-    await this.enqueueWrite(() =>
-      this.db.transaction(() => {
+    await this.enqueueWrite(() => {
+      const nextClearings = this.db.transaction(() => {
+        const prevDbVal = this.readRawMemoryClearingsInTx();
+        const next = Math.max(prevDbVal, this.memoryClearingsFloor) + 1;
+
         this.db.run("DELETE FROM photos");
         this.db.run("DELETE FROM messages");
         this.db.run("DELETE FROM conversation_events");
@@ -550,8 +600,14 @@ export class LocalStore {
           "INSERT INTO local_preferences (key, value) VALUES ('first_seen_at', ?)",
           [nowIso],
         );
-      }),
-    );
+        this.db.run(
+          "INSERT INTO local_preferences (key, value) VALUES (?, ?)",
+          [MEMORY_CLEARINGS_PREF_KEY, String(next)],
+        );
+        return next;
+      });
+      this.memoryClearingsFloor = nextClearings;
+    });
   }
 
   async close(): Promise<void> {
@@ -745,6 +801,14 @@ export class LocalStore {
           return "is_current";
         }
 
+        this.db.run(
+          `UPDATE memories SET conversation_id = NULL WHERE conversation_id = ?`,
+          [conversationId],
+        );
+        this.db.run(`DELETE FROM photos WHERE conversation_id = ?`, [conversationId]);
+        this.db.run(`DELETE FROM local_call_log WHERE conversation_id = ?`, [conversationId]);
+        this.db.run(`DELETE FROM reach_outs WHERE conversation_id = ?`, [conversationId]);
+        this.db.run(`DELETE FROM affinity_hurts WHERE conversation_id = ?`, [conversationId]);
         this.db.run(`DELETE FROM conversations WHERE id = ?`, [conversationId]);
         return "deleted";
       }),

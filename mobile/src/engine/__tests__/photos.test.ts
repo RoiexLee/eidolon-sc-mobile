@@ -1,4 +1,4 @@
-import { strToU8, zipSync } from "fflate";
+import { strToU8, zipSync, zlibSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getBundledCharacter, getBundledPhotoTags } from "@mobile/engine/catalog";
@@ -52,28 +52,59 @@ import {
   listPhotosByMessageIds,
   runPhotoGenerationTask,
 } from "@mobile/engine/photos/photos";
+import { encodeRgbaToVp8lWebp, isValidWebpBytes } from "@mobile/engine/photos/webpCodec";
 import { createServiceStatusTracker } from "@mobile/engine/serviceStatus";
 
-function makePngBytes(): Uint8Array {
-  return new Uint8Array([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
-    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-  ]);
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.byteLength);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.byteLength, false);
+  for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  let crc = 0xffffffff;
+  for (let i = 4; i < 8 + data.byteLength; i += 1) {
+    crc ^= out[i];
+    for (let b = 0; b < 8; b += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  dv.setUint32(8 + data.byteLength, (crc ^ 0xffffffff) >>> 0, false);
+  return out;
 }
 
+/** Builds a valid minimal 1x1 RGBA PNG for realistic image generation & WebP transcoding tests. */
+function makePngBytes(): Uint8Array {
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrData = new Uint8Array([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+  const idatData = zlibSync(new Uint8Array([0, 220, 80, 120, 255]));
+  const parts = [
+    sig,
+    makePngChunk("IHDR", ihdrData),
+    makePngChunk("IDAT", idatData),
+    makePngChunk("IEND", new Uint8Array(0)),
+  ];
+  const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+/** Real 4x4 Baseline JPEG (4:4:4) for realistic JPEG -> WebP transcoding tests. */
 function makeJpegBytes(): Uint8Array {
-  return new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  return new Uint8Array(
+    Buffer.from(
+      "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAEAAQDAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD339l7/gnF+yj/AMKd03/igfX+NfRf9mvSyXE1f7Pjqd/g54zcff6h4b/afz7LzP/Z",
+      "base64",
+    ),
+  );
 }
 
 function makeWebpBytes(): Uint8Array {
-  return new Uint8Array([
-    0x52, 0x49, 0x46, 0x46, // RIFF
-    0x10, 0x00, 0x00, 0x00,
-    0x57, 0x45, 0x42, 0x50, // WEBP
-    0x56, 0x50, 0x38, 0x20,
-    0x04, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
-  ]);
+  return encodeRgbaToVp8lWebp(new Uint8Array([100, 150, 200, 255]), 1, 1);
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -304,8 +335,8 @@ describe("imageGeneration (NovelAI ZIP, OpenAI b64_json & url, checkOwnImageKey,
       statusTracker: tracker,
     });
 
-    expect(result.contentType).toBe("image/png");
-    expect(result.bytes).toEqual(png);
+    expect(result.contentType).toBe("image/webp");
+    expect(isValidWebpBytes(result.bytes)).toBe(true);
     expect(tracker.snapshot(["image"]).services).toEqual([{ service: "image", status: "ok" }]);
 
     // Corrupt non-ZIP response -> bad_image
@@ -380,17 +411,18 @@ describe("imageGeneration (NovelAI ZIP, OpenAI b64_json & url, checkOwnImageKey,
     const resUrl = await generateImageBytes(cunzaiConfig, buildCheckPrompt(), {
       fetchImpl: urlFetch as unknown as typeof fetch,
     });
-    expect(resUrl.contentType).toBe("image/jpeg");
-    expect(resUrl.bytes).toEqual(jpeg);
+    expect(resUrl.contentType).toBe("image/webp");
+    expect(isValidWebpBytes(resUrl.bytes)).toBe(true);
     expect(urlFetch).toHaveBeenCalledTimes(2);
 
-    // 3. gpt-image-1 omits negative_prompt and response_format
+    // 3. gpt-image-1 omits negative_prompt and response_format and requests native WebP output
     const gptBody = buildOpenAiImageRequestBody("gpt-image-1", buildCheckPrompt());
     expect(gptBody).toEqual({
       model: "gpt-image-1",
       prompt: buildCheckPrompt().positive,
       size: "832x1216",
       n: 1,
+      output_format: "webp",
     });
     const naiBody = buildNovelAiRequestBody("nai-diffusion-5-curated", buildCheckPrompt(), 42);
     expect((naiBody.parameters as Record<string, unknown>).seed).toBe(42);
@@ -583,8 +615,8 @@ describe("photos SQLite lifecycle (createPendingPhoto, attach, status/image, tas
     });
     const image = getPhotoImage(store, created.id);
     expect(image).not.toBeNull();
-    expect(image!.contentType).toBe("image/png");
-    expect(image!.bytes).toEqual(png);
+    expect(image!.contentType).toBe("image/webp");
+    expect(isValidWebpBytes(image!.bytes)).toBe(true);
     expect(tracker.snapshot(["image"]).services).toEqual([{ service: "image", status: "ok" }]);
   });
 

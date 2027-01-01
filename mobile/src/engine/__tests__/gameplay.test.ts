@@ -1,3 +1,4 @@
+import { strToU8, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HerAchievements } from "@/lib/achievements";
@@ -8,6 +9,7 @@ import type { CyclesView, Her } from "@/lib/cycles";
 import type { DrawResult, GiftInfo, GiftState, Given } from "@/lib/gifts";
 import type { Stats } from "@/lib/stats";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
+import { importLocalDataPackage } from "@mobile/engine/dataPackage/dataPackage";
 import { APP_SCHEMA_VERSION, migrateUserDatabase } from "@mobile/engine/db/migrations";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
@@ -968,5 +970,169 @@ describe("LocalRouter end-to-end gameplay, stats, holidays, read-aloud & key che
     });
     expect(badTts.status).toBe(422);
     expect(await badTts.json()).toMatchObject({ code: "own_key" });
+  });
+
+  it("aligns computeLocalStats with upstream: counts imported package gift events and excludes deleted conversations' gifts & calls", async () => {
+    const mano = getBundledCharacter("mano")!;
+    const hiori = getBundledCharacter("hiori")!;
+    const manoLikedGift = mano.liked_gifts[0];
+    const catalog = getGiftCatalogInfo();
+    const manoUnlikedGift = catalog.find((g) => !mano.liked_gifts.includes(g.id))!.id;
+
+    // 1. Import a historical conversation containing 2 gift events (1 liked, 1 unliked) + 1 call
+    //    Notice: dataPackage import writes `conversation_events` & `local_call_log`, NOT `gift_history`.
+    const pkgBytes = zipSync({
+      "manifest.json": [
+        strToU8(
+          JSON.stringify({
+            format: 5,
+            exported_at: "2026-12-20T06:00:00.000000+00:00",
+            categories: ["conversations"],
+            counts: { conversations: 1 },
+          }),
+        ),
+        { level: 0 },
+      ],
+      "data.json": [
+        strToU8(
+          JSON.stringify({
+            conversations: [
+              {
+                id: "imported_hiori_conv",
+                character_id: hiori.id,
+                character_name: hiori.name,
+                created_at: "2026-12-10T04:00:00.000000+00:00",
+                title: "导入的历史对话",
+                messages: [
+                  {
+                    role: "user",
+                    text: "早安灯织",
+                    ja: null,
+                    zh: null,
+                    segments: [],
+                    created_at: "2026-12-10T04:01:00.000000+00:00",
+                    affinity: null,
+                    hurt: null,
+                    out_of_line: null,
+                  },
+                ],
+                events: [
+                  {
+                    kind: "gift",
+                    created_at: "2026-12-10T04:05:00.000000+00:00",
+                    affinity: null,
+                    gift_id: hiori.liked_gifts[0],
+                    liked: true,
+                    first_day: null,
+                    days_ago: null,
+                  },
+                  {
+                    kind: "gift",
+                    created_at: "2026-12-10T04:06:00.000000+00:00",
+                    affinity: null,
+                    gift_id: manoUnlikedGift,
+                    liked: false,
+                    first_day: null,
+                    days_ago: null,
+                  },
+                ],
+                calls: [
+                  {
+                    connected_at: "2026-12-10T05:00:00.000000+00:00",
+                    duration_s: 210,
+                  },
+                ],
+                reach_outs: [],
+              },
+            ],
+          }),
+        ),
+        { level: 6 },
+      ],
+    });
+
+    await importLocalDataPackage(store, pkgBytes, ["conversations"], {
+      deviceTimeZone: "Asia/Shanghai",
+      now: fixedNow,
+    });
+
+    // Confirm gift_history is still empty yet imported gift events are counted in stats!
+    expect(store.getDatabase().all(`SELECT * FROM gift_history`)).toHaveLength(0);
+    const statsImported = computeLocalStats(store, "all", "Asia/Shanghai", fixedNow);
+    expect(statsImported.range.turns).toBe(1);
+    expect(statsImported.range.gifts).toEqual({
+      given: 2,
+      liked: 1,
+      most: { character_id: hiori.id, given: 2 },
+    });
+    expect(statsImported.range.calls).toEqual({ count: 1, seconds: 210 });
+    expect(statsImported.range.characters.find((c) => c.character_id === hiori.id)).toMatchObject({
+      turns: 1,
+      call_seconds: 210,
+    });
+
+    // 2. Seed two local conversations for mano: oldConv (with message, gift via giveGift, and call)
+    //    and curConv (with message and call), plus a legacy NULL-conversation call.
+    const oldConv = await store.createConversation(mano.id);
+    await store.appendUserMessage(oldConv.id, "旧对话消息", "2026-12-20T04:00:00.000Z");
+    store.getDatabase().run(
+      `INSERT INTO gift_inventory (gift_id, count) VALUES (?, 2)
+       ON CONFLICT(gift_id) DO UPDATE SET count = count + 2`,
+      [manoLikedGift],
+    );
+    await giveGift(store, mano.id, manoLikedGift, {
+      deviceTimeZone: "Asia/Shanghai",
+      now: new Date("2026-12-20T04:05:00.000Z"),
+    });
+    await store.recordCallSession(mano.id, 150, "2026-12-20T05:00:00.000Z", oldConv.id);
+
+    // Create a newer current conversation for mano so oldConv becomes deletable
+    const curConv = await store.createConversation(mano.id);
+    store.getDatabase().run(
+      `UPDATE conversations SET created_at = '2026-12-28T04:00:00.000Z', updated_at = '2026-12-28T04:00:00.000Z' WHERE id = ?`,
+      [curConv.id],
+    );
+    store.getDatabase().run(
+      `UPDATE conversations SET created_at = '2026-12-20T04:00:00.000Z', updated_at = '2026-12-20T04:05:00.000Z' WHERE id = ?`,
+      [oldConv.id],
+    );
+    await store.appendUserMessage(curConv.id, "当前对话消息", "2026-12-28T04:00:00.000Z");
+    await store.recordCallSession(mano.id, 90, "2026-12-28T05:00:00.000Z", curConv.id);
+    // Legacy call without conversation_id (v2/v3 compatibility)
+    await store.recordCallSession(mano.id, 40, "2026-12-22T05:00:00.000Z", null);
+    // Orphan call pointing to a nonexistent conversation id must be excluded by EXISTS guard
+    store.getDatabase().run(
+      `INSERT INTO local_call_log (character_id, conversation_id, seconds, created_at)
+       VALUES (?, 'ghost_deleted_conv_id', 999, '2026-12-21T05:00:00.000Z')`,
+      [mano.id],
+    );
+
+    const beforeDelete = computeLocalStats(store, "all", "Asia/Shanghai", fixedNow);
+    expect(beforeDelete.range.turns).toBe(3); // hiori(1) + oldConv(1) + curConv(1)
+    expect(beforeDelete.range.gifts).toEqual({
+      given: 3, // hiori(2) + oldConv(1)
+      liked: 2, // hiori(1) + oldConv(1)
+      most: { character_id: hiori.id, given: 2 },
+    });
+    // Excludes 999s orphan call; keeps hiori(210) + oldConv(150) + curConv(90) + legacyNull(40) = 490
+    expect(beforeDelete.range.calls).toEqual({ count: 4, seconds: 490 });
+
+    // Delete oldConv -> its message, gift event, and call disappear from stats even though gift_history still has the old row
+    expect(await store.deleteConversation(oldConv.id)).toBe("deleted");
+    expect(store.getDatabase().all(`SELECT * FROM gift_history`)).toHaveLength(1);
+
+    const afterDelete = computeLocalStats(store, "all", "Asia/Shanghai", fixedNow);
+    expect(afterDelete.range.turns).toBe(2); // hiori(1) + curConv(1)
+    expect(afterDelete.range.gifts).toEqual({
+      given: 2, // only hiori's 2 imported gifts remain; mano's deleted conv gift is gone!
+      liked: 1,
+      most: { character_id: hiori.id, given: 2 },
+    });
+    // hiori(210) + curConv(90) + legacyNull(40) = 340
+    expect(afterDelete.range.calls).toEqual({ count: 3, seconds: 340 });
+    expect(afterDelete.range.characters.find((c) => c.character_id === mano.id)).toMatchObject({
+      turns: 1,
+      call_seconds: 130,
+    });
   });
 });

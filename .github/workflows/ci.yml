@@ -82,9 +82,9 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
-  # 推送到 main 或 v* 标签（或在 main 上手动触发）、上面全部通过时：按 image 的缓存再构建一次（通常层都命中，缓存被清掉时整个重建），推到 GHCR
+  # 推送到 main 或 v* 标签（或在 main 上手动触发）、上面全部通过时：按 image 的缓存再构建一次（通常层都命中，缓存被清掉时整个重建），推到 GHCR（仅原仓库执行，Fork 仓库跳过推送）
   publish:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    if: github.repository == 'Sallyn0225/eidolon-sc' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     needs: [backend, frontend, shellcheck, image]
     runs-on: ubuntu-latest
     permissions:

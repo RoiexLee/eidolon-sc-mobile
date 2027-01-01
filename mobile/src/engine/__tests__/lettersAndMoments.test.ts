@@ -34,6 +34,7 @@ import {
   MomentCommentInvalidError,
   MomentNotFoundError,
   MomentsOffError,
+  pruneExpiredMoments,
   setMomentLiked,
   setMomentsEnabled,
 } from "@mobile/engine/moments/moments";
@@ -1120,5 +1121,130 @@ describe("Moments engine — switch, posting, places, images, likes, comments & 
       .getDatabase()
       .all<{ id: number }>(`SELECT id FROM moment_comments WHERE moment_id = ?`, [momentId]);
     expect(commentRows).toEqual([]);
+  });
+
+  it("physically prunes moments older than 30 days (including image_blob & comments) while preserving recent moments", async () => {
+    const db = store.getDatabase();
+    const now = new Date("2026-05-10T10:00:00.000Z");
+    const expiredIso = new Date(now.getTime() - 31 * 24 * 60 * 60 * 1000).toISOString();
+    const recentIso = new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000).toISOString();
+
+    const oldImg = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0xaa, 0xbb]);
+    const newImg = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x11, 0x22]);
+
+    const oldId = db.run(
+      `INSERT INTO moments (character_id, ja, zh, segments_json, image_blob, image_mime, place_id, liked, seen, created_at)
+       VALUES ('mano', '31日前の投稿', '31天前的动态', '{}', ?, 'image/webp', NULL, 0, 1, ?)`,
+      [oldImg, expiredIso],
+    ).lastInsertRowid;
+    db.run(
+      `INSERT INTO moment_comments (moment_id, role, text, ja, zh, created_at)
+       VALUES (?, 'user', '旧评论', NULL, NULL, ?)`,
+      [oldId, expiredIso],
+    );
+    db.run(
+      `INSERT INTO moment_comments (moment_id, role, text, ja, zh, created_at)
+       VALUES (?, 'character', NULL, '古い返信', '旧回复', ?)`,
+      [oldId, expiredIso],
+    );
+    // Also insert an orphan comment referencing a non-existent moment id.
+    db.run(
+      `INSERT INTO moment_comments (moment_id, role, text, ja, zh, created_at)
+       VALUES (999999, 'user', '孤儿评论', NULL, NULL, ?)`,
+      [expiredIso],
+    );
+
+    const recentId = db.run(
+      `INSERT INTO moments (character_id, ja, zh, segments_json, image_blob, image_mime, place_id, liked, seen, created_at)
+       VALUES ('hiori', '5日前の投稿', '5天前的动态', '{}', ?, 'image/webp', NULL, 1, 1, ?)`,
+      [newImg, recentIso],
+    ).lastInsertRowid;
+    db.run(
+      `INSERT INTO moment_comments (moment_id, role, text, ja, zh, created_at)
+       VALUES (?, 'user', '新评论', NULL, NULL, ?)`,
+      [recentId, recentIso],
+    );
+
+    const deletedCount = await pruneExpiredMoments(store, now);
+    expect(deletedCount).toBe(1);
+
+    // Physical SQLite rows verify 31-day-old moment (with image_blob), its comments, and orphan comment are gone.
+    const remainingMoments = db.all<{ id: number; ja: string; image_blob: Uint8Array | null }>(
+      `SELECT id, ja, image_blob FROM moments ORDER BY id ASC`,
+    );
+    expect(remainingMoments).toHaveLength(1);
+    expect(Number(remainingMoments[0].id)).toBe(recentId);
+    expect(remainingMoments[0].ja).toBe("5日前の投稿");
+    expect(remainingMoments[0].image_blob).not.toBeNull();
+
+    const remainingComments = db.all<{ moment_id: number; text: string | null }>(
+      `SELECT moment_id, text FROM moment_comments ORDER BY id ASC`,
+    );
+    expect(remainingComments).toHaveLength(1);
+    expect(Number(remainingComments[0].moment_id)).toBe(recentId);
+    expect(remainingComments[0].text).toBe("新评论");
+
+    // Second immediate prune finds nothing to delete.
+    expect(await pruneExpiredMoments(store, now)).toBe(0);
+  });
+
+  it("triggers throttled background physical prune during listMoments", async () => {
+    const db = store.getDatabase();
+    const now = new Date("2026-05-10T10:00:00.000Z");
+    const expiredIso = new Date(now.getTime() - 35 * 24 * 60 * 60 * 1000).toISOString();
+    const recentIso = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    const oldId = db.run(
+      `INSERT INTO moments (character_id, ja, zh, segments_json, image_blob, image_mime, place_id, liked, seen, created_at)
+       VALUES ('mano', '期限切れ', '过期动态', '{}', ?, 'image/webp', NULL, 0, 1, ?)`,
+      [new Uint8Array([1, 2, 3, 4]), expiredIso],
+    ).lastInsertRowid;
+    db.run(
+      `INSERT INTO moment_comments (moment_id, role, text, ja, zh, created_at)
+       VALUES (?, 'user', '过期评论', NULL, NULL, ?)`,
+      [oldId, expiredIso],
+    );
+    const recentId = db.run(
+      `INSERT INTO moments (character_id, ja, zh, segments_json, place_id, liked, seen, created_at)
+       VALUES ('mano', '新しい', '新动态', '{}', NULL, 0, 1, ?)`,
+      [recentIso],
+    ).lastInsertRowid;
+
+    const listed = await listMoments(store, { now, markSeen: false });
+    expect(listed.moments.map((m) => m.id)).toEqual([recentId]);
+
+    // Flush the store write queue so the background prune completes.
+    await store.enqueueWrite(() => {});
+
+    const momentIds = db
+      .all<{ id: number }>(`SELECT id FROM moments ORDER BY id ASC`)
+      .map((r) => Number(r.id));
+    expect(momentIds).toEqual([recentId]);
+    const oldComments = db.all<{ id: number }>(
+      `SELECT id FROM moment_comments WHERE moment_id = ?`,
+      [oldId],
+    );
+    expect(oldComments).toEqual([]);
+
+    // Insert another expired row within the 10-minute throttle window: listMoments should NOT prune immediately.
+    const secondOldId = db.run(
+      `INSERT INTO moments (character_id, ja, zh, segments_json, place_id, liked, seen, created_at)
+       VALUES ('mano', '期限切れ2', '过期动态2', '{}', NULL, 0, 1, ?)`,
+      [expiredIso],
+    ).lastInsertRowid;
+    const withinThrottle = new Date(now.getTime() + 2 * 60 * 1000);
+    await listMoments(store, { now: withinThrottle, markSeen: false });
+    await store.enqueueWrite(() => {});
+    expect(
+      db.get<{ id: number }>(`SELECT id FROM moments WHERE id = ?`, [secondOldId]),
+    ).not.toBeNull();
+
+    // After 10 minutes pass, listMoments triggers background prune again and removes it.
+    const afterThrottle = new Date(now.getTime() + 11 * 60 * 1000);
+    await listMoments(store, { now: afterThrottle, markSeen: false });
+    await store.enqueueWrite(() => {});
+    expect(
+      db.get<{ id: number }>(`SELECT id FROM moments WHERE id = ?`, [secondOldId]),
+    ).toBeNull();
   });
 });

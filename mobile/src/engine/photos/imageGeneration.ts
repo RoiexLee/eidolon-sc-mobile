@@ -13,6 +13,7 @@ import {
 import { normalizeLlmBaseUrl } from "@mobile/engine/llm/presets";
 import type { ServiceStatusTracker, StatusService } from "@mobile/engine/serviceStatus";
 import { buildCheckPrompt, type ImagePrompt } from "./photoPrompt";
+import { ensureWebpBytes } from "./webpCodec";
 
 export type { ImageFormat, LocalImage };
 
@@ -197,6 +198,7 @@ export function buildOpenAiImageRequestBody(
       prompt: prompt.positive,
       size,
       n: 1,
+      output_format: "webp",
     };
   }
   return {
@@ -541,6 +543,14 @@ export async function generateImageBytes(
     const contentType = detectImageMime(bytes);
     if (!contentType) {
       throw badImageError("不是有效的 PNG / JPEG / WebP 图片");
+    }
+
+    if (contentType !== "image/webp") {
+      const webpBytes = ensureWebpBytes(bytes);
+      if (webpBytes) {
+        recordImageStatus(opts, true);
+        return { bytes: webpBytes, contentType: "image/webp" };
+      }
     }
 
     recordImageStatus(opts, true);

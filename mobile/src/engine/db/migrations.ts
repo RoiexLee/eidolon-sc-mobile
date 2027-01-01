@@ -2,7 +2,7 @@
 
 import type { SqlDatabase } from "./types";
 
-export const APP_SCHEMA_VERSION = 4;
+export const APP_SCHEMA_VERSION = 5;
 export const CURRENT_SCHEMA_VERSION = APP_SCHEMA_VERSION;
 
 export class SchemaVersionTooNewError extends Error {
@@ -344,6 +344,59 @@ function migrateToV4(db: SqlDatabase): void {
   });
 }
 
+const SCHEMA_V5_REBUILD_LETTERS_SQL = `
+DROP TABLE IF EXISTS letters_v5;
+
+CREATE TABLE letters_v5 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  character_id TEXT NOT NULL,
+  occasions_json TEXT NOT NULL,
+  day TEXT NOT NULL,
+  written_at TEXT NOT NULL,
+  salutation TEXT NOT NULL,
+  paragraphs_json TEXT NOT NULL,
+  read_at TEXT,
+  popped_at TEXT
+);
+
+INSERT INTO letters_v5 (
+  id,
+  character_id,
+  occasions_json,
+  day,
+  written_at,
+  salutation,
+  paragraphs_json,
+  read_at,
+  popped_at
+)
+SELECT
+  id,
+  character_id,
+  occasions_json,
+  day,
+  written_at,
+  salutation,
+  paragraphs_json,
+  read_at,
+  popped_at
+FROM letters;
+
+DROP TABLE letters;
+
+ALTER TABLE letters_v5 RENAME TO letters;
+
+CREATE INDEX IF NOT EXISTS idx_letters_char_day ON letters (character_id, day);
+CREATE INDEX IF NOT EXISTS idx_letters_written ON letters (written_at DESC);
+`;
+
+function migrateToV5(db: SqlDatabase): void {
+  db.transaction(() => {
+    db.exec(SCHEMA_V5_REBUILD_LETTERS_SQL);
+    db.exec("PRAGMA user_version = 5;");
+  });
+}
+
 function ensureMessageAffinityColumn(db: SqlDatabase): void {
   const cols = db.all<{ name: string }>("PRAGMA table_info(messages)");
   if (!cols.some((c) => c.name === "affinity_json")) {
@@ -392,5 +445,10 @@ export function migrateUserDatabase(db: SqlDatabase): void {
   if (currentVersion < 4) {
     migrateToV4(db);
     currentVersion = 4;
+  }
+
+  if (currentVersion < 5) {
+    migrateToV5(db);
+    currentVersion = 5;
   }
 }

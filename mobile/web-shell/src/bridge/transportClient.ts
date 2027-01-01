@@ -25,8 +25,12 @@ interface ReactNativeWebViewHandle {
 }
 
 type NativeMessageListener = (msg: NativeToWebMessage) => void;
+type RuntimeModeListener = (snapshot: RuntimeModeSnapshot) => void;
+type UserIdListener = (userId: string) => void;
 
 const listeners = new Set<NativeMessageListener>();
+const runtimeModeListeners = new Set<RuntimeModeListener>();
+const userIdListeners = new Set<UserIdListener>();
 const assetCache = new Map<string, string | null>();
 const inflightAssets = new Map<string, Promise<string | null>>();
 const oggCache = new Map<string, string | null>();
@@ -49,6 +53,7 @@ function clearLocalAccountExtrasInStorage(): void {
 let reqSeq = 0;
 let bridgeInstalled = false;
 let currentUserId = "local";
+let cachedRuntimeMode: RuntimeModeSnapshot | null = null;
 
 function getRNWebView(): ReactNativeWebViewHandle | null {
   if (typeof window === "undefined") return null;
@@ -71,8 +76,54 @@ export function getCurrentUserId(): string {
 }
 
 export function setCurrentUserId(userId: string): void {
-  if (userId && userId.trim()) {
-    currentUserId = userId.trim();
+  const trimmed = userId?.trim();
+  if (!trimmed || trimmed === currentUserId) return;
+  currentUserId = trimmed;
+  for (const listener of Array.from(userIdListeners)) {
+    try {
+      listener(currentUserId);
+    } catch {
+      // Isolate subscriber errors.
+    }
+  }
+}
+
+export function onCurrentUserIdChange(listener: UserIdListener): () => void {
+  userIdListeners.add(listener);
+  return () => {
+    userIdListeners.delete(listener);
+  };
+}
+
+export function getCachedRuntimeMode(): RuntimeModeSnapshot | null {
+  return cachedRuntimeMode;
+}
+
+export function subscribeRuntimeMode(listener: RuntimeModeListener): () => void {
+  ensureBridgeInstalled();
+  runtimeModeListeners.add(listener);
+  return () => {
+    runtimeModeListeners.delete(listener);
+  };
+}
+
+function updateCachedRuntimeMode(next: RuntimeModeSnapshot): void {
+  const prev = cachedRuntimeMode;
+  cachedRuntimeMode = next;
+  const switchedContext =
+    prev !== null && (prev.mode !== next.mode || prev.serverUrl !== next.serverUrl);
+  if (next.mode === "local") {
+    setCurrentUserId("local");
+  } else if (switchedContext) {
+    // Wait for the new remote server's `/api/account` before syncing any remote ownKeys.
+    setCurrentUserId("local");
+  }
+  for (const listener of Array.from(runtimeModeListeners)) {
+    try {
+      listener(next);
+    } catch {
+      // Isolate subscriber errors.
+    }
   }
 }
 
@@ -89,7 +140,9 @@ function dispatchNativeMessage(raw: unknown): void {
     return;
   }
   const typed = msg as NativeToWebMessage;
-  if (typed.type === "api.response" && pendingAccountDeleteIds.delete(typed.id)) {
+  if (typed.type === "runtime.mode") {
+    updateCachedRuntimeMode({ mode: typed.mode, serverUrl: typed.serverUrl });
+  } else if (typed.type === "api.response" && pendingAccountDeleteIds.delete(typed.id)) {
     if (typed.status === 204) {
       clearLocalAccountExtrasInStorage();
     }
@@ -242,6 +295,64 @@ export function readBundledAsset(bundleUrl: string): Promise<string | null> {
 
   inflightAssets.set(bundleUrl, promise);
   return promise;
+}
+
+/** Starts native PKCE S256 system-browser OAuth against the active self-hosted server. */
+export function startNativeOAuth(
+  provider: "github" | "google",
+  invite?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isNativeWebView()) {
+    return Promise.resolve({ ok: false, error: "Not inside native WebView" });
+  }
+  const id = nextRequestId("oauth");
+  return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    const timer = setTimeout(() => {
+      off();
+      resolve({ ok: false, error: "登录超时，请重试" });
+    }, 300_000);
+    const off = onNativeMessageType("auth.result", (msg) => {
+      if (msg.id !== id) return;
+      clearTimeout(timer);
+      off();
+      resolve({ ok: msg.ok, ...(msg.error ? { error: msg.error } : {}) });
+    });
+    postToNative({
+      type: "auth.startOAuth",
+      id,
+      provider,
+      ...(invite ? { invite } : {}),
+    });
+  });
+}
+
+/** Signs in with a development username on the active self-hosted server via native Bearer auth. */
+export function devLoginNative(
+  username: string,
+  invite?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isNativeWebView()) {
+    return Promise.resolve({ ok: false, error: "Not inside native WebView" });
+  }
+  const id = nextRequestId("devlogin");
+  return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    const timer = setTimeout(() => {
+      off();
+      resolve({ ok: false, error: "登录超时，请重试" });
+    }, 30_000);
+    const off = onNativeMessageType("auth.result", (msg) => {
+      if (msg.id !== id) return;
+      clearTimeout(timer);
+      off();
+      resolve({ ok: msg.ok, ...(msg.error ? { error: msg.error } : {}) });
+    });
+    postToNative({
+      type: "auth.devLogin",
+      id,
+      username,
+      ...(invite ? { invite } : {}),
+    });
+  });
 }
 
 /** Opens an external URL in the native browser when running inside WebView. */

@@ -259,9 +259,27 @@ const HOLIDAY_YEAR_RE = /^[0-9]{1,4}$/;
 const MAX_HOLIDAY_CACHE = 16;
 const holidayYearCache = new Map<number, Holiday[]>();
 
+const ACCOUNT_DELETE_DRAIN_TIMEOUT_MS = 3_000;
+
 export type AssetUrlMapper = (bundleUrl: string | null) => string | null;
 
 const IDENTITY_ASSET_MAPPER: AssetUrlMapper = (bundleUrl) => bundleUrl;
+
+export type LocalNotificationChangeReason =
+  | "reach_outs_toggle"
+  | "moments_toggle"
+  | "cycles_toggle"
+  | "reach_out_seen"
+  | "letter_read"
+  | "letter_deleted"
+  | "account_delete";
+
+export interface LocalNotificationChangeEvent {
+  allowPrompt?: boolean;
+  reason?: LocalNotificationChangeReason;
+  characterId?: string;
+  kind?: "reach_out" | "letter";
+}
 
 export interface LocalRouterOptions {
   store: LocalStore;
@@ -276,13 +294,33 @@ export interface LocalRouterOptions {
   setAssetSourceUrl?: (url: string | null) => Promise<void> | void;
   /** Optional local offline packs store (Spine stands, bar/letter audio, story corpus). */
   localPackProvider?: LocalPackProvider;
-  /** Optional callback triggered when notification-related switches change or account is deleted. */
-  onNotificationPrefsChanged?: () => void;
+  /** Optional callback triggered when notification-related switches, read states, or account deletion occur. */
+  onNotificationPrefsChanged?: (opts?: LocalNotificationChangeEvent) => void;
+  /** Optional callback triggered whenever local OS notification schedules/tray should be resynced. */
+  onLocalNotificationsChanged?: (opts?: LocalNotificationChangeEvent) => void;
+  /** Optional hook invoked right before `POST /api/account/delete` wipes SQLite to abort container-managed background work. */
+  onBeforeAccountDelete?: () => Promise<void> | void;
   registerAbort?: (controller: AbortController) => () => void;
   fetchImpl?: typeof fetch;
   webSocketImpl?: typeof WebSocket;
   now?: () => Date;
   assetUrlMapper?: AssetUrlMapper;
+}
+
+async function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function encodeUtf8(str: string): ArrayBuffer {
@@ -1301,13 +1339,18 @@ export class LocalRouter {
   private readonly getAssetSourceUrl?: () => string | null;
   private readonly setAssetSourceUrl?: (url: string | null) => Promise<void> | void;
   private readonly localPackProvider?: LocalPackProvider;
-  private readonly onNotificationPrefsChanged?: () => void;
+  private readonly onNotificationPrefsChanged?: (opts?: LocalNotificationChangeEvent) => void;
+  private readonly onLocalNotificationsChanged?: (opts?: LocalNotificationChangeEvent) => void;
+  private readonly onBeforeAccountDelete?: () => Promise<void> | void;
   private readonly registerAbort?: (controller: AbortController) => () => void;
   private readonly fetchImpl?: typeof fetch;
   private readonly webSocketImpl?: typeof WebSocket;
   private readonly now: () => Date;
   private readonly assetUrlMapper: AssetUrlMapper;
   private readonly activeTurnConversations = new Set<string>();
+  private readonly activeAborts = new Set<AbortController>();
+  private readonly pendingBackgroundTasks = new Set<Promise<void>>();
+  private deletingAccount = false;
   private dataPackageBusy = false;
   private fallbackEnhancementKeys: LocalEnhancementKeys | null = null;
   private fallbackAssetSourceUrl: string | null = null;
@@ -1324,11 +1367,68 @@ export class LocalRouter {
     this.setAssetSourceUrl = opts.setAssetSourceUrl;
     this.localPackProvider = opts.localPackProvider;
     this.onNotificationPrefsChanged = opts.onNotificationPrefsChanged;
+    this.onLocalNotificationsChanged = opts.onLocalNotificationsChanged;
+    this.onBeforeAccountDelete = opts.onBeforeAccountDelete;
     this.registerAbort = opts.registerAbort;
     this.fetchImpl = opts.fetchImpl;
     this.webSocketImpl = opts.webSocketImpl;
     this.now = opts.now ?? (() => new Date());
     this.assetUrlMapper = opts.assetUrlMapper ?? IDENTITY_ASSET_MAPPER;
+  }
+
+  /** Waits for all in-flight router-initiated background tasks (reach-outs, letters, moments, re-embedding) to settle. */
+  async waitForPendingBackground(): Promise<void> {
+    if (this.pendingBackgroundTasks.size === 0) return;
+    await Promise.allSettled(Array.from(this.pendingBackgroundTasks));
+  }
+
+  private notifyLocalNotificationsChanged(event: LocalNotificationChangeEvent): void {
+    this.onNotificationPrefsChanged?.(event);
+    this.onLocalNotificationsChanged?.(event);
+  }
+
+  private trackAbortController(controller: AbortController): () => void {
+    this.activeAborts.add(controller);
+    const unregisterExternal = this.registerAbort?.(controller);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeAborts.delete(controller);
+      unregisterExternal?.();
+    };
+  }
+
+  private abortAllActive(): void {
+    const controllers = Array.from(this.activeAborts);
+    this.activeAborts.clear();
+    for (const controller of controllers) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors on already-settled controllers.
+      }
+    }
+  }
+
+  private trackBackgroundTask(work: (signal: AbortSignal) => Promise<unknown>): void {
+    if (this.deletingAccount || this.store.isClosed) return;
+    const controller = new AbortController();
+    const release = this.trackAbortController(controller);
+    const task = (async () => {
+      try {
+        if (controller.signal.aborted || this.store.isClosed) return;
+        await work(controller.signal);
+      } catch {
+        // Router background tasks are strictly best-effort.
+      } finally {
+        release();
+      }
+    })();
+    this.pendingBackgroundTasks.add(task);
+    void task.finally(() => {
+      this.pendingBackgroundTasks.delete(task);
+    });
   }
 
   private readEnhancementKeys(): LocalEnhancementKeys | null {
@@ -1427,7 +1527,10 @@ export class LocalRouter {
         return jsonResponse(422, { detail: "请指定搭话开关状态" });
       }
       await setReachOutsEnabled(this.store, body.on);
-      this.onNotificationPrefsChanged?.();
+      this.notifyLocalNotificationsChanged({
+        allowPrompt: body.on,
+        reason: "reach_outs_toggle",
+      });
       return noContentResponse();
     }
 
@@ -1437,6 +1540,10 @@ export class LocalRouter {
         return jsonResponse(422, { detail: "请指定周期开关状态" });
       }
       await setCyclesEnabled(this.store, body.on);
+      this.notifyLocalNotificationsChanged({
+        allowPrompt: body.on,
+        reason: "cycles_toggle",
+      });
       return noContentResponse();
     }
 
@@ -1446,7 +1553,10 @@ export class LocalRouter {
         return jsonResponse(422, { detail: "请指定朋友圈开关状态" });
       }
       await setMomentsEnabled(this.store, body.on);
-      this.onNotificationPrefsChanged?.();
+      this.notifyLocalNotificationsChanged({
+        allowPrompt: body.on,
+        reason: "moments_toggle",
+      });
       return noContentResponse();
     }
 
@@ -1455,8 +1565,27 @@ export class LocalRouter {
       if (!body || body.confirm !== true) {
         return jsonResponse(422, { detail: "需要确认才能删除全部数据" });
       }
-      await this.store.resetAllUserData();
-      this.onNotificationPrefsChanged?.();
+      this.deletingAccount = true;
+      try {
+        this.abortAllActive();
+        if (this.onBeforeAccountDelete) {
+          await this.onBeforeAccountDelete();
+        }
+        await waitWithTimeout(
+          Promise.allSettled([
+            this.engine.waitForPendingBackground(),
+            this.waitForPendingBackground(),
+          ]),
+          ACCOUNT_DELETE_DRAIN_TIMEOUT_MS,
+        );
+        await this.store.resetAllUserData();
+      } finally {
+        this.deletingAccount = false;
+      }
+      this.notifyLocalNotificationsChanged({
+        allowPrompt: false,
+        reason: "account_delete",
+      });
       return noContentResponse();
     }
 
@@ -1526,10 +1655,13 @@ export class LocalRouter {
           if (imported.memories > 0 && !this.store.isClosed) {
             const emb = this.readEnhancementKeys()?.embedding;
             if (hasUsableEmbeddingConfig(emb)) {
-              void reembedAllMemories(this.store, emb, {
-                fetchImpl: this.fetchImpl,
-                statusTracker: this.statusTracker,
-              }).catch(() => {});
+              this.trackBackgroundTask((signal) =>
+                reembedAllMemories(this.store, emb, {
+                  fetchImpl: this.fetchImpl,
+                  statusTracker: this.statusTracker,
+                  signal,
+                }),
+              );
             }
           }
           return jsonResponse(200, imported);
@@ -1946,7 +2078,8 @@ export class LocalRouter {
     const messagesMatch = /^\/api\/conversations\/([^/]+)\/messages$/.exec(pathname);
     if (messagesMatch && method === "GET") {
       const conversationId = safeDecode(messagesMatch[1]);
-      if (!this.store.getConversation(conversationId)) {
+      const conversation = this.store.getConversation(conversationId);
+      if (!conversation) {
         return jsonResponse(404, { detail: "对话不存在" });
       }
       const baseItems = this.store.listMessages(conversationId);
@@ -1976,7 +2109,16 @@ export class LocalRouter {
               return a.id - b.id;
             })
           : enrichedMessages;
-      await markConversationReachOutsSeen(this.store, conversationId);
+      const hadUnseenReachOut = hasUnseenReachOut(this.store, conversationId);
+      if (hadUnseenReachOut) {
+        await markConversationReachOutsSeen(this.store, conversationId);
+        this.notifyLocalNotificationsChanged({
+          allowPrompt: false,
+          reason: "reach_out_seen",
+          characterId: conversation.character_id,
+          kind: "reach_out",
+        });
+      }
       return jsonResponse(200, merged);
     }
 
@@ -2181,14 +2323,18 @@ export class LocalRouter {
       const currentSettings = this.getSettings();
       if (!this.store.isClosed && hasUsableLlmEndpoint(currentSettings?.chat)) {
         const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
-        void maybeTriggerLocalLetter({
-          store: this.store,
-          settings: currentSettings,
-          timezone: tz,
-          now: this.now(),
-          fetchImpl: this.fetchImpl,
-          statusTracker: this.statusTracker,
-        }).catch(() => {});
+        const triggeredAt = this.now();
+        this.trackBackgroundTask((signal) =>
+          maybeTriggerLocalLetter({
+            store: this.store,
+            settings: currentSettings,
+            timezone: tz,
+            now: triggeredAt,
+            fetchImpl: this.fetchImpl,
+            statusTracker: this.statusTracker,
+            signal,
+          }),
+        );
       }
       return jsonResponse(200, listLetters(this.store, this.assetUrlMapper));
     }
@@ -2206,10 +2352,20 @@ export class LocalRouter {
       if (!/^\d+$/.test(rawId)) {
         return jsonResponse(404, { detail: "信不存在" });
       }
-      const updated = await markLetterRead(this.store, Number(rawId), this.now());
+      const letterId = Number(rawId);
+      const letterRow = this.store
+        .getDatabase()
+        .get<{ character_id: string }>(`SELECT character_id FROM letters WHERE id = ?`, [letterId]);
+      const updated = await markLetterRead(this.store, letterId, this.now());
       if (!updated) {
         return jsonResponse(404, { detail: "信不存在" });
       }
+      this.notifyLocalNotificationsChanged({
+        allowPrompt: false,
+        reason: "letter_read",
+        characterId: letterRow?.character_id,
+        kind: "letter",
+      });
       return noContentResponse();
     }
 
@@ -2254,10 +2410,20 @@ export class LocalRouter {
       if (!/^\d+$/.test(rawId)) {
         return jsonResponse(404, { detail: "信不存在" });
       }
-      const deleted = await deleteLetter(this.store, Number(rawId));
+      const letterId = Number(rawId);
+      const letterRow = this.store
+        .getDatabase()
+        .get<{ character_id: string }>(`SELECT character_id FROM letters WHERE id = ?`, [letterId]);
+      const deleted = await deleteLetter(this.store, letterId);
       if (!deleted) {
         return jsonResponse(404, { detail: "信不存在" });
       }
+      this.notifyLocalNotificationsChanged({
+        allowPrompt: false,
+        reason: "letter_deleted",
+        characterId: letterRow?.character_id,
+        kind: "letter",
+      });
       return noContentResponse();
     }
 
@@ -2312,47 +2478,52 @@ export class LocalRouter {
       const tz = effectiveTimeZone(this.store.getProfile(), deviceTimeZone);
       if (!this.store.isClosed && hasUsableLlmEndpoint(currentSettings?.chat)) {
         const imageConfig = parseValidLocalImage(readSavedOwnKeys(this.getOwnKeys)?.image);
-        const generateImage = imageConfig
-          ? async (
-              character: Parameters<typeof buildMomentImagePrompt>[0]["character"],
-              caption: string,
-              context?: {
-                rawImageTag: string | null;
-                pictureTag: Parameters<typeof buildMomentImagePrompt>[0]["pictureTag"];
-                note: string | null;
-                place: Parameters<typeof buildMomentImagePrompt>[0]["place"];
-                at: Date;
-                weather: Parameters<typeof buildMomentImagePrompt>[0]["weather"];
-              },
-            ) => {
-              const prompt = buildMomentImagePrompt({
-                apiFormat: imageConfig.api_format,
-                model: imageConfig.model,
-                character,
-                caption,
-                pictureTag: context?.pictureTag ?? null,
-                note: context?.note ?? null,
-                place: context?.place ?? null,
-                at: context?.at ?? this.now(),
-                weather: context?.weather ?? null,
-              });
-              const generated = await generateImageBytes(imageConfig, prompt, {
-                ownKey: true,
-                fetchImpl: this.fetchImpl,
-                statusTracker: this.statusTracker,
-              });
-              return { bytes: generated.bytes, mime: generated.contentType };
-            }
-          : undefined;
-        void maybeTriggerLocalMoment({
-          store: this.store,
-          settings: currentSettings,
-          timezone: tz,
-          now: this.now(),
-          fetchImpl: this.fetchImpl,
-          statusTracker: this.statusTracker,
-          generateImage,
-        }).catch(() => {});
+        const triggeredAt = this.now();
+        this.trackBackgroundTask((signal) => {
+          const generateImage = imageConfig
+            ? async (
+                character: Parameters<typeof buildMomentImagePrompt>[0]["character"],
+                caption: string,
+                context?: {
+                  rawImageTag: string | null;
+                  pictureTag: Parameters<typeof buildMomentImagePrompt>[0]["pictureTag"];
+                  note: string | null;
+                  place: Parameters<typeof buildMomentImagePrompt>[0]["place"];
+                  at: Date;
+                  weather: Parameters<typeof buildMomentImagePrompt>[0]["weather"];
+                },
+              ) => {
+                const prompt = buildMomentImagePrompt({
+                  apiFormat: imageConfig.api_format,
+                  model: imageConfig.model,
+                  character,
+                  caption,
+                  pictureTag: context?.pictureTag ?? null,
+                  note: context?.note ?? null,
+                  place: context?.place ?? null,
+                  at: context?.at ?? this.now(),
+                  weather: context?.weather ?? null,
+                });
+                const generated = await generateImageBytes(imageConfig, prompt, {
+                  ownKey: true,
+                  fetchImpl: this.fetchImpl,
+                  statusTracker: this.statusTracker,
+                  signal,
+                });
+                return { bytes: generated.bytes, mime: generated.contentType };
+              }
+            : undefined;
+          return maybeTriggerLocalMoment({
+            store: this.store,
+            settings: currentSettings,
+            timezone: tz,
+            now: triggeredAt,
+            fetchImpl: this.fetchImpl,
+            statusTracker: this.statusTracker,
+            generateImage,
+            signal,
+          });
+        });
       }
       const rawCursor = query.get("cursor");
       const rawLimit = query.get("limit");
@@ -2596,13 +2767,13 @@ export class LocalRouter {
       }
     }
 
-    const unregister = this.registerAbort?.(controller);
+    const unregister = this.trackAbortController(controller);
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
       externalSignal?.removeEventListener("abort", onExternalAbort);
-      unregister?.();
+      unregister();
     };
 
     const abort = () => {
@@ -2639,7 +2810,12 @@ export class LocalRouter {
         })) {
           if (controller.signal.aborted) break;
           if (event.type === "done" && !store.isClosed) {
-            const { hungUp: _hungUp, hungUpReason: _hungUpReason, ...wireDone } = event;
+            const {
+              hungUp: _hungUp,
+              hungUpReason: _hungUpReason,
+              judgeConfigured,
+              ...wireDone
+            } = event;
             try {
               const turnNow = nowFn();
               if (wireDone.affinity !== null) {
@@ -2657,6 +2833,32 @@ export class LocalRouter {
                 yield {
                   ...wireDone,
                   rewarded,
+                };
+                continue;
+              }
+
+              if (judgeConfigured) {
+                // Judge was configured but failed for this turn: keep affinity strictly unchanged
+                // (never fall back to +0.1), while still advancing turn achievements and returning status.
+                const outcome = await store.enqueueWrite(() =>
+                  store.getDatabase().transaction(() => {
+                    const status = getAffinityStatus(store, characterId, turnNow);
+                    const rewarded = recordAchievementProgressInTx(store.getDatabase(), {
+                      characterId,
+                      now: turnNow,
+                      turns: 1,
+                      tier: status.tier,
+                    });
+                    return { status, rewarded };
+                  }),
+                );
+                yield {
+                  ...wireDone,
+                  affinity: {
+                    tier: outcome.status.tier,
+                    cooldown_until: outcome.status.cooldown_until,
+                  },
+                  rewarded: outcome.rewarded,
                 };
                 continue;
               }
@@ -2704,7 +2906,12 @@ export class LocalRouter {
             }
           }
           if (event.type === "done") {
-            const { hungUp: _hungUp, hungUpReason: _hungUpReason, ...wireDone } = event;
+            const {
+              hungUp: _hungUp,
+              hungUpReason: _hungUpReason,
+              judgeConfigured: _judgeConfigured,
+              ...wireDone
+            } = event;
             yield wireDone;
             continue;
           }
@@ -2730,15 +2937,19 @@ export class LocalRouter {
       isReachOutsEnabled(this.store) &&
       hasUsableLlmEndpoint(currentSettings?.chat)
     ) {
-      void maybeTriggerLocalReachOut({
-        store: this.store,
-        settings: currentSettings,
-        timezone: tz,
-        now: this.now(),
-        fetchImpl: this.fetchImpl,
-        recordServiceStatus: (service, ok, at) => this.statusTracker.record(service, ok, at),
-        isBusy: (convId) => this.activeTurnConversations.has(convId),
-      }).catch(() => {});
+      const triggeredAt = this.now();
+      this.trackBackgroundTask((signal) =>
+        maybeTriggerLocalReachOut({
+          store: this.store,
+          settings: currentSettings,
+          timezone: tz,
+          now: triggeredAt,
+          fetchImpl: this.fetchImpl,
+          recordServiceStatus: (service, ok, at) => this.statusTracker.record(service, ok, at),
+          isBusy: (convId) => this.activeTurnConversations.has(convId),
+          signal,
+        }),
+      );
     }
 
     const baseList = this.store.listLatestConversations();
@@ -3016,10 +3227,13 @@ export class LocalRouter {
       !this.store.isClosed &&
       prevModelKey !== embeddingModelKey(nextEmbedding)
     ) {
-      void reembedAllMemories(this.store, nextEmbedding, {
-        fetchImpl: this.fetchImpl,
-        statusTracker: this.statusTracker,
-      }).catch(() => {});
+      this.trackBackgroundTask((signal) =>
+        reembedAllMemories(this.store, nextEmbedding, {
+          fetchImpl: this.fetchImpl,
+          statusTracker: this.statusTracker,
+          signal,
+        }),
+      );
     }
 
     return noContentResponse();
@@ -3179,13 +3393,13 @@ export class LocalRouter {
         externalSignal.addEventListener("abort", onExternalAbort, { once: true });
       }
     }
-    const unregister = this.registerAbort?.(controller);
+    const unregister = this.trackAbortController(controller);
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
       externalSignal?.removeEventListener("abort", onExternalAbort);
-      unregister?.();
+      unregister();
     };
     const abort = () => {
       if (!controller.signal.aborted) {

@@ -4,6 +4,8 @@
 import { localOwnKeys, type LocalOwnKeys } from "@/lib/localOwnKeys";
 import {
   cancelAllScheduledLocalNotifications,
+  cancelLocalNotificationsForCharacter,
+  ensureLocalNotificationPermission,
   syncScheduledLocalNotifications,
 } from "@mobile/adapters/localNotifications.native";
 import {
@@ -22,7 +24,12 @@ import {
   pregenerateAndPlanLocalNotifications,
 } from "@mobile/engine/notifications/localScheduler";
 import { failStaleGeneratingPhotos } from "@mobile/engine/photos/photos";
-import { LocalRouter, type AssetUrlMapper } from "@mobile/engine/router/localRouter";
+import { isReachOutsEnabled } from "@mobile/engine/reachOuts/reachOuts";
+import {
+  LocalRouter,
+  type AssetUrlMapper,
+  type LocalNotificationChangeEvent,
+} from "@mobile/engine/router/localRouter";
 import type { LocalTransportResponse } from "@mobile/engine/router/sseSymbol";
 import {
   createServiceStatusTracker,
@@ -39,12 +46,15 @@ import {
   type AppMode,
 } from "@mobile/runtime/storage";
 
+const BACKGROUND_PREGENERATE_TIMEOUT_MS = 6_000;
+
 let store: LocalStore | null = null;
 let engine: LocalConversationEngine | null = null;
 let router: LocalRouter | null = null;
 let packStore: NativeLocalPackStore | null = null;
 let pendingDispose: Promise<void> | null = null;
 let assetUrlMapper: AssetUrlMapper | null = null;
+let notificationSyncSeq = 0;
 const activeAborts = new Set<AbortController>();
 const serviceStatusTracker = createServiceStatusTracker();
 
@@ -61,6 +71,52 @@ function registerAbort(controller: AbortController): () => void {
   return () => {
     activeAborts.delete(controller);
   };
+}
+
+function abortAllActiveControllers(): void {
+  const controllers = Array.from(activeAborts);
+  activeAborts.clear();
+  for (const controller of controllers) {
+    try {
+      controller.abort();
+    } catch {
+      // Ignore abort errors on already-settled controllers.
+    }
+  }
+}
+
+function handleRouterLocalNotificationsChanged(event?: LocalNotificationChangeEvent): void {
+  if (!store || store.isClosed) return;
+  const seq = ++notificationSyncSeq;
+
+  if (event?.reason === "account_delete") {
+    void cancelAllScheduledLocalNotifications().catch(() => {});
+    return;
+  }
+
+  const allowPrompt = event?.allowPrompt === true;
+  void (async () => {
+    if (
+      event?.characterId &&
+      (event.reason === "reach_out_seen" ||
+        event.reason === "letter_read" ||
+        event.reason === "letter_deleted")
+    ) {
+      await cancelLocalNotificationsForCharacter(event.characterId, event.kind).catch(() => {});
+    }
+    if (seq !== notificationSyncSeq || !store || store.isClosed) return;
+
+    const plans = planLocalNotificationTriggers(store);
+    if (plans.length === 0) {
+      if (allowPrompt) {
+        await ensureLocalNotificationPermission(true);
+      }
+      if (seq !== notificationSyncSeq) return;
+      await cancelAllScheduledLocalNotifications();
+      return;
+    }
+    await syncScheduledLocalNotifications(plans, { allowPrompt });
+  })().catch(() => {});
 }
 
 function readLocalOwnKeysSafe(): LocalOwnKeys | null {
@@ -100,10 +156,9 @@ function ensureRouter(): LocalRouter {
       getAssetSourceUrl: getLocalAssetSourceUrl,
       setAssetSourceUrl: setLocalAssetSourceUrl,
       localPackProvider: nextPackStore,
-      onNotificationPrefsChanged: () => {
-        if (!store) return;
-        const plans = planLocalNotificationTriggers(store);
-        void syncScheduledLocalNotifications(plans, { allowPrompt: false });
+      onNotificationPrefsChanged: handleRouterLocalNotificationsChanged,
+      onBeforeAccountDelete: () => {
+        abortAllActiveControllers();
       },
       registerAbort,
       assetUrlMapper: (bundleUrl) =>
@@ -192,17 +247,10 @@ export async function disposeLocalEngine(): Promise<void> {
   }
 
   const runDispose = async () => {
-    const controllers = Array.from(activeAborts);
-    activeAborts.clear();
-    for (const controller of controllers) {
-      try {
-        controller.abort();
-      } catch {
-        // Ignore abort errors on already-settled controllers.
-      }
-    }
+    abortAllActiveControllers();
 
     const currentEngine = engine;
+    const currentRouter = router;
     const currentStore = store;
     const currentPackStore = packStore;
     engine = null;
@@ -210,9 +258,10 @@ export async function disposeLocalEngine(): Promise<void> {
     router = null;
     packStore = null;
 
-    if (currentEngine) {
-      await currentEngine.waitForPendingBackground().catch(() => {});
-    }
+    await Promise.allSettled([
+      currentEngine ? currentEngine.waitForPendingBackground() : Promise.resolve(),
+      currentRouter ? currentRouter.waitForPendingBackground() : Promise.resolve(),
+    ]);
 
     if (currentPackStore) {
       try {
@@ -258,27 +307,105 @@ export function bumpRuntimeEpoch(): void {
 }
 
 /**
- * Pre-generates at most one due standalone reach-out/letter and syncs respectful local OS
- * trigger notifications (`@notifee/react-native`). Safe to call on app background transition.
+ * Reconciles scheduled and already-displayed local notifications when returning to the foreground:
+ * - Always revokes stale/already-read notifications first without invoking background LLM calls.
+ * - When `allowPrompt` is explicitly `true` and local reminders are enabled (reach-outs switch
+ *   on or pending unread letters), safely requests OS permission in the foreground at most once
+ *   per session.
  */
-export async function syncLocalNotificationsOnBackground(opts?: {
-  pregenerate?: boolean;
+export async function syncLocalNotificationsOnForeground(opts?: {
   allowPrompt?: boolean;
 }): Promise<void> {
   if (pendingDispose) return;
   try {
     ensureRouter();
-    if (!store) return;
-    const plans =
-      opts?.pregenerate === false
-        ? planLocalNotificationTriggers(store)
-        : await pregenerateAndPlanLocalNotifications({
-            store,
-            settings: getLocalLlmSettings(),
-          });
+    if (!store || store.isClosed) return;
+    const activeStore = store;
+    const plans = planLocalNotificationTriggers(activeStore);
+    const allowPrompt = opts?.allowPrompt === true;
+    const shouldPrompt = allowPrompt && (isReachOutsEnabled(activeStore) || plans.length > 0);
+
+    if (plans.length === 0) {
+      await cancelAllScheduledLocalNotifications();
+      if (shouldPrompt && !activeStore.isClosed && !pendingDispose) {
+        await ensureLocalNotificationPermission(true);
+      }
+      return;
+    }
+
     await syncScheduledLocalNotifications(plans, {
-      allowPrompt: opts?.allowPrompt ?? true,
+      allowPrompt: shouldPrompt,
     });
+  } catch {
+    // Best-effort foreground notification sync.
+  }
+}
+
+/**
+ * Pre-generates at most one due standalone reach-out/letter (bounded by a short timeout) and
+ * syncs respectful local OS trigger notifications (`@notifee/react-native`).
+ * Defaults `allowPrompt` to `false` so app backgrounding never triggers a swallowed OS dialog.
+ */
+export async function syncLocalNotificationsOnBackground(opts?: {
+  pregenerate?: boolean;
+  allowPrompt?: boolean;
+  pregenerateTimeoutMs?: number;
+}): Promise<void> {
+  if (pendingDispose) return;
+  try {
+    ensureRouter();
+    if (!store || store.isClosed) return;
+    const activeStore = store;
+    const allowPrompt = opts?.allowPrompt ?? false;
+
+    let plans;
+    if (opts?.pregenerate === false) {
+      plans = planLocalNotificationTriggers(activeStore);
+    } else {
+      const controller = new AbortController();
+      const unregister = registerAbort(controller);
+      const timeoutMs = Math.max(
+        500,
+        opts?.pregenerateTimeoutMs ?? BACKGROUND_PREGENERATE_TIMEOUT_MS,
+      );
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const pregenPromise = pregenerateAndPlanLocalNotifications({
+        store: activeStore,
+        settings: getLocalLlmSettings(),
+        signal: controller.signal,
+      }).catch(() => null);
+
+      try {
+        const raced = await Promise.race([
+          pregenPromise,
+          new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              controller.abort();
+              resolve("timeout");
+            }, timeoutMs);
+          }),
+        ]);
+        if (activeStore.isClosed || pendingDispose) return;
+        if (!timedOut && controller.signal.aborted) {
+          // Externally aborted (e.g. account deletion or mode switch); skip re-scheduling.
+          return;
+        }
+        plans =
+          raced === "timeout" || raced === null
+            ? planLocalNotificationTriggers(activeStore)
+            : raced;
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+        unregister();
+      }
+    }
+
+    if (activeStore.isClosed || pendingDispose) return;
+    await syncScheduledLocalNotifications(plans, { allowPrompt });
   } catch {
     // Best-effort background reminder sync.
   }

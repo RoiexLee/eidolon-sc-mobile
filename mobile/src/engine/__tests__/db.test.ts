@@ -116,8 +116,8 @@ describe("openNodeSqlite & migrations", () => {
   it("migrates fresh database to latest schema idempotently and rejects newer versions", () => {
     const db = openNodeSqlite(":memory:");
     try {
-      expect(CURRENT_SCHEMA_VERSION).toBe(4);
-      expect(APP_SCHEMA_VERSION).toBe(4);
+      expect(CURRENT_SCHEMA_VERSION).toBe(5);
+      expect(APP_SCHEMA_VERSION).toBe(5);
 
       migrateUserDatabase(db);
       const versionRow = db.get<{ user_version: number }>("PRAGMA user_version");
@@ -583,7 +583,9 @@ describe("openNodeSqlite & migrations", () => {
       );
 
       migrateUserDatabase(db);
-      expect(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(4);
+      expect(db.get<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(
+        APP_SCHEMA_VERSION,
+      );
 
       // Idempotent second run must not fail when conversation_id already exists
       migrateUserDatabase(db);
@@ -604,7 +606,7 @@ describe("openNodeSqlite & migrations", () => {
           ?.text,
       ).toBe("制作人爱喝乌龙茶");
 
-      // All v4 indexes exist
+      // All v4 & v5 indexes exist
       const indexes = db
         .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index'")
         .map((r) => r.name);
@@ -612,6 +614,7 @@ describe("openNodeSqlite & migrations", () => {
         "idx_local_call_log_conv",
         "idx_photos_conv",
         "idx_photos_msg",
+        "idx_letters_char_day",
         "idx_letters_written",
         "idx_bar_history_char",
         "idx_moments_created",
@@ -620,7 +623,7 @@ describe("openNodeSqlite & migrations", () => {
         expect(indexes).toContain(expectedIndex);
       }
 
-      // All v4 tables accept valid inserts and enforce constraints
+      // All v4/v5 tables accept valid inserts; v5 allows multiple letters per (character_id, day)
       db.run(
         `INSERT INTO photos (id, conversation_id, message_id, character_id, tag, prompt, status, reason, image_blob, created_at, updated_at)
          VALUES ('p1', 'conv-v3', 1, 'mano', 'shot: selfie', '1girl, solo', 'ready', NULL, ?, '2026-12-30T00:00:00Z', '2026-12-30T00:00:05Z')`,
@@ -630,12 +633,15 @@ describe("openNodeSqlite & migrations", () => {
         `INSERT INTO letters (character_id, occasions_json, day, written_at, salutation, paragraphs_json, read_at, popped_at)
          VALUES ('mano', '["close"]', '2026-12-30', '2026-12-30T01:00:00Z', '制作人：', '[]', NULL, NULL)`,
       );
-      expect(() =>
-        db.run(
-          `INSERT INTO letters (character_id, occasions_json, day, written_at, salutation, paragraphs_json)
-           VALUES ('mano', '["close"]', '2026-12-30', '2026-12-30T02:00:00Z', '重复', '[]')`,
-        ),
-      ).toThrow();
+      db.run(
+        `INSERT INTO letters (character_id, occasions_json, day, written_at, salutation, paragraphs_json)
+         VALUES ('mano', '["intimate"]', '2026-12-30', '2026-12-30T02:00:00Z', '第二封', '[]')`,
+      );
+      expect(
+        db.get<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM letters WHERE character_id = 'mano' AND day = '2026-12-30'",
+        )?.cnt,
+      ).toBe(2);
       db.run(
         `INSERT INTO bar_visits (id, character_id, state_json, served_count, rewarded, created_at, updated_at)
          VALUES ('bv1', 'mano', '{}', 1, 0, '2026-12-30T03:00:00Z', '2026-12-30T03:05:00Z')`,

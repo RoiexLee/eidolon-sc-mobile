@@ -47,6 +47,7 @@ export type Call = {
 };
 
 const END_TIMEOUT_MS = 2500;
+const SWITCH_MIC_TIMEOUT_MS = 8000;
 
 export async function startCall(
   conversationId: string,
@@ -62,7 +63,7 @@ export async function startCall(
   const startId = nextRequestId("call");
 
   let closed = false;
-  let startedMic: MicInUse = { id: "", fellBack: false };
+  let currentMic: MicInUse = { id: "", fellBack: false };
   let activeOff: (() => void) | null = null;
 
   const stopListening = () => {
@@ -143,7 +144,7 @@ export async function startCall(
     });
   });
 
-  startedMic = { id: started.mic.id, fellBack: false };
+  currentMic = { id: started.mic.id, fellBack: false };
 
   const endWith = (type: "call.hangUp" | "call.leave"): Promise<void> => {
     if (closed) return Promise.resolve();
@@ -165,6 +166,41 @@ export async function startCall(
     });
   };
 
+  const switchMic = (micId: string): Promise<MicInUse> => {
+    if (closed) {
+      return Promise.reject(new MicUnavailable("the call is over"));
+    }
+    const switchId = nextRequestId("callmic");
+    return new Promise<MicInUse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        off();
+        reject(new MicUnavailable("切换麦克风超时"));
+      }, SWITCH_MIC_TIMEOUT_MS);
+      const off = onNativeMessage((msg) => {
+        if (msg.type === "call.dropped") {
+          clearTimeout(timer);
+          off();
+          reject(new MicUnavailable("the call is over"));
+          return;
+        }
+        if (msg.type === "call.micSwitched" && msg.id === switchId) {
+          clearTimeout(timer);
+          off();
+          if (!msg.mic) {
+            reject(new MicUnavailable(msg.error || "麦克风不可用"));
+            return;
+          }
+          currentMic = {
+            id: msg.mic.id,
+            fellBack: Boolean(msg.mic.fellBack),
+          };
+          resolve(currentMic);
+        }
+      });
+      postToNative({ type: "call.switchMic", id: switchId, micId });
+    });
+  };
+
   return {
     maxSeconds: started.maxSeconds,
     exempt: started.exempt,
@@ -177,8 +213,10 @@ export async function startCall(
     setMicEnabled: (enabled) => {
       if (!closed) postToNative({ type: "call.setMicEnabled", enabled });
     },
-    mic: startedMic,
-    switchMic: async () => startedMic,
+    get mic(): MicInUse {
+      return currentMic;
+    },
+    switchMic,
     hangUp: () => endWith("call.hangUp"),
     leave: () => endWith("call.leave"),
   };

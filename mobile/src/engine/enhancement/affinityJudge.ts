@@ -610,12 +610,41 @@ function readRecentHurtsInTx(
   return { outOfLineBefore, hurtBefore };
 }
 
+/**
+ * Per-call in-memory hurt/out-of-line window mirroring upstream `backend/src/eidolon/engine.py:InCall`
+ * and `call_outcome.py:CallOutcome`. Isolates call turns completely from SQLite `affinity_hurts`.
+ */
+export interface CallHurtWindow {
+  outOfLine: number;
+  hurts: number[];
+}
+
+export function createCallHurtWindow(): CallHurtWindow {
+  return { outOfLine: 0, hurts: [] };
+}
+
+function readHurtWindowInTx(
+  db: SqlDatabase,
+  conversationId: string,
+  callHurtWindow?: CallHurtWindow,
+): { outOfLineBefore: number; hurtBefore: number[] } {
+  if (callHurtWindow) {
+    return {
+      outOfLineBefore: callHurtWindow.outOfLine,
+      hurtBefore: callHurtWindow.hurts.slice(-FED_UP_TURNS),
+    };
+  }
+  return readRecentHurtsInTx(db, conversationId);
+}
+
 export interface ApplyJudgedAffinityTurnParams {
   characterId: string;
   conversationId: string;
   judgement: AffinityJudgement;
   herDays?: HerDays | null;
   now?: Date;
+  /** When provided (call mode), uses this in-memory window instead of reading/writing SQLite `affinity_hurts`. */
+  callHurtWindow?: CallHurtWindow;
 }
 
 export interface ApplyJudgedAffinityTurnResult {
@@ -642,7 +671,11 @@ export function previewJudgedAffinityTurn(
     before.score + params.judgement.step + params.judgement.considerateStep,
   );
   const cooledDown = !before.cooling && nextRaw <= LOWEST_AFFINITY;
-  const { outOfLineBefore, hurtBefore } = readRecentHurtsInTx(db, params.conversationId);
+  const { outOfLineBefore, hurtBefore } = readHurtWindowInTx(
+    db,
+    params.conversationId,
+    params.callHurtWindow,
+  );
   const window = evaluateAffinityWindow({
     judgement: params.judgement,
     herDays: params.herDays,
@@ -656,8 +689,9 @@ export function previewJudgedAffinityTurn(
 /**
  * Transactionally applies a judged turn's affinity delta (enforcing separate Beijing-day
  * caps of 0.6 for regular turns and 0.6 for considerate bonuses, uncapped drops), updates
- * cooldown state, records the turn's hurt into `affinity_hurts`, and evaluates the 8-turn
- * warning and conversation-end thresholds.
+ * cooldown state, records the turn's hurt into `affinity_hurts` (for typed turns) or the
+ * in-memory `callHurtWindow` (for call turns), and evaluates the 8-turn warning and
+ * conversation-end thresholds.
  */
 export async function applyJudgedAffinityTurn(
   store: LocalStore,
@@ -667,7 +701,7 @@ export async function applyJudgedAffinityTurn(
   const nowIso = now.toISOString();
   const today = beijingDayOf(now);
 
-  return store.enqueueWrite(() =>
+  const result = await store.enqueueWrite(() =>
     store.getDatabase().transaction(() => {
       const db = store.getDatabase();
       const before = readAffinityInTx(db, params.characterId, now);
@@ -717,7 +751,11 @@ export async function applyJudgedAffinityTurn(
       );
       writeConsiderateTodayInTx(db, params.characterId, today, nextConsiderateToday);
 
-      const { outOfLineBefore, hurtBefore } = readRecentHurtsInTx(db, params.conversationId);
+      const { outOfLineBefore, hurtBefore } = readHurtWindowInTx(
+        db,
+        params.conversationId,
+        params.callHurtWindow,
+      );
       const window = evaluateAffinityWindow({
         judgement: params.judgement,
         herDays: params.herDays,
@@ -726,18 +764,20 @@ export async function applyJudgedAffinityTurn(
         hurtBefore,
       });
 
-      db.run(
-        `INSERT INTO affinity_hurts (
-           conversation_id, character_id, hurt, out_of_line, created_at
-         ) VALUES (?, ?, ?, ?, ?)`,
-        [
-          params.conversationId,
-          params.characterId,
-          params.judgement.hurt,
-          params.judgement.outOfLine ? 1 : 0,
-          nowIso,
-        ],
-      );
+      if (!params.callHurtWindow) {
+        db.run(
+          `INSERT INTO affinity_hurts (
+             conversation_id, character_id, hurt, out_of_line, created_at
+           ) VALUES (?, ?, ?, ?, ?)`,
+          [
+            params.conversationId,
+            params.characterId,
+            params.judgement.hurt,
+            params.judgement.outOfLine ? 1 : 0,
+            nowIso,
+          ],
+        );
+      }
 
       let change: AffinityChange | null = null;
       if (nextScore !== before.score || thawed || cooledDown) {
@@ -763,4 +803,17 @@ export async function applyJudgedAffinityTurn(
       };
     }),
   );
+
+  // Commit in-memory call hurt window only after the SQLite transaction succeeds.
+  if (params.callHurtWindow) {
+    if (params.judgement.outOfLine) {
+      params.callHurtWindow.outOfLine += 1;
+    }
+    params.callHurtWindow.hurts.push(params.judgement.hurt);
+    if (params.callHurtWindow.hurts.length > FED_UP_TURNS) {
+      params.callHurtWindow.hurts.splice(0, params.callHurtWindow.hurts.length - FED_UP_TURNS);
+    }
+  }
+
+  return result;
 }

@@ -83,7 +83,7 @@ function toApiImagePath(raw: string): string | null {
   return null;
 }
 
-/** Maps a `/bar/fonts/...` URL to `bundle://bar/fonts/...` in offline WebView mode. */
+/** Maps a `/bar/fonts/...` or `./bar/fonts/...` URL to `bundle://bar/fonts/...` in offline WebView mode. */
 function toBarFontBundleUrl(raw: string): string | null {
   if (!raw || !isOfflineNativeWebView()) return null;
   const trimmed = raw.trim();
@@ -92,6 +92,12 @@ function toBarFontBundleUrl(raw: string): string | null {
   const relative = (stripOfflineOrigin(trimmed).split("?")[0] ?? "").trim();
   if (relative.startsWith("/bar/fonts/")) {
     return `bundle://${relative.slice(1)}`;
+  }
+  if (relative.startsWith("./bar/fonts/")) {
+    return `bundle://${relative.slice(2)}`;
+  }
+  if (relative.startsWith("bar/fonts/")) {
+    return `bundle://${relative}`;
   }
   return null;
 }

@@ -25,11 +25,13 @@ import {
   bumpRuntimeEpoch,
   setLocalAssetUrlMapper,
   syncLocalNotificationsOnBackground,
+  syncLocalNotificationsOnForeground,
 } from "@mobile/runtime/engineContainer";
-import { getAppMode } from "@mobile/runtime/storage";
+import { getActiveServerOrigin, getAppMode } from "@mobile/runtime/storage";
 
 const OFFLINE_BASE_URL = "https://eidolon.local/";
 const OFFLINE_ORIGIN = "https://eidolon.local";
+const OAUTH_START_PATH_RE = /^\/api\/auth\/(github|google)\/start\/?$/;
 
 function escapeJsonForInlineJs(payload: string): string {
   return JSON.stringify(payload)
@@ -77,6 +79,7 @@ export default function WebViewShellScreen() {
 
   const hostRef = useRef<ReturnType<typeof createNativeBridgeHost> | null>(null);
   const pendingNotifyRouteRef = useRef<string | null>(null);
+  const fallbackOAuthIdsRef = useRef<Set<string>>(new Set());
 
   const navigateWebViewToRoute = useCallback((route: string) => {
     if (!route.startsWith("/")) return;
@@ -97,12 +100,19 @@ export default function WebViewShellScreen() {
 
   useEffect(() => {
     let lastState = AppState.currentState;
+    if (lastState === "active" && getAppMode() === "local") {
+      void syncLocalNotificationsOnForeground({ allowPrompt: true });
+    }
     const sub = AppState.addEventListener("change", (nextState) => {
       const leavingActive =
         lastState === "active" && (nextState === "background" || nextState === "inactive");
+      const enteringActive = lastState !== "active" && nextState === "active";
       lastState = nextState;
-      if (leavingActive && getAppMode() === "local") {
-        void syncLocalNotificationsOnBackground({ pregenerate: true, allowPrompt: true });
+      if (getAppMode() !== "local") return;
+      if (enteringActive) {
+        void syncLocalNotificationsOnForeground({ allowPrompt: true });
+      } else if (leavingActive) {
+        void syncLocalNotificationsOnBackground({ pregenerate: true });
       }
     });
     return () => sub.remove();
@@ -124,11 +134,25 @@ export default function WebViewShellScreen() {
   useEffect(() => {
     const host = createNativeBridgeHost({
       send: (msg) => {
+        if (msg.type === "auth.result" && fallbackOAuthIdsRef.current.delete(msg.id)) {
+          if (msg.ok) {
+            webViewRef.current?.injectJavaScript(
+              buildNativeMessageScript({ type: "native.navigate", path: "/conversations" }),
+            );
+          } else if (msg.error) {
+            const path = `/login?${new URLSearchParams({ error: msg.error }).toString()}`;
+            webViewRef.current?.injectJavaScript(
+              buildNativeMessageScript({ type: "native.navigate", path }),
+            );
+          }
+          return;
+        }
         webViewRef.current?.injectJavaScript(buildNativeMessageScript(msg));
       },
     });
     hostRef.current = host;
     return () => {
+      fallbackOAuthIdsRef.current.clear();
       host.dispose();
       if (hostRef.current === host) {
         hostRef.current = null;
@@ -194,21 +218,53 @@ export default function WebViewShellScreen() {
             });
             return false;
           }
-          // In offline WebView mode, intercept full-page navigations to `/` (e.g. `window.location.assign("/")`
-          // after account deletion or sign-out) and reload the embedded HTML shell instead of hitting an
-          // unreachable `https://eidolon.local/` URL that would blank the screen.
-          if (
-            !devUrl &&
-            hasLoadedOnceRef.current &&
-            request.isTopFrame !== false &&
-            (parsed.pathname === "/" || parsed.pathname === "")
-          ) {
-            hasLoadedOnceRef.current = false;
-            canGoBackRef.current = false;
-            hostRef.current?.reset();
-            bumpRuntimeEpoch();
-            setReloadNonce((n) => n + 1);
+          // Never allow navigation to virtual `https://eidolon.local/api/auth/{provider}/start`.
+          // Trigger native PKCE OAuth as a safety fallback if WebView click interception didn't catch it.
+          const oauthMatch = OAUTH_START_PATH_RE.exec(parsed.pathname);
+          if (oauthMatch) {
+            const rawLink = parsed.searchParams.get("link");
+            if (rawLink === "1" || rawLink === "true") {
+              const serverOrigin = getActiveServerOrigin();
+              if (serverOrigin) {
+                const safeLinkPage = parseSafeExternalUrl(`${serverOrigin}/settings/sign-in`);
+                if (safeLinkPage) {
+                  void Linking.openURL(safeLinkPage).catch(() => {});
+                }
+              }
+              return false;
+            }
+            const provider = oauthMatch[1] as "github" | "google";
+            const invite = parsed.searchParams.get("invite")?.trim() || undefined;
+            const id = `nav_oauth_${Date.now().toString(36)}`;
+            fallbackOAuthIdsRef.current.add(id);
+            hostRef.current?.handleMessage({
+              type: "auth.startOAuth",
+              id,
+              provider,
+              ...(invite ? { invite } : {}),
+            });
             return false;
+          }
+          // In offline WebView mode, intercept full-page top-frame navigations on the virtual
+          // `https://eidolon.local` origin (e.g. `window.location.assign("/")` after sign-out or
+          // `window.location.assign("/conversations")` after dev-login/consent) so the WebView never
+          // navigates to an unreachable virtual URL and blanks the screen.
+          if (!devUrl && hasLoadedOnceRef.current && request.isTopFrame !== false) {
+            if (parsed.pathname === "/" || parsed.pathname === "") {
+              hasLoadedOnceRef.current = false;
+              canGoBackRef.current = false;
+              hostRef.current?.reset();
+              bumpRuntimeEpoch();
+              setReloadNonce((n) => n + 1);
+              return false;
+            }
+            if (!parsed.pathname.startsWith("/api/")) {
+              const targetPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+              webViewRef.current?.injectJavaScript(
+                buildNativeMessageScript({ type: "native.navigate", path: targetPath }),
+              );
+              return false;
+            }
           }
         } catch {
           // Allow normal offline navigation on parse failure.

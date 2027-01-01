@@ -2,7 +2,7 @@
 //
 //   AudioRecorder (16 kHz hardware AEC/NS) -> Bailian / Soniox WS STT
 //     -> LocalConversationEngine.runTurn (direct LLM SSE)
-//     -> OrderedTtsPlayer (concurrent Fish Audio HTTP TTS + AudioBufferQueueSourceNode)
+//     -> OrderedTtsPlayer (Fish Audio live WS streaming TTS + HTTP fallback + AudioBufferQueueSourceNode)
 //
 // Shares the same SQLite database (`engineContainer`) with text chat, enforces global audio
 // focus arbitration (`audioCoordinator`), manages the Android microphone foreground service,
@@ -33,6 +33,7 @@ import {
 } from "@mobile/adapters/callPlatform";
 import type { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import type { LocalStore } from "@mobile/engine/db/store";
+import { createCallHurtWindow } from "@mobile/engine/enhancement/affinityJudge";
 import {
   askJudge,
   getJudgeThresholds,
@@ -67,8 +68,11 @@ import {
   type SaidSegment,
 } from "@mobile/engine/voice/callEmotion";
 import {
+  buildBailianContextTurnFromReply,
   connectLocalStt,
+  extractRecentBailianContextTurns,
   STT_SAMPLE_RATE,
+  type BailianSttModel,
   type ConnectLocalSttOptions,
   type LocalSttSession,
 } from "@mobile/engine/voice/sttClient";
@@ -194,10 +198,13 @@ export interface LocalCallDependencies {
   createTtsPlayer?: (opts: OrderedTtsPlayerOptions) => OrderedTtsPlayer;
   audioApi?: typeof import("react-native-audio-api");
   fetchImpl?: typeof fetch;
+  webSocketImpl?: typeof WebSocket;
   registerAbort?: (controller: AbortController) => () => void;
   now?: () => number;
   hangUpStartGraceMs?: number;
   hangUpMaxWaitMs?: number;
+  /** Optional Bailian STT model override (defaults to `qwen-audio-4-asr-streaming`). */
+  bailianSttModel?: BailianSttModel | null;
   /** Optional callback notified when call duration unlocks achievement rewards on hang-up. */
   onCallRewarded?: (rewarded: Rewarded) => void;
 }
@@ -487,6 +494,7 @@ export async function startLocalCall(
   let micEnabled = true;
   let textOnly = preferences.muted;
   let replyCounter = 0;
+  const callHurtWindow = createCallHurtWindow();
   let activeTurnAbort: AbortController | null = null;
   let sttSession: LocalSttSession | null = null;
   let recorder: RNAudioRecorder | null = null;
@@ -799,6 +807,7 @@ export async function startLocalCall(
         signal: controller.signal,
         timeZone,
         forCall: true,
+        callHurtWindow,
         callReasoningEffort,
         ttsModel: activeTtsModel,
         imageConfig: currentOwnKeys.image ?? null,
@@ -874,7 +883,12 @@ export async function startLocalCall(
         } else if (event.type === "photo") {
           handlers.onEvent({ ...event, reply: myReply });
         } else if (event.type === "done") {
-          const { hungUp: hungUpEvent, hungUpReason, ...publicDone } = event;
+          const {
+            hungUp: hungUpEvent,
+            hungUpReason,
+            judgeConfigured,
+            ...publicDone
+          } = event;
           let doneEvent: CallEvent = publicDone;
           if (!store.isClosed) {
             try {
@@ -893,6 +907,29 @@ export async function startLocalCall(
                 doneEvent = {
                   ...publicDone,
                   rewarded,
+                };
+              } else if (judgeConfigured) {
+                // Judge was configured but failed for this turn: preserve affinity strictly unchanged
+                // (never fall back to +0.1), while still advancing turn achievements and returning status.
+                const outcome = await store.enqueueWrite(() =>
+                  store.getDatabase().transaction(() => {
+                    const status = getAffinityStatus(store, character.id, turnNow);
+                    const rewarded = recordAchievementProgressInTx(store.getDatabase(), {
+                      characterId: character.id,
+                      now: turnNow,
+                      turns: 1,
+                      tier: status.tier,
+                    });
+                    return { status, rewarded };
+                  }),
+                );
+                doneEvent = {
+                  ...publicDone,
+                  affinity: {
+                    tier: outcome.status.tier,
+                    cooldown_until: outcome.status.cooldown_until,
+                  },
+                  rewarded: outcome.rewarded,
                 };
               } else {
                 const outcome = await store.enqueueWrite(() =>
@@ -937,6 +974,12 @@ export async function startLocalCall(
           }
           if (!hungUp && !cleaned) {
             handlers.onEvent(doneEvent);
+            if (sttKey!.provider === "bailian" && sttSession?.addContext) {
+              const contextTurn = buildBailianContextTurnFromReply(trimmed, publicDone.message);
+              if (contextTurn) {
+                sttSession.addContext(contextTurn);
+              }
+            }
           }
 
           const finalCooldownUntil =
@@ -950,6 +993,8 @@ export async function startLocalCall(
               cooldownUntil: finalCooldownUntil,
             };
           }
+        } else if (event.type === "looking-up") {
+          handlers.onEvent(event);
         } else if (event.type === "error") {
           if (event.code === "own_key") {
             failAndDrop("own_key", event.message);
@@ -996,12 +1041,18 @@ export async function startLocalCall(
     }
 
     // 5. Connect realtime STT (Bailian or Soniox) and report service health.
+    const initialBailianContext =
+      sttKey!.provider === "bailian"
+        ? extractRecentBailianContextTurns(store.listMessages(conversationId))
+        : [];
     try {
       sttSession = await connectSttFn({
         provider: sttKey!.provider,
         apiKey: sttKey!.api_key,
         region: sttKey!.region ?? null,
+        ...(deps?.bailianSttModel ? { model: deps.bailianSttModel } : {}),
         hotWords,
+        ...(initialBailianContext.length > 0 ? { context: initialBailianContext } : {}),
         signal,
         callbacks: {
           onInterim: (text) => {
@@ -1059,22 +1110,15 @@ export async function startLocalCall(
       throw createAbortError();
     }
 
-    // 6. Initialize OrderedTtsPlayer when Fish Audio key & voiceId are available,
-    //    wrapping `fetchImpl` so every Fish Audio synthesis outcome updates `statusTracker("tts")`.
+    // 6. Initialize OrderedTtsPlayer when Fish Audio key & voiceId are available.
+    //    Prefer live Fish Audio WebSocket streaming in native runtime (keeping `baseTtsFetch`
+    //    as HTTP fallback), while preserving HTTP mock doubles when tests inject `deps.fetchImpl`.
+    //    Report every WS / HTTP synthesis outcome once via `onSynthesisOutcome` -> `statusTracker("tts")`.
     if (hasTtsKey && voiceId) {
       const baseTtsFetch = await resolveCallTtsFetch(deps?.fetchImpl);
-      const trackedTtsFetch: typeof fetch = async (input, init) => {
-        try {
-          const res = await baseTtsFetch(input, init);
-          statusTracker?.record("tts", res.ok);
-          return res;
-        } catch (err) {
-          if (!isAbortError(err) && !init?.signal?.aborted) {
-            statusTracker?.record("tts", false);
-          }
-          throw err;
-        }
-      };
+      const useWsTransport =
+        Boolean(deps?.webSocketImpl) ||
+        (!deps?.fetchImpl && typeof globalThis.WebSocket === "function");
 
       ttsPlayer = createTtsPlayerFn({
         apiKey: ttsKey!.api_key,
@@ -1084,7 +1128,12 @@ export async function startLocalCall(
         readings,
         phoneTexture: preferences.phoneTexture,
         textOnly: preferences.muted,
-        fetchImpl: trackedTtsFetch,
+        transport: useWsTransport ? "ws" : "auto",
+        fetchImpl: baseTtsFetch,
+        webSocketImpl: deps?.webSocketImpl,
+        onSynthesisOutcome: (ok) => {
+          statusTracker?.record("tts", ok);
+        },
         onSegmentPlaying: (reply, segment) => {
           if (reply === activePlaybackReply && expectedVoicedSegments.has(segment)) {
             settledVoicedSegments.add(segment);

@@ -16,6 +16,7 @@ config.watchFolders = [repoRoot];
 config.resolver.nodeModulesPaths = [path.resolve(projectRoot, "node_modules")];
 
 const ADAPTER_OVERRIDES = {
+  "@/i18n": path.resolve(projectRoot, "src/i18n/override.ts"),
   "@/lib/apiTransport": path.resolve(projectRoot, "src/adapters/apiTransport.native.ts"),
   "@/lib/call": path.resolve(projectRoot, "src/adapters/call.native.ts"),
   "@/lib/readAloud": path.resolve(projectRoot, "src/adapters/readAloud.native.ts"),

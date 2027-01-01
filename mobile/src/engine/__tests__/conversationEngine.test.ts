@@ -9,7 +9,10 @@ import { RESPOND_TO_GIFTS } from "@mobile/engine/conversation/narrations";
 import { generateConversationTitle } from "@mobile/engine/conversation/titles";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
+import { createCallHurtWindow } from "@mobile/engine/enhancement/affinityJudge";
+import { tokenizeForFts } from "@mobile/engine/enhancement/memory";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
+import { RECALL_STORY_TOOL } from "@mobile/engine/stories/storyCorpus";
 import {
   getTrueHerCycleState,
   HER_CYCLE_SEED_PREF_KEY,
@@ -654,7 +657,7 @@ describe("LocalConversationEngine", () => {
         status: "ready",
         reason: null,
       });
-      expect(getPhotoImage(store, photoEv.id)?.contentType).toBe("image/png");
+      expect(getPhotoImage(store, photoEv.id)?.contentType).toBe("image/webp");
       expect(photoResults).toEqual([{ id: photoEv.id, status: "ready" }]);
     }
 
@@ -667,7 +670,7 @@ describe("LocalConversationEngine", () => {
     ]);
   });
 
-  it("A5: records hung_up without ending conversation in calls, but ends conversation in text turns", async () => {
+  it("A5 + P1-04a: isolates call hurt window from text affinity_hurts, hangs up calls without ending conversation, and keeps subsequent neutral text turns open", async () => {
     const conv = await store.createConversation(characterId);
     const enhancementKeys: LocalEnhancementKeys = {
       judge: {
@@ -678,16 +681,24 @@ describe("LocalConversationEngine", () => {
       },
     };
 
+    let judgeMode: "out_of_line" | "neutral" = "out_of_line";
     const fetchMock = vi.fn(async (url: string | URL | Request) => {
       const target = String(url);
       if (target.endsWith("/systemone")) {
         return new Response(
           JSON.stringify({
-            answers: {
-              affinity: { probabilities: { "0": 0.99, "1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0 } },
-              out_of_line: { noul: 0.99 },
-              manipulation: { noul: 0.01 },
-            },
+            answers:
+              judgeMode === "out_of_line"
+                ? {
+                    affinity: { probabilities: { "0": 0.99, "1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0 } },
+                    out_of_line: { noul: 0.99 },
+                    manipulation: { noul: 0.01 },
+                  }
+                : {
+                    affinity: { probabilities: { "0": 0.0, "1": 0.0, "2": 0.99, "3": 0.0, "4": 0.0 } },
+                    out_of_line: { noul: 0.01 },
+                    manipulation: { noul: 0.01 },
+                  },
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -703,12 +714,18 @@ describe("LocalConversationEngine", () => {
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
 
+    const callWindow = createCallHurtWindow();
+
     // 1st out_of_line in call (warning only, doesn't hang up yet)
-    await collectEvents(engine.runTurn(conv.id, "过分的话1", { forCall: true }));
+    await collectEvents(
+      engine.runTurn(conv.id, "过分的话1", { forCall: true, callHurtWindow: callWindow }),
+    );
     expect(store.getConversation(conv.id)?.ended).toBe(false);
 
-    // 2nd out_of_line in call -> triggers `hung_up` event while keeping conversation.ended === false
-    const callEvents = await collectEvents(engine.runTurn(conv.id, "过分的话2", { forCall: true }));
+    // 2nd out_of_line in same call -> triggers `hung_up` event while keeping conversation.ended === false
+    const callEvents = await collectEvents(
+      engine.runTurn(conv.id, "过分的话2", { forCall: true, callHurtWindow: callWindow }),
+    );
     const callDone = callEvents.find((e) => e.type === "done");
     expect(callDone?.type).toBe("done");
     if (callDone?.type === "done") {
@@ -718,15 +735,46 @@ describe("LocalConversationEngine", () => {
     }
     expect(store.getConversation(conv.id)?.ended).toBe(false);
 
-    // Text turn hitting out_of_line limit -> sets conversation.ended === true and emits `ended`
-    const textEvents = await collectEvents(
-      engine.runTurn(conv.id, "过分的话3", { enableTools: false }),
+    // Call turns must never pollute SQLite `affinity_hurts`.
+    const hurtRowsAfterCall = store
+      .getDatabase()
+      .get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM affinity_hurts WHERE conversation_id = ?`, [
+        conv.id,
+      ]);
+    expect(hurtRowsAfterCall?.cnt).toBe(0);
+
+    // Neutral text turn right after call hang-up must NOT end the conversation!
+    judgeMode = "neutral";
+    const neutralTextEvents = await collectEvents(
+      engine.runTurn(conv.id, "抱歉刚才失态了，聊聊今天的工作吧", { enableTools: false }),
     );
-    const textDone = textEvents.find((e) => e.type === "done");
-    expect(textDone?.type).toBe("done");
-    if (textDone?.type === "done") {
-      expect(textDone.ended?.kind).toBe("ended");
-      expect(textDone.hungUp).toBeUndefined();
+    const neutralTextDone = neutralTextEvents.find((e) => e.type === "done");
+    expect(neutralTextDone?.type).toBe("done");
+    if (neutralTextDone?.type === "done") {
+      expect(neutralTextDone.ended).toBeUndefined();
+      expect(neutralTextDone.hungUp).toBeUndefined();
+    }
+    expect(store.getConversation(conv.id)?.ended).toBe(false);
+
+    // Two out_of_line text turns (counted purely in SQLite typed window) end the conversation.
+    judgeMode = "out_of_line";
+    const textWarnEvents = await collectEvents(
+      engine.runTurn(conv.id, "文字过分的话1", { enableTools: false }),
+    );
+    const textWarnDone = textWarnEvents.find((e) => e.type === "done");
+    if (textWarnDone?.type === "done") {
+      expect(textWarnDone.ended).toBeUndefined();
+    }
+    expect(store.getConversation(conv.id)?.ended).toBe(false);
+
+    const textEndEvents = await collectEvents(
+      engine.runTurn(conv.id, "文字过分的话2", { enableTools: false }),
+    );
+    const textEndDone = textEndEvents.find((e) => e.type === "done");
+    expect(textEndDone?.type).toBe("done");
+    if (textEndDone?.type === "done") {
+      expect(textEndDone.ended?.kind).toBe("ended");
+      expect(textEndDone.hungUp).toBeUndefined();
     }
     expect(store.getConversation(conv.id)?.ended).toBe(true);
   });
@@ -990,5 +1038,252 @@ describe("LocalConversationEngine", () => {
     expect(chatBodies[1].tool_choice).toBeUndefined();
     expect(chatBodies[2].tool_choice).toBe("none");
     expect(events[events.length - 1]?.type).toBe("done");
+  });
+
+  it("P1-06a: enables recall_story & on-demand tools during voice calls (forCall: true) even without Judge", async () => {
+    const storyDb = openNodeSqlite(":memory:");
+    try {
+      storyDb.exec(`
+        CREATE TABLE episodes (
+          id TEXT PRIMARY KEY,
+          category TEXT NOT NULL,
+          source TEXT NOT NULL,
+          title TEXT NOT NULL,
+          imported_from TEXT NOT NULL DEFAULT 'csv',
+          imported_at TEXT NOT NULL
+        );
+        CREATE TABLE episode_cast (
+          episode_id TEXT NOT NULL,
+          character_id TEXT NOT NULL,
+          PRIMARY KEY (episode_id, character_id)
+        );
+        CREATE TABLE episode_lines (
+          episode_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          speaker TEXT NOT NULL,
+          ja TEXT NOT NULL,
+          zh TEXT NOT NULL,
+          PRIMARY KEY (episode_id, seq)
+        );
+        CREATE TABLE episode_passages (
+          episode_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          text TEXT NOT NULL,
+          model TEXT NOT NULL,
+          embedding BLOB NOT NULL,
+          PRIMARY KEY (episode_id, seq)
+        );
+        CREATE VIRTUAL TABLE episode_passages_fts USING fts5(
+          tokens,
+          tokenize='unicode61 remove_diacritics 0',
+          content=''
+        );
+      `);
+      storyDb.run(
+        `INSERT INTO episodes (id, category, source, title, imported_from, imported_at)
+         VALUES (?, ?, ?, ?, 'csv', '2026-01-01T00:00:00Z')`,
+        ["ep_wing_call_1", "WING", "W.I.N.G. 篇", "雨后天台的约定"],
+      );
+      storyDb.run(`INSERT INTO episode_cast (episode_id, character_id) VALUES (?, ?)`, [
+        "ep_wing_call_1",
+        characterId,
+      ]);
+      storyDb.run(
+        `INSERT INTO episode_lines (episode_id, seq, speaker, ja, zh) VALUES (?, ?, ?, ?, ?)`,
+        [
+          "ep_wing_call_1",
+          0,
+          "偶像",
+          "プロデューサーさん、屋上で一緒に見た虹、忘れません！",
+          "制作人，在天台一起看到的彩虹，我不会忘记的！",
+        ],
+      );
+      const passageText = "雨后天台的约定 屋上で一緒に見た虹 制作人 在天台一起看到的彩虹";
+      const passRes = storyDb.run(
+        `INSERT INTO episode_passages (episode_id, seq, text, model, embedding)
+         VALUES (?, 0, ?, '', X'')`,
+        ["ep_wing_call_1", passageText],
+      );
+      storyDb.run(
+        `INSERT INTO episode_passages_fts (rowid, tokens) VALUES (?, ?)`,
+        [passRes.lastInsertRowid, tokenizeForFts(passageText)],
+      );
+
+      const conv = await store.createConversation(characterId);
+      const chatBodies: Array<Record<string, unknown>> = [];
+      let weatherHits = 0;
+
+      const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const target = String(url);
+        if (target.includes("api.open-meteo.com")) {
+          weatherHits += 1;
+          return new Response("{}", { status: 500 });
+        }
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        chatBodies.push(body);
+        if (chatBodies.length === 1) {
+          return makeToolCallSseResponse([
+            {
+              id: "call_story_in_call",
+              name: RECALL_STORY_TOOL.name,
+              arguments: { query: "天台 彩虹" },
+            },
+          ]);
+        }
+        return makeOpenAiSseResponse([
+          "<ja>[happily] 屋上で見た虹のことだよね！</ja><zh>你是说在天台看到的彩虹对吧！</zh>",
+          "<ja>あの約束、今でも覚えてるよ。</ja><zh>那个约定，我现在还记得哦。</zh>",
+        ]);
+      });
+
+      const engine = new LocalConversationEngine({
+        store,
+        getSettings: () => settings,
+        getStoryDatabase: () => storyDb,
+        enableMemoryExtraction: false,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+
+      const completedSegments: Array<{ segment: number; voicedJa: string; segmentZh?: string }> = [];
+      const events = await collectEvents(
+        engine.runTurn(conv.id, "还记得那天我们在天台看彩虹的事吗？", {
+          forCall: true,
+          timeZone: "Asia/Shanghai",
+          onSegmentComplete: (segment, voicedJa, segmentZh) => {
+            completedSegments.push({ segment, voicedJa, segmentZh });
+          },
+        }),
+      );
+
+      // No eager Open-Meteo pre-fetch when tools are enabled in calls (ADR-0033).
+      expect(weatherHits).toBe(0);
+      expect(chatBodies).toHaveLength(2);
+      const firstToolNames = (
+        chatBodies[0].tools as Array<{ function?: { name?: string } }>
+      ).map((t) => t.function?.name);
+      expect(firstToolNames).toEqual(
+        expect.arrayContaining(["look_up_weather", "look_up_schedule", "recall_story"]),
+      );
+
+      expect(
+        events.some((e) => e.type === "looking-up" && e.what.join(",") === "story"),
+      ).toBe(true);
+
+      const secondMessages = chatBodies[1].messages as Array<{ role: string; content: string }>;
+      const toolMsg = secondMessages.find((m) => m.role === "tool");
+      expect(toolMsg?.content).toContain("雨后天台的约定");
+      expect(toolMsg?.content).toContain("在天台一起看到的彩虹");
+
+      expect(completedSegments).toEqual([
+        {
+          segment: 0,
+          voicedJa: "[happily]屋上で見た虹のことだよね！",
+          segmentZh: "你是说在天台看到的彩虹对吧！",
+        },
+        {
+          segment: 1,
+          voicedJa: "あの約束、今でも覚えてるよ。",
+          segmentZh: "那个约定，我现在还记得哦。",
+        },
+      ]);
+
+      const doneEv = events[events.length - 1];
+      expect(doneEv?.type).toBe("done");
+      if (doneEv?.type === "done") {
+        expect(doneEv.message.zh).toContain("在天台看到的彩虹");
+      }
+    } finally {
+      storyDb.close();
+    }
+  });
+
+  it("ADR-0033 push-vs-pull: injects only the currently under-way job in tool mode and leaves the full two-week schedule to look_up_schedule", async () => {
+    const conv = await store.createConversation(characterId);
+    // Wednesday 2026-05-06 10:00 Asia/Shanghai -> day=2 (Wed), slot=0 (morning 6-12) is under way.
+    const now = new Date("2026-05-06T02:00:00.000Z");
+    const local = localNowInZone("Asia/Shanghai", now);
+    const db = store.getDatabase();
+
+    // Seed two deterministic placements for this character: one under way now (Wed morning), one future (Sat afternoon).
+    const testJobs = [
+      {
+        id: `${local.week}-test-underway`,
+        character_id: characterId,
+        name: "声乐特训",
+        note: "练高音呼吸",
+        category: "practice",
+        length: 1,
+        slots: null,
+      },
+      {
+        id: `${local.week}-test-future`,
+        character_id: characterId,
+        name: "电台访谈",
+        note: "聊新单曲幕后",
+        category: "appearance",
+        length: 1,
+        slots: null,
+      },
+    ];
+    await store.enqueueWrite(() => {
+      db.run(
+        `INSERT OR REPLACE INTO schedule_weeks (week_id, published_at, jobs_json)
+         VALUES (?, ?, ?)`,
+        [local.week, "2026-05-03T16:00:00.000Z", JSON.stringify(testJobs)],
+      );
+      db.run(
+        `INSERT INTO schedule_placements (week_id, job_id, day, slot, created_at, rewarded)
+         VALUES (?, ?, 2, 0, ?, 0)`,
+        [local.week, `${local.week}-test-underway`, "2026-05-04T00:00:00.000Z"],
+      );
+      db.run(
+        `INSERT INTO schedule_placements (week_id, job_id, day, slot, created_at, rewarded)
+         VALUES (?, ?, 5, 1, ?, 0)`,
+        [local.week, `${local.week}-test-future`, "2026-05-04T00:00:00.000Z"],
+      );
+    });
+
+    const chatBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      chatBodies.push(body);
+      if (chatBodies.length === 1) {
+        return makeToolCallSseResponse([{ id: "call_sched", name: "look_up_schedule" }]);
+      }
+      return makeOpenAiSseResponse([
+        "<ja>土曜の午後にラジオがあるよ！</ja><zh>周六下午有电台访谈哦！</zh>",
+      ]);
+    });
+
+    const engine = new LocalConversationEngine({
+      store,
+      getSettings: () => settings,
+      enableMemoryExtraction: false,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => now,
+    });
+
+    const events = await collectEvents(
+      engine.runTurn(conv.id, "这周还有什么安排？", { forCall: true, timeZone: "Asia/Shanghai" }),
+    );
+    expect(events[events.length - 1]?.type).toBe("done");
+    expect(chatBodies).toHaveLength(2);
+
+    const firstSystemMsgs = (
+      chatBodies[0].messages as Array<{ role: string; content: string }>
+    ).filter((m) => m.role === "system");
+    const dynamicPrompt = firstSystemMsgs[firstSystemMsgs.length - 1]?.content ?? "";
+    // Under-way job IS pushed into `# 此刻` dynamic context.
+    expect(dynamicPrompt).toContain("现在（上午 6–12 点）你正在声乐特训：练高音呼吸");
+    // Future job and full two-week schedule header are NOT pre-injected.
+    expect(dynamicPrompt).not.toContain("电台访谈");
+    expect(dynamicPrompt).not.toContain("制作人给你排了这些工作");
+
+    // Calling `look_up_schedule` returns the full schedule including the future job.
+    const secondMsgs = chatBodies[1].messages as Array<{ role: string; content: string }>;
+    const toolMsg = secondMsgs.find((m) => m.role === "tool");
+    expect(toolMsg?.content).toContain("制作人给你排了这些工作");
+    expect(toolMsg?.content).toContain("电台访谈");
+    expect(toolMsg?.content).toContain("声乐特训");
   });
 });

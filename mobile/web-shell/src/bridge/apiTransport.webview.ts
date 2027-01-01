@@ -10,6 +10,9 @@ import { detectTimezone } from "@/lib/timezone";
 import { navigateTo } from "../shims/next-navigation";
 import { waitForPendingOwnKeysSync } from "./ownKeysSync";
 import {
+  devLoginNative,
+  getCachedRuntimeMode,
+  getRuntimeMode,
   isNativeWebView,
   nextRequestId,
   onNativeMessage,
@@ -245,6 +248,49 @@ async function nativeApi(path: string, init: RequestInit): Promise<Response> {
   const { body, bodyBase64 } = await serializeBody(init.body);
   if (signal?.aborted) {
     throw createAbortError();
+  }
+
+  // In native WebView remote mode, intercept `POST /api/auth/dev-login` and bridge through
+  // `auth.devLogin` (`?client=mobile`) so the native host stores the Bearer token securely and
+  // navigates via SPA instead of letting `window.location.assign("/conversations")` hit the virtual host.
+  if (method === "POST" && pathnameOf(path) === "/api/auth/dev-login") {
+    const modeSnapshot = getCachedRuntimeMode() ?? (await getRuntimeMode().catch(() => null));
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    if (modeSnapshot?.mode === "remote") {
+      let username = "";
+      let invite: string | undefined;
+      if (typeof body === "string" && body.trim()) {
+        try {
+          const parsed = JSON.parse(body) as { name?: unknown; invite?: unknown };
+          if (typeof parsed.name === "string") username = parsed.name.trim();
+          if (typeof parsed.invite === "string" && parsed.invite.trim()) {
+            invite = parsed.invite.trim();
+          }
+        } catch {
+          // Malformed JSON body; native devLogin will reject empty username cleanly.
+        }
+      }
+      const result = await devLoginNative(username, invite);
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      if (result.ok) {
+        navigateTo("/conversations", true);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ detail: result.error || "登录失败，请稍后再试" }),
+        {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    }
   }
 
   const id = nextRequestId("api");

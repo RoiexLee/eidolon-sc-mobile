@@ -4,7 +4,7 @@
 
 - **零服务器开箱即用**：内置全部 29 位角色人设、世界观、关系网、内置轻量化头像与背景，以及本地 SQLite 存储与对话引擎；在「设置 → 自带密钥」填入自己的 API Key 即可独立使用文字聊天、语音通话、生图、跨角色共享记忆、好感度与礼物、日程、周期、VA-283 酒吧、搭话、来信与朋友圈。
 - **随时切换自托管服务器**：在「设置 → 登录与数据」中可随时切换为连接自托管 Eidolon-SC 服务端。
-- **原版优先、零侵入上游**：所有移动端代码与配置严格收口于 `mobile/` 目录，`frontend/` 与 `backend/` 保持与上游完全一致，便于长期无冲突同步上游更新。
+- **原版优先、最小兼容扩展**：移动端代码与配置收口于 `mobile/` 目录；仅在早期基础层对 `backend/`（移动端 Bearer/PKCE 鉴权与私密媒体请求头）和 `frontend/`（`Authorization` 透传与 `apiTransport` 接口抽离）做了最小兼容层扩展，后续日常功能均只在 `mobile/` 开发，便于低冲突同步上游更新。
 
 ---
 
@@ -63,6 +63,23 @@ npx expo start --dev-client
 - Android 正式版 `arm64-v8a` APK
 - iOS 未签名 IPA（兼容 SideStore 个人免费 Apple ID 证书，零 APNs 权限依赖）与 SideStore Source JSON
 
+#### 启用 Android 正式签名（强烈推荐用于正式发布与覆盖升级）
+
+仓库中不保存任何签名私钥。生成本地 Upload Keystore（切勿提交到 Git）：
+
+```sh
+keytool -genkeypair -v -keystore release.keystore -alias eidolon -keyalg RSA -keysize 2048 -validity 10000
+base64 -w 0 release.keystore
+```
+
+随后在仓库 **Settings → Secrets and variables → Actions** 配置以下 4 个 Secrets：
+- `ANDROID_KEYSTORE_BASE64`：`release.keystore` 的 Base64 编码内容
+- `ANDROID_KEYSTORE_PASSWORD`：Keystore 密码
+- `ANDROID_KEY_ALIAS`：密钥别名（如 `eidolon`）
+- `ANDROID_KEY_PASSWORD`：私钥密码
+
+4 个 Secrets 配置齐全后，**Mobile Release** 会自动签出正式发布版 APK；若尚未配置，工作流会发出警告并回退为调试签名以方便测试出包（手动触发时可勾选 `require_release_signing` 强制要求正式签名）。
+
 ---
 
 ## 本地离线素材包与原作剧情库
@@ -98,7 +115,7 @@ node scripts/pack-local-assets.mjs `
 
 ## 同步上游更新
 
-因为 `frontend/` 与 `backend/` 保持零改动，跟进原版 `Sallyn0225/eidolon-sc` 更新只需：
+因为移动端日常功能均收口于 `mobile/`（仅早期基础层在 `backend/` 与 `frontend/` 保留极少量兼容扩展），跟进原版 `Sallyn0225/eidolon-sc` 更新只需：
 
 ```sh
 git fetch upstream

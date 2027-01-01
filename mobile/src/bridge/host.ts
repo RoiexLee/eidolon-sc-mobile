@@ -6,7 +6,7 @@
 // - Encrypted MMKV/SecureStore own-keys vault & runtime mode switching (`storage.ts`)
 // - Offline bundled assets (`assetResolver.ts`), external URL opening, and image sharing
 
-import { File, Paths } from "expo-file-system";
+import { Directory, File, Paths } from "expo-file-system";
 import { Linking, Platform, Share } from "react-native";
 
 import { ApiError } from "@/lib/api";
@@ -17,6 +17,10 @@ import {
   readServerSentEvents as defaultReadServerSentEvents,
 } from "@mobile/adapters/apiTransport.native";
 import { startCall as defaultStartCall, type Call, type CallHandlers } from "@mobile/adapters/call.native";
+import {
+  devLoginMobile as defaultDevLoginMobile,
+  startMobileOAuth as defaultStartMobileOAuth,
+} from "@mobile/adapters/mobileApi";
 import {
   createNativeReadAloudController as defaultCreateReadAloudController,
   readAloudKey,
@@ -35,12 +39,14 @@ import {
   clearLocalEnhancementKeys as defaultClearLocalEnhancementKeys,
   getActiveServerOrigin as defaultGetActiveServerOrigin,
   getAppMode as defaultGetAppMode,
+  setActiveBearerToken as defaultSetActiveBearerToken,
   setActiveServerOrigin as defaultSetActiveServerOrigin,
   setLocalAssetSourceUrl as defaultSetLocalAssetSourceUrl,
   setLocalEnhancementKeys as defaultSetLocalEnhancementKeys,
   syncWebOwnKeysToNativeStorage as defaultSyncWebOwnKeysToNativeStorage,
   type AppMode,
   type SyncableWebOwnKeys,
+  type SyncWebOwnKeysOptions,
 } from "@mobile/runtime/storage";
 
 import { resolveAssetDataUri as defaultResolveAssetDataUri } from "./assetResolver";
@@ -186,18 +192,64 @@ function pathnameOf(path: string): string {
   }
 }
 
-async function defaultSaveDownloadFile(filename: string, bytes: Uint8Array): Promise<void> {
+export interface PickedDirectoryLike {
+  createFile(
+    name: string,
+    mimeType: string | null,
+  ): {
+    write(content: Uint8Array): Promise<void>;
+  };
+}
+
+export type PickDirectoryFn = () => Promise<PickedDirectoryLike | null | undefined>;
+
+function isPickerCancelledError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code =
+    "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code.toLowerCase()
+      : "";
+  const message =
+    "message" in err && typeof (err as { message?: unknown }).message === "string"
+      ? (err as { message: string }).message.toLowerCase()
+      : "";
+  return code.includes("cancel") || message.includes("cancel");
+}
+
+async function saveFileViaAndroidSaf(
+  safeName: string,
+  mimeType: string,
+  bytes: Uint8Array,
+  pickDirectory: PickDirectoryFn,
+): Promise<void> {
+  let dir: PickedDirectoryLike | null | undefined;
+  try {
+    dir = await pickDirectory();
+  } catch (err) {
+    if (isPickerCancelledError(err)) return;
+    throw err;
+  }
+  if (!dir) return;
+  const target = dir.createFile(safeName, mimeType);
+  await target.write(bytes);
+}
+
+async function defaultSaveDownloadFile(
+  filename: string,
+  bytes: Uint8Array,
+  pickDirectory: PickDirectoryFn = () => Directory.pickDirectoryAsync(),
+): Promise<void> {
   const safeName = sanitizeDownloadFilename(filename, `eidolon-data-package-${Date.now()}.zip`);
-  const file = new File(Paths.cache, safeName);
-  file.create({ intermediates: true, overwrite: true });
-  await file.write(bytes);
 
   if (Platform.OS === "ios") {
+    const file = new File(Paths.cache, safeName);
+    file.create({ intermediates: true, overwrite: true });
+    await file.write(bytes);
     await Share.share({ url: file.uri, title: safeName });
     return;
   }
 
-  await Share.share({ title: safeName, message: file.uri, url: file.uri });
+  await saveFileViaAndroidSaf(safeName, "application/zip", bytes, pickDirectory);
 }
 
 /** Validates that a URL uses an explicit `http:` or `https:` scheme before opening externally. */
@@ -221,30 +273,46 @@ async function defaultOpenUrl(url: string): Promise<void> {
   await Linking.openURL(url);
 }
 
-async function defaultShareImage(filename: string, base64: string): Promise<void> {
+function imageMimeTypeForFilename(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return "image/png";
+}
+
+async function defaultShareImage(
+  filename: string,
+  base64: string,
+  pickDirectory: PickDirectoryFn = () => Directory.pickDirectoryAsync(),
+): Promise<void> {
   const bytes = base64ToBytes(base64);
   if (bytes.byteLength === 0) return;
 
   const safeName = sanitizeImageFilename(filename);
-  const file = new File(Paths.cache, safeName);
-  file.create({ intermediates: true, overwrite: true });
-  await file.write(bytes);
+  const mimeType = imageMimeTypeForFilename(safeName);
 
   if (Platform.OS === "ios") {
+    const file = new File(Paths.cache, safeName);
+    file.create({ intermediates: true, overwrite: true });
+    await file.write(bytes);
     await Share.share({ url: file.uri, title: safeName });
     return;
   }
 
+  const file = new File(Paths.cache, safeName);
+  file.create({ intermediates: true, overwrite: true });
+  await file.write(bytes);
+
   try {
-    if (await file.canPreview({ mimeType: "image/png" })) {
-      await file.preview({ mimeType: "image/png", title: safeName });
+    if (await file.canPreview({ mimeType })) {
+      await file.preview({ mimeType, title: safeName });
       return;
     }
   } catch {
-    // Fall back to system share sheet when direct preview intent is unavailable.
+    // Fall back to Android SAF directory picker when direct preview intent is unavailable.
   }
 
-  await Share.share({ title: safeName, message: file.uri });
+  await saveFileViaAndroidSaf(safeName, mimeType, bytes, pickDirectory);
 }
 
 export interface NativeBridgeHostDeps {
@@ -252,6 +320,9 @@ export interface NativeBridgeHostDeps {
   getAppMode?: () => AppMode;
   getActiveServerOrigin?: () => string | null;
   setActiveServerOrigin?: (origin: string) => Promise<void>;
+  setActiveBearerToken?: (token: string | null) => Promise<void>;
+  startMobileOAuth?: typeof defaultStartMobileOAuth;
+  devLoginMobile?: typeof defaultDevLoginMobile;
   switchAppModeWithReset?: (mode: AppMode) => Promise<void>;
   validateServerOrigin?: typeof defaultValidateServerOrigin;
   handleLocalApiRequest?: (path: string, init?: RequestInit) => Promise<LocalTransportResponse>;
@@ -265,12 +336,16 @@ export interface NativeBridgeHostDeps {
     signal?: AbortSignal,
   ) => Promise<Call>;
   createReadAloudController?: (userId: string) => NativeReadAloudController;
-  syncWebOwnKeysToNativeStorage?: (ownKeys: SyncableWebOwnKeys) => Promise<void>;
+  syncWebOwnKeysToNativeStorage?: (
+    ownKeys: SyncableWebOwnKeys,
+    opts?: SyncWebOwnKeysOptions,
+  ) => Promise<void>;
   setLocalEnhancementKeys?: (keys: LocalEnhancementKeys) => void | Promise<void>;
   clearLocalEnhancementKeys?: () => void | Promise<void>;
   setLocalAssetSourceUrl?: (url: string | null) => void | Promise<void>;
   resolveAssetDataUri?: (bundleUrl: string) => Promise<string | null>;
   openUrl?: (url: string) => Promise<void>;
+  pickDirectory?: PickDirectoryFn;
   shareImage?: (filename: string, base64: string) => Promise<void>;
   saveDownloadFile?: (filename: string, bytes: Uint8Array) => Promise<void>;
   transcodeOggToDataUri?: (url: string) => Promise<string | null>;
@@ -293,6 +368,9 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
   const getAppMode = deps.getAppMode ?? defaultGetAppMode;
   const getActiveServerOrigin = deps.getActiveServerOrigin ?? defaultGetActiveServerOrigin;
   const setActiveServerOrigin = deps.setActiveServerOrigin ?? defaultSetActiveServerOrigin;
+  const setActiveBearerToken = deps.setActiveBearerToken ?? defaultSetActiveBearerToken;
+  const startMobileOAuth = deps.startMobileOAuth ?? defaultStartMobileOAuth;
+  const devLoginMobile = deps.devLoginMobile ?? defaultDevLoginMobile;
   const switchAppModeWithReset = deps.switchAppModeWithReset ?? defaultSwitchAppModeWithReset;
   const validateServerOrigin = deps.validateServerOrigin ?? defaultValidateServerOrigin;
   const handleLocalApiRequest = deps.handleLocalApiRequest ?? defaultHandleLocalApiRequest;
@@ -311,8 +389,15 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
     deps.setLocalAssetSourceUrl ?? defaultSetLocalAssetSourceUrl;
   const resolveAssetDataUri = deps.resolveAssetDataUri ?? defaultResolveAssetDataUri;
   const openUrl = deps.openUrl ?? defaultOpenUrl;
-  const shareImage = deps.shareImage ?? defaultShareImage;
-  const saveDownloadFile = deps.saveDownloadFile ?? defaultSaveDownloadFile;
+  const pickDirectory: PickDirectoryFn =
+    deps.pickDirectory ?? (() => Directory.pickDirectoryAsync());
+  const shareImage =
+    deps.shareImage ??
+    ((filename: string, base64: string) => defaultShareImage(filename, base64, pickDirectory));
+  const saveDownloadFile =
+    deps.saveDownloadFile ??
+    ((filename: string, bytes: Uint8Array) =>
+      defaultSaveDownloadFile(filename, bytes, pickDirectory));
   const transcodeOggToDataUri = deps.transcodeOggToDataUri ?? defaultTranscodeOggToDataUri;
   const pickAndImportLocalPack =
     deps.pickAndImportLocalPackNative ?? defaultPickAndImportLocalPackNative;
@@ -499,12 +584,9 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
 
       // 3. Standard response (204/205/304, binary base64, or text/JSON).
       if (isNullBodyStatus(res.status)) {
-        if (
-          useLocal &&
-          res.status === 204 &&
-          msg.method.toUpperCase() === "POST" &&
-          pathnameOf(msg.path) === "/api/account/delete"
-        ) {
+        const reqPath = pathnameOf(msg.path);
+        const reqMethod = msg.method.toUpperCase();
+        if (useLocal && res.status === 204 && reqMethod === "POST" && reqPath === "/api/account/delete") {
           try {
             await Promise.resolve(clearLocalEnhancementKeys());
           } catch {
@@ -514,6 +596,20 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
             await Promise.resolve(setLocalAssetSourceUrl(null));
           } catch {
             // Ignore cleanup errors if storage is not ready.
+          }
+        }
+        if (
+          !useLocal &&
+          res.status === 204 &&
+          reqMethod === "POST" &&
+          (reqPath === "/api/auth/logout" ||
+            reqPath === "/api/account/logout-everywhere" ||
+            reqPath === "/api/account/delete")
+        ) {
+          try {
+            await setActiveBearerToken(null);
+          } catch {
+            // Ignore token clear errors if no active origin is set.
           }
         }
         send({
@@ -670,7 +766,11 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
 
     try {
       if (msg.ownKeys) {
-        await syncWebOwnKeysToNativeStorage(msg.ownKeys);
+        await syncWebOwnKeysToNativeStorage(msg.ownKeys, {
+          userId: msg.userId,
+          mode: getAppMode(),
+          serverOrigin: getActiveServerOrigin(),
+        });
       }
       if (startAbort.signal.aborted || disposed || sessionId !== activeCallSessionId) {
         return;
@@ -756,6 +856,135 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
       if (callStartAbort === startAbort) {
         callStartAbort = null;
       }
+    }
+  };
+
+  const handleCallSwitchMic = async (
+    msg: Extract<WebToNativeMessage, { type: "call.switchMic" }>,
+  ): Promise<void> => {
+    const current = activeCall;
+    const sessionId = activeCallSessionId;
+    if (!current) {
+      send({
+        type: "call.micSwitched",
+        id: msg.id,
+        mic: null,
+        error: "the call is over",
+      });
+      return;
+    }
+    try {
+      const nextMic = await current.switchMic(msg.micId);
+      if (disposed) return;
+      if (sessionId !== activeCallSessionId || activeCall !== current) {
+        send({
+          type: "call.micSwitched",
+          id: msg.id,
+          mic: null,
+          error: "the call is over",
+        });
+        return;
+      }
+      send({
+        type: "call.micSwitched",
+        id: msg.id,
+        mic: {
+          id: nextMic.id,
+          label: "",
+          fellBack: nextMic.fellBack,
+        },
+      });
+    } catch (err) {
+      if (disposed) return;
+      send({
+        type: "call.micSwitched",
+        id: msg.id,
+        mic: null,
+        error: err instanceof Error ? err.message : "麦克风不可用",
+      });
+    }
+  };
+
+  const handleAuthStartOAuth = async (
+    msg: Extract<WebToNativeMessage, { type: "auth.startOAuth" }>,
+  ): Promise<void> => {
+    const serverOrigin = getActiveServerOrigin();
+    if (!serverOrigin) {
+      send({
+        type: "auth.result",
+        id: msg.id,
+        ok: false,
+        error: "未配置服务器地址，请先连接服务器",
+      });
+      return;
+    }
+    try {
+      const result = await startMobileOAuth(
+        serverOrigin,
+        msg.provider,
+        msg.invite ? { invite: msg.invite } : undefined,
+      );
+      if (disposed) return;
+      if (!result.ok) {
+        send({
+          type: "auth.result",
+          id: msg.id,
+          ok: false,
+          error: result.error ?? (result.cancelled ? "cancelled" : "登录失败"),
+        });
+        return;
+      }
+      await setActiveBearerToken(result.token);
+      if (disposed) return;
+      send({ type: "auth.result", id: msg.id, ok: true });
+    } catch (err) {
+      if (disposed) return;
+      send({
+        type: "auth.result",
+        id: msg.id,
+        ok: false,
+        error: err instanceof Error ? err.message : "登录失败，请稍后再试",
+      });
+    }
+  };
+
+  const handleAuthDevLogin = async (
+    msg: Extract<WebToNativeMessage, { type: "auth.devLogin" }>,
+  ): Promise<void> => {
+    const serverOrigin = getActiveServerOrigin();
+    if (!serverOrigin) {
+      send({
+        type: "auth.result",
+        id: msg.id,
+        ok: false,
+        error: "未配置服务器地址，请先连接服务器",
+      });
+      return;
+    }
+    const username = msg.username.trim();
+    if (!username) {
+      send({
+        type: "auth.result",
+        id: msg.id,
+        ok: false,
+        error: "请输入用户名",
+      });
+      return;
+    }
+    try {
+      const token = await devLoginMobile(serverOrigin, username);
+      if (disposed) return;
+      await setActiveBearerToken(token);
+      if (disposed) return;
+      send({ type: "auth.result", id: msg.id, ok: true });
+    } catch (err) {
+      if (disposed) return;
+      send({
+        type: "auth.result",
+        id: msg.id,
+        ok: false,
+        error: err instanceof Error ? err.message : "登录失败，请稍后再试",
+      });
     }
   };
 
@@ -867,6 +1096,10 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
         activeCall?.setMicEnabled(msg.enabled);
         return;
 
+      case "call.switchMic":
+        void handleCallSwitchMic(msg);
+        return;
+
       case "call.hangUp":
         void handleCallEnd(msg.id, "hangUp");
         return;
@@ -903,7 +1136,11 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
         return;
 
       case "ownKeys.sync":
-        void syncWebOwnKeysToNativeStorage(msg.ownKeys).catch(() => {});
+        void syncWebOwnKeysToNativeStorage(msg.ownKeys, {
+          userId: msg.userId,
+          mode: getAppMode(),
+          serverOrigin: getActiveServerOrigin(),
+        }).catch(() => {});
         return;
 
       case "enhancementKeys.sync":
@@ -1008,6 +1245,14 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
               error: err instanceof Error ? err.message : String(err),
             });
           });
+        return;
+
+      case "auth.startOAuth":
+        void handleAuthStartOAuth(msg);
+        return;
+
+      case "auth.devLogin":
+        void handleAuthDevLogin(msg);
         return;
     }
   };

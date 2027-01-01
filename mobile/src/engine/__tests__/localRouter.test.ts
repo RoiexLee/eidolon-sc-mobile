@@ -41,7 +41,10 @@ import {
   createPendingPhoto,
 } from "@mobile/engine/photos/photos";
 import { clearWeatherCacheForTest } from "@mobile/engine/prompt/weather";
-import { LocalRouter } from "@mobile/engine/router/localRouter";
+import {
+  LocalRouter,
+  type LocalNotificationChangeEvent,
+} from "@mobile/engine/router/localRouter";
 import { isLocalSseResponse, LOCAL_SSE_STREAM } from "@mobile/engine/router/sseSymbol";
 import { createServiceStatusTracker } from "@mobile/engine/serviceStatus";
 
@@ -395,14 +398,15 @@ describe("LocalRouter", () => {
 
     const nearestRes = await router.handle("/api/cities/nearest?latitude=35.68&longitude=139.7");
     expect(nearestRes.status).toBe(200);
+    // Returns Open-Meteo city representative coordinates (rounded to 2 decimals) instead of raw input coordinates
     expect(await nearestRes.json()).toEqual({
       city: {
         name: "涩谷区",
         adm2: "东京",
         adm1: "东京都",
         country: "日本",
-        latitude: 35.68,
-        longitude: 139.7,
+        latitude: 35.69,
+        longitude: 139.69,
       },
     });
   });
@@ -2427,5 +2431,333 @@ describe("LocalRouter", () => {
     );
     expect(delGone.status).toBe(410);
     expect(await delGone.json()).toMatchObject({ code: "visit_gone" });
+  });
+
+  it("P1-04b: keeps affinity strictly unchanged at 50.0 (no +0.1 fallback) when configured Judge returns HTTP 500 on text turns", async () => {
+    const fixedNow = new Date("2026-12-30T10:00:00.000Z");
+    const enhancementKeys: LocalEnhancementKeys = {
+      judge: {
+        provider: "jev",
+        apiKey: "sk-judge-500",
+        baseUrl: "https://judge.example.com/v1",
+        model: "typesafe/jev-1.16",
+      },
+    };
+
+    const judgeFailFetch = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.endsWith("/systemone")) {
+        return new Response("Internal Server Error", { status: 500 });
+      }
+      if (target.endsWith("/chat/completions")) {
+        return makeSseResponse(["<ja>おはよう！</ja><zh>早上好！</zh>"]);
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const judgeEngine = new LocalConversationEngine({
+      store,
+      getSettings: () => settings,
+      getEnhancementKeys: () => enhancementKeys,
+      enableMemoryExtraction: false,
+      fetchImpl: judgeFailFetch as unknown as typeof fetch,
+      now: () => fixedNow,
+    });
+
+    const judgeRouter = new LocalRouter({
+      store,
+      engine: judgeEngine,
+      getSettings: () => settings,
+      getEnhancementKeys: () => enhancementKeys,
+      fetchImpl: judgeFailFetch as unknown as typeof fetch,
+      now: () => fixedNow,
+    });
+
+    const chars = (await (await judgeRouter.handle("/api/characters")).json()) as Character[];
+    const charId = chars[0].id;
+    const conv = (await (
+      await judgeRouter.handle("/api/conversations", {
+        method: "POST",
+        body: JSON.stringify({ character_id: charId }),
+      })
+    ).json()) as Conversation;
+
+    expect(readAffinityInTx(store.getDatabase(), charId, fixedNow).score).toBe(50.0);
+
+    const turnRes = await judgeRouter.handle(`/api/conversations/${conv.id}/turns`, {
+      method: "POST",
+      body: JSON.stringify({ text: "早上好" }),
+    });
+    expect(turnRes.status).toBe(200);
+    expect(isLocalSseResponse<TurnEvent>(turnRes)).toBe(true);
+
+    const events: TurnEvent[] = [];
+    for await (const ev of turnRes[LOCAL_SSE_STREAM]!.stream as AsyncIterable<TurnEvent>) {
+      events.push(ev);
+    }
+
+    const doneEv = events.find((e) => e.type === "done");
+    expect(doneEv?.type).toBe("done");
+    if (doneEv?.type === "done") {
+      // Internal flag must never leak into wire SSE payload.
+      expect("judgeConfigured" in doneEv).toBe(false);
+      expect(doneEv.message.affinity).toBeNull();
+      expect(doneEv.affinity).toEqual({ tier: "trust", cooldown_until: null });
+    }
+
+    // Affinity score must remain strictly 50.0 (never +0.1 fallback).
+    expect(readAffinityInTx(store.getDatabase(), charId, fixedNow).score).toBe(50.0);
+  });
+
+  it("P2: triggers foreground permission prompts on enabling switches and silent notification revocation on disable, reach-out seen, letter read, and letter delete", async () => {
+    const fixedNow = new Date("2026-12-30T08:00:00.000Z");
+    const prefEvents: LocalNotificationChangeEvent[] = [];
+    const localEvents: LocalNotificationChangeEvent[] = [];
+
+    const notifRouter = new LocalRouter({
+      store,
+      engine: new LocalConversationEngine({
+        store,
+        getSettings: () => settings,
+        enableMemoryExtraction: false,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        now: () => fixedNow,
+      }),
+      getSettings: () => settings,
+      onNotificationPrefsChanged: (ev) => {
+        if (ev) prefEvents.push(ev);
+      },
+      onLocalNotificationsChanged: (ev) => {
+        if (ev) localEvents.push(ev);
+      },
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      now: () => fixedNow,
+    });
+
+    // 1. Enabling switches in foreground allows prompting; disabling revokes silently.
+    expect(
+      (
+        await notifRouter.handle("/api/account/reach-outs", {
+          method: "PUT",
+          body: JSON.stringify({ on: true }),
+        })
+      ).status,
+    ).toBe(204);
+    expect(
+      (
+        await notifRouter.handle("/api/account/reach-outs", {
+          method: "PUT",
+          body: JSON.stringify({ on: false }),
+        })
+      ).status,
+    ).toBe(204);
+    expect(
+      (
+        await notifRouter.handle("/api/account/moments", {
+          method: "PUT",
+          body: JSON.stringify({ on: true }),
+        })
+      ).status,
+    ).toBe(204);
+    expect(
+      (
+        await notifRouter.handle("/api/account/cycles", {
+          method: "PUT",
+          body: JSON.stringify({ on: true }),
+        })
+      ).status,
+    ).toBe(204);
+    expect(
+      (
+        await notifRouter.handle("/api/account/cycles", {
+          method: "PUT",
+          body: JSON.stringify({ on: false }),
+        })
+      ).status,
+    ).toBe(204);
+
+    expect(prefEvents).toEqual([
+      { allowPrompt: true, reason: "reach_outs_toggle" },
+      { allowPrompt: false, reason: "reach_outs_toggle" },
+      { allowPrompt: true, reason: "moments_toggle" },
+      { allowPrompt: true, reason: "cycles_toggle" },
+      { allowPrompt: false, reason: "cycles_toggle" },
+    ]);
+    expect(localEvents).toEqual(prefEvents);
+
+    // 2. Reading conversation messages with unseen reach-outs triggers silent revocation once.
+    prefEvents.length = 0;
+    localEvents.length = 0;
+    const conv = await store.createConversation("mano");
+    store.getDatabase().run(
+      `INSERT INTO reach_outs (conversation_id, character_id, ja, zh, segments_json, seen, created_at)
+       VALUES (?, 'mano', 'こんにちは', '你好呀', '[]', 0, '2026-12-30T07:30:00.000Z')`,
+      [conv.id],
+    );
+
+    expect((await notifRouter.handle(`/api/conversations/${conv.id}/messages`)).status).toBe(200);
+    expect(prefEvents).toEqual([
+      {
+        allowPrompt: false,
+        reason: "reach_out_seen",
+        characterId: "mano",
+        kind: "reach_out",
+      },
+    ]);
+
+    // Reading again when no unseen reach-outs remain must not redundantly reschedule notifications.
+    expect((await notifRouter.handle(`/api/conversations/${conv.id}/messages`)).status).toBe(200);
+    expect(prefEvents).toHaveLength(1);
+
+    // 3. Marking a letter read or deleting it triggers silent notification revocation.
+    prefEvents.length = 0;
+    const letterId = store.getDatabase().run(
+      `INSERT INTO letters (character_id, occasions_json, day, written_at, salutation, paragraphs_json, read_at, popped_at)
+       VALUES ('hiori', '["close"]', '2026-12-30', '2026-12-30T07:00:00.000Z', 'プロデューサーへ', '[{"ja":"a","zh":"甲"}]', NULL, NULL)`,
+    ).lastInsertRowid;
+
+    expect(
+      (await notifRouter.handle(`/api/letters/${letterId}/read`, { method: "PUT" })).status,
+    ).toBe(204);
+    expect(
+      (await notifRouter.handle(`/api/letters/${letterId}`, { method: "DELETE" })).status,
+    ).toBe(204);
+
+    expect(prefEvents).toEqual([
+      {
+        allowPrompt: false,
+        reason: "letter_read",
+        characterId: "hiori",
+        kind: "letter",
+      },
+      {
+        allowPrompt: false,
+        reason: "letter_deleted",
+        characterId: "hiori",
+        kind: "letter",
+      },
+    ]);
+  });
+
+  it("P2: aborts and drains in-flight background tasks before POST /api/account/delete wipes SQLite", async () => {
+    const fixedNow = new Date("2026-12-30T04:00:00.000Z"); // 12:00 CST (daytime)
+    let reachOutAborted = false;
+    let markReachOutStarted!: () => void;
+    const reachOutStarted = new Promise<void>((resolve) => {
+      markReachOutStarted = resolve;
+    });
+    const externalAborts = new Set<AbortController>();
+    const eventOrder: string[] = [];
+    const notifEvents: LocalNotificationChangeEvent[] = [];
+
+    const hangingFetch = vi.fn((url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/chat/completions")) {
+        markReachOutStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const onAbort = () => {
+            reachOutAborted = true;
+            eventOrder.push("reach_out_aborted");
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          };
+          if (signal?.aborted) {
+            onAbort();
+          } else {
+            signal?.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+      }
+      return Promise.resolve(new Response("Not Found", { status: 404 }));
+    });
+
+    const registerAbort = (controller: AbortController) => {
+      externalAborts.add(controller);
+      return () => {
+        externalAborts.delete(controller);
+      };
+    };
+
+    const deleteRouter = new LocalRouter({
+      store,
+      engine: new LocalConversationEngine({
+        store,
+        getSettings: () => settings,
+        enableMemoryExtraction: false,
+        registerAbort,
+        fetchImpl: hangingFetch as unknown as typeof fetch,
+        now: () => fixedNow,
+      }),
+      getSettings: () => settings,
+      registerAbort,
+      onBeforeAccountDelete: () => {
+        eventOrder.push("before_account_delete");
+        for (const c of Array.from(externalAborts)) {
+          c.abort();
+        }
+        externalAborts.clear();
+      },
+      onNotificationPrefsChanged: (ev) => {
+        if (ev) notifEvents.push(ev);
+      },
+      fetchImpl: hangingFetch as unknown as typeof fetch,
+      now: () => fixedNow,
+    });
+
+    // Seed a conversation with an old message (> 36h ago) so GET /latest starts a due reach-out LLM request.
+    const conv = await store.createConversation("mano");
+    await store.appendTurnMessages(conv.id, {
+      userText: "前天聊得很开心",
+      userCreatedAt: "2026-12-28T01:00:00.000Z",
+      reply: {
+        ja: "楽しかったです！",
+        zh: "很开心！",
+        segments: [{ ja: "楽しかったです！", zh: "很开心！" }],
+        rawContent: "<ja>楽しかったです！</ja><zh>很开心！</zh>",
+        createdAt: "2026-12-28T01:01:00.000Z",
+      },
+    });
+    await store.saveProfile({
+      form_of_address: "制作人",
+      gender: null,
+      timezone: "Asia/Shanghai",
+      birthday: null,
+      city: null,
+    });
+
+    // Trigger GET /api/conversations/latest -> kicks off background reach-out generation.
+    const latestRes = await deleteRouter.handle("/api/conversations/latest");
+    expect(latestRes.status).toBe(200);
+    await reachOutStarted;
+    expect(reachOutAborted).toBe(false);
+
+    // Delete account while the background reach-out LLM call is still in flight.
+    const deleteRes = await deleteRouter.handle("/api/account/delete", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    });
+    expect(deleteRes.status).toBe(204);
+
+    // In-flight background task was aborted before wipe and left zero resurrected rows.
+    expect(reachOutAborted).toBe(true);
+    expect(eventOrder).toContain("reach_out_aborted");
+    expect(eventOrder).toContain("before_account_delete");
+    expect(
+      store.getDatabase().get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM reach_outs`)?.cnt,
+    ).toBe(0);
+    expect(
+      store.getDatabase().get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM conversations`)?.cnt,
+    ).toBe(0);
+    expect(
+      store.getDatabase().get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM messages`)?.cnt,
+    ).toBe(0);
+    expect(notifEvents).toEqual([
+      {
+        allowPrompt: false,
+        reason: "account_delete",
+      },
+    ]);
   });
 });

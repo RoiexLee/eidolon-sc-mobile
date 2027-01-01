@@ -36,6 +36,10 @@ on:
           - "macos-26-intel"
           - "macos-26"
           - "macos-latest"
+      require_release_signing:
+        description: "要求 Android APK 必须使用正式签名密钥（缺少 ANDROID_KEYSTORE_* Secrets 时失败）"
+        type: boolean
+        default: false
 
 concurrency:
   group: mobile-release-${{ github.ref }}
@@ -50,6 +54,8 @@ jobs:
     if: ${{ github.event_name == 'push' || inputs.platforms != 'ios' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      signing_mode: ${{ steps.signing.outputs.mode }}
     steps:
       - uses: actions/checkout@v7
 
@@ -80,8 +86,11 @@ jobs:
             VERSION="$(node -p "require('./mobile/package.json').version")"
             TAG="mobile-v${VERSION}"
           fi
+          # Strip prerelease suffix so Expo version / Android versionName matches numeric semver
+          MARKETING_VERSION="$(echo "${VERSION}" | sed -E 's/-.*$//')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "marketing_version=${MARKETING_VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: Install frontend dependencies (for web-shell build)
@@ -121,13 +130,53 @@ jobs:
         env:
           CI: "1"
           EXPO_NO_TELEMETRY: "1"
+          EIDOLON_APP_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          EIDOLON_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: npx expo prebuild --platform android --clean
+
+      - name: Configure Android release signing keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: ${{ inputs.require_release_signing }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
+          rm -f "${KEYSTORE_PATH}"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_PATH}"
+            if [ ! -s "${KEYSTORE_PATH}" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 解码后的 keystore 文件为空"
+              exit 1
+            fi
+            chmod 600 "${KEYSTORE_PATH}"
+            echo "EIDOLON_UPLOAD_STORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Android release signing configured using repository secrets."
+          else
+            MISSING=()
+            [ -z "${ANDROID_KEYSTORE_BASE64}" ] && MISSING+=(ANDROID_KEYSTORE_BASE64)
+            [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] && MISSING+=(ANDROID_KEYSTORE_PASSWORD)
+            [ -z "${ANDROID_KEY_ALIAS}" ] && MISSING+=(ANDROID_KEY_ALIAS)
+            [ -z "${ANDROID_KEY_PASSWORD}" ] && MISSING+=(ANDROID_KEY_PASSWORD)
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            if [ "${REQUIRE_RELEASE_SIGNING}" = "true" ]; then
+              echo "::error::已启用 require_release_signing，但缺少 Android 正式签名 Secrets：${MISSING[*]}"
+              exit 1
+            fi
+            echo "::warning::未完整配置 Android 正式签名 Secrets（缺少：${MISSING[*]}），当前 APK 将回退使用调试签名（signingConfigs.debug），仅限测试使用。"
+          fi
 
       - name: Build Android Release APK
         working-directory: mobile/android
         env:
-          ORG_GRADLE_PROJECT_versionName: ${{ steps.meta.outputs.version }}
-          ORG_GRADLE_PROJECT_versionCode: ${{ steps.meta.outputs.build_number }}
+          EIDOLON_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          EIDOLON_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          EIDOLON_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
           ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
@@ -150,9 +199,58 @@ jobs:
           echo "path=mobile/dist/EidolonSC-android.apk" >> "$GITHUB_OUTPUT"
           ls -lh dist/EidolonSC-android.apk
 
-      - name: Gate - Verify all arm64-v8a native libs 16 KB ELF alignment (0x4000)
+      - name: Gate - Verify APK versionCode, signing mode, and arm64-v8a 16 KB ELF alignment (0x4000)
+        env:
+          EXPECTED_APP_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          EXPECTED_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          AAPT2_BIN="$(command -v aapt2 || find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$AAPT2_BIN" ]; then
+            echo "::error::未找到 aapt2 工具，无法校验 APK versionCode / versionName"
+            exit 1
+          fi
+
+          BADGING="$("$AAPT2_BIN" dump badging mobile/dist/EidolonSC-android.apk)"
+          python3 - "$BADGING" <<'PY'
+          import os, re, sys
+
+          badging = sys.argv[1]
+          pkg_line = next((line for line in badging.splitlines() if line.startswith("package:")), "")
+          m_code = re.search(r"versionCode='([^']+)'", pkg_line)
+          m_name = re.search(r"versionName='([^']+)'", pkg_line)
+          actual_code = m_code.group(1) if m_code else ""
+          actual_name = m_name.group(1) if m_name else ""
+          expected_code = os.environ["EXPECTED_BUILD_NUMBER"]
+          expected_name = os.environ["EXPECTED_APP_VERSION"]
+
+          if actual_code != expected_code:
+              print(
+                  f"::error::Android 版本号门禁失败：APK versionCode={actual_code!r}，期望 {expected_code!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if actual_name != expected_name:
+              print(
+                  f"::error::Android 版本号门禁失败：APK versionName={actual_name!r}，期望 {expected_name!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"PASS: Android APK version verified (versionName={actual_name}, versionCode={actual_code}).")
+          PY
+
+          APKSIGNER_BIN="$(command -v apksigner || find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER_BIN" ]; then
+            CERT_INFO="$("$APKSIGNER_BIN" verify --print-certs mobile/dist/EidolonSC-android.apk)"
+            echo "$CERT_INFO"
+            if [ "${SIGNING_MODE}" = "release" ] && echo "$CERT_INFO" | grep -q "CN=Android Debug"; then
+              echo "::error::Android 签名门禁失败：已配置正式签名密钥但产出 APK 仍使用了 Android Debug 证书"
+              exit 1
+            fi
+          fi
+
           WORK_DIR="$(mktemp -d)"
           unzip -q -o mobile/dist/EidolonSC-android.apk 'lib/arm64-v8a/*.so' -d "$WORK_DIR" || true
 
@@ -217,6 +315,10 @@ jobs:
           name: android-apk
           path: mobile/dist/EidolonSC-android.apk
           if-no-files-found: error
+
+      - name: Clean up temporary Android release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.keystore"
 
   ios-unsigned-ipa:
     name: Build iOS Unsigned IPA (SideStore Gate)
@@ -295,6 +397,8 @@ jobs:
         env:
           CI: "1"
           EXPO_NO_TELEMETRY: "1"
+          EIDOLON_APP_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          EIDOLON_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: npx expo prebuild --platform ios --clean
 
       - name: CocoaPods install
@@ -336,6 +440,9 @@ jobs:
             DEVELOPMENT_TEAM=""
 
       - name: Strip _CodeSignature & Run SideStore Gate Assertions
+        env:
+          EXPECTED_MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          EXPECTED_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
           set -euo pipefail
           ARCHIVE_APPS="mobile/ios/build/EidolonSC.xcarchive/Products/Applications"
@@ -364,7 +471,7 @@ jobs:
 
           # SideStore Gate 2: Info.plist & Entitlements checks (MUST run BEFORE stripping *.xcent)
           python3 - "$APP_DIR" "mobile/ios" <<'PY'
-          import pathlib, plistlib, sys
+          import os, pathlib, plistlib, sys
 
           app_dir = pathlib.Path(sys.argv[1])
           ios_dir = pathlib.Path(sys.argv[2])
@@ -372,6 +479,24 @@ jobs:
           info_plist_path = app_dir / "Info.plist"
           with info_plist_path.open("rb") as f:
               info = plistlib.load(f)
+
+          actual_build = str(info.get("CFBundleVersion") or "")
+          expected_build = os.environ["EXPECTED_BUILD_NUMBER"]
+          if actual_build != expected_build:
+              print(
+                  f"::error::iOS 版本号门禁失败：Info.plist CFBundleVersion={actual_build!r}，期望 {expected_build!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          actual_short_version = str(info.get("CFBundleShortVersionString") or "")
+          expected_short_version = os.environ["EXPECTED_MARKETING_VERSION"]
+          if actual_short_version != expected_short_version:
+              print(
+                  f"::error::iOS 版本号门禁失败：Info.plist CFBundleShortVersionString={actual_short_version!r}，期望 {expected_short_version!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
 
           bg_modes = info.get("UIBackgroundModes") or []
           if "voip" in bg_modes:
@@ -465,6 +590,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       HAS_ANDROID: ${{ needs.android-apk.result == 'success' }}
       HAS_IOS: ${{ needs.ios-unsigned-ipa.result == 'success' }}
+      ANDROID_SIGNING_MODE: ${{ needs.android-apk.outputs.signing_mode }}
     steps:
       - uses: actions/checkout@v7
 
@@ -500,7 +626,12 @@ jobs:
             fi
             UPLOAD_FILES+=(dist/EidolonSC-android.apk)
             APK_SHA="$(sha256sum dist/EidolonSC-android.apk | awk '{print $1}')"
-            NOTES_INSTALL="${NOTES_INSTALL}- **Android**：下载 \`EidolonSC-android.apk\` 直接安装（已通过 16 KB ELF 页对齐校验）。"$'\n'
+            if [ "${ANDROID_SIGNING_MODE}" = "release" ]; then
+              ANDROID_SIGNING_NOTE="使用正式发布密钥签名"
+            else
+              ANDROID_SIGNING_NOTE="⚠️ 未配置 \`ANDROID_KEYSTORE_*\` Secrets，当前为调试签名，仅建议测试使用"
+            fi
+            NOTES_INSTALL="${NOTES_INSTALL}- **Android**：下载 \`EidolonSC-android.apk\` 直接安装（已通过 16 KB ELF 页对齐与版本号校验；${ANDROID_SIGNING_NOTE}）。"$'\n'
             NOTES_SHA="${NOTES_SHA}- \`EidolonSC-android.apk\`: \`${APK_SHA}\`"$'\n'
           fi
 

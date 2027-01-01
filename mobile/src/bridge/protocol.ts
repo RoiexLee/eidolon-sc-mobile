@@ -58,6 +58,11 @@ export type WebToNativeMessage =
       enabled: boolean;
     }
   | {
+      type: "call.switchMic";
+      id: string;
+      micId: string;
+    }
+  | {
       type: "call.hangUp";
       id: string;
     }
@@ -133,6 +138,18 @@ export type WebToNativeMessage =
       type: "packs.pickAndImport";
       id: string;
       kind?: LocalPackKind;
+    }
+  | {
+      type: "auth.startOAuth";
+      id: string;
+      provider: "github" | "google";
+      invite?: string;
+    }
+  | {
+      type: "auth.devLogin";
+      id: string;
+      username: string;
+      invite?: string;
     };
 
 /** Messages sent from the React Native host back to the WebView. */
@@ -196,6 +213,12 @@ export type NativeToWebMessage =
       type: "call.dropped";
     }
   | {
+      type: "call.micSwitched";
+      id: string;
+      mic: { id: string; label: string; fellBack?: boolean } | null;
+      error?: string;
+    }
+  | {
       type: "call.done";
       id: string;
     }
@@ -245,6 +268,12 @@ export type NativeToWebMessage =
       ok: boolean;
       canceled?: boolean;
       result?: LocalPackImportResult;
+      error?: string;
+    }
+  | {
+      type: "auth.result";
+      id: string;
+      ok: boolean;
       error?: string;
     };
 

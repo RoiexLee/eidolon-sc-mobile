@@ -23,6 +23,10 @@ import {
 } from "@mobile/engine/conversation/engine";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
+import {
+  createCallHurtWindow,
+  type CallHurtWindow,
+} from "@mobile/engine/enhancement/affinityJudge";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import { recordAchievementProgressInTx } from "@mobile/engine/gameplay/achievements";
 import { applyTurnAffinityInTx, getAffinityStatus } from "@mobile/engine/gameplay/affinity";
@@ -395,6 +399,36 @@ function createRuntime(dbPath: string): DevRuntime {
 export function createDevLocalHandlers(options: { dbPath: string; bundledDir: string }) {
   const runtime = createRuntime(options.dbPath);
   const bundledRoot = path.resolve(options.bundledDir);
+  const CALL_WINDOW_IDLE_TTL_MS = 30 * 60 * 1000;
+  const callHurtWindows = new Map<
+    string,
+    { window: CallHurtWindow; lastReply: number; updatedAt: number }
+  >();
+
+  const getOrCreateCallHurtWindow = (
+    key: string,
+    replyNumber: number,
+    hasExplicitSession: boolean,
+  ): CallHurtWindow => {
+    const nowMs = Date.now();
+    for (const [k, entry] of callHurtWindows.entries()) {
+      if (nowMs - entry.updatedAt > CALL_WINDOW_IDLE_TTL_MS) {
+        callHurtWindows.delete(k);
+      }
+    }
+    const existing = callHurtWindows.get(key);
+    const shouldReset =
+      !existing ||
+      (!hasExplicitSession && (replyNumber <= 1 || replyNumber <= existing.lastReply));
+    if (shouldReset) {
+      const fresh = createCallHurtWindow();
+      callHurtWindows.set(key, { window: fresh, lastReply: replyNumber, updatedAt: nowMs });
+      return fresh;
+    }
+    existing.lastReply = replyNumber;
+    existing.updatedAt = nowMs;
+    return existing.window;
+  };
 
   const handleBundled = (
     req: IncomingMessage,
@@ -659,12 +693,25 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     const completedSegments: SaidSegment[] = [];
     const emotionTasks: Promise<void>[] = [];
     const judgeConfig = runtime.getEnhancementKeys()?.judge ?? null;
+    const explicitSessionId =
+      typeof parsed.call_session_id === "string" && parsed.call_session_id.trim()
+        ? parsed.call_session_id.trim()
+        : null;
+    const callWindowKey = explicitSessionId
+      ? `session:${explicitSessionId}`
+      : `conv:${conversationId}`;
+    const callHurtWindow = getOrCreateCallHurtWindow(
+      callWindowKey,
+      replyNumber,
+      explicitSessionId !== null,
+    );
 
     try {
       for await (const event of runtime.engine.runTurn(conversationId, text, {
         signal,
         timeZone,
         forCall: true,
+        callHurtWindow,
         callReasoningEffort,
         settingsOverride: effectiveSettings,
         statusTracker: runtime.statusTracker,
@@ -716,8 +763,13 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
       })) {
         if (signal.aborted || res.writableEnded || res.destroyed) break;
 
+        if (event.type === "looking-up") {
+          writeSse(event);
+          continue;
+        }
+
         if (event.type === "done") {
-          const { hungUp, hungUpReason, ...wireDone } = event;
+          const { hungUp, hungUpReason, judgeConfigured, ...wireDone } = event;
           let finalDone = wireDone;
           if (!runtime.store.isClosed) {
             try {
@@ -734,6 +786,27 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
                   ),
                 );
                 finalDone = { ...wireDone, rewarded };
+              } else if (judgeConfigured) {
+                const outcome = await runtime.store.enqueueWrite(() =>
+                  runtime.store.getDatabase().transaction(() => {
+                    const status = getAffinityStatus(runtime.store, character.id, turnNow);
+                    const rewarded = recordAchievementProgressInTx(runtime.store.getDatabase(), {
+                      characterId: character.id,
+                      now: turnNow,
+                      turns: 1,
+                      tier: status.tier,
+                    });
+                    return { status, rewarded };
+                  }),
+                );
+                finalDone = {
+                  ...wireDone,
+                  affinity: {
+                    tier: outcome.status.tier,
+                    cooldown_until: outcome.status.cooldown_until,
+                  },
+                  rewarded: outcome.rewarded,
+                };
               } else {
                 const outcome = await runtime.store.enqueueWrite(() =>
                   runtime.store.getDatabase().transaction(() => {
@@ -779,6 +852,7 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
 
           writeSse(finalDone);
           if (hungUp) {
+            callHurtWindows.delete(callWindowKey);
             writeSse({
               type: "call-hang-up",
               reason: hungUpReason ?? (finalDone.affinity?.cooldown_until ? "cooldown" : "she_hung_up"),
@@ -835,6 +909,13 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     if (!characterId || !getBundledCharacter(characterId)) {
       sendJsonError(res, 404, "角色不存在");
       return;
+    }
+
+    if (conversationId) {
+      callHurtWindows.delete(`conv:${conversationId}`);
+    }
+    if (typeof parsed.call_session_id === "string" && parsed.call_session_id.trim()) {
+      callHurtWindows.delete(`session:${parsed.call_session_id.trim()}`);
     }
 
     if (elapsedSeconds > 0 && !runtime.store.isClosed) {
@@ -1011,6 +1092,9 @@ export function createDevLocalHandlers(options: { dbPath: string; bundledDir: st
     handleApi,
     handleSttUpgrade: runtime.sttProxy.handleUpgrade,
     handleTtsUpgrade: runtime.ttsProxy.handleUpgrade,
-    close: runtime.close,
+    close: async () => {
+      callHurtWindows.clear();
+      await runtime.close();
+    },
   };
 }

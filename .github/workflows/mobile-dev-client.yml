@@ -82,6 +82,7 @@ jobs:
         env:
           CI: "1"
           EXPO_NO_TELEMETRY: "1"
+          EIDOLON_BUILD_NUMBER: ${{ github.run_number }}
         run: npx expo prebuild --platform android --clean
 
       - name: Build Android Debug Dev Client APK
@@ -156,6 +157,7 @@ jobs:
         env:
           CI: "1"
           EXPO_NO_TELEMETRY: "1"
+          EIDOLON_BUILD_NUMBER: ${{ github.run_number }}
         run: npx expo prebuild --platform ios --clean
 
       - name: CocoaPods install

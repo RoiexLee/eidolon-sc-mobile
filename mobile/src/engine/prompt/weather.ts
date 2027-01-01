@@ -137,10 +137,73 @@ function extractWeatherFromOpenMeteo(data: unknown): TokyoWeather | null {
   return null;
 }
 
-function locationCacheKey(latitude: number, longitude: number, model: string | null): string {
-  const lat = latitude.toFixed(2);
-  const lon = longitude.toFixed(2);
-  return `${lat},${lon},${model ?? "auto"}`;
+const MAX_CITY_MATCH_DEG = 1.5;
+
+function roundCoordinate(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  const rounded = Math.round(value * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function formatCoarseCoordinate(value: number): string {
+  return roundCoordinate(value, 2).toFixed(2);
+}
+
+function normalizeRegion(value: string): string {
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return "";
+  if (trimmed === "中华人民共和国") return "中国";
+  return trimmed.length > 2
+    ? trimmed.replace(/(特别行政区|自治区|省|市|都|道|府|县)$/, "")
+    : trimmed;
+}
+
+function regionMatches(expected: string, candidate: string): boolean {
+  const a = normalizeRegion(expected);
+  const b = normalizeRegion(candidate);
+  if (!a || !b) return true;
+  return a === b || a.includes(b) || b.includes(a);
+}
+
+function angularDistanceDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const dLat = lat1 - lat2;
+  let dLon = Math.abs(lon1 - lon2);
+  if (dLon > 180) dLon = 360 - dLon;
+  const avgLatRad = ((lat1 + lat2) / 2) * (Math.PI / 180);
+  return Math.hypot(dLat, dLon * Math.cos(avgLatRad));
+}
+
+function pickRepresentativeCity(
+  candidates: City[],
+  coarseLat: number,
+  coarseLon: number,
+  adm1: string,
+  country: string,
+): City | null {
+  let best: City | null = null;
+  let bestExactScore = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+
+  for (const cand of candidates) {
+    if (!hasRealCoordinates(cand)) continue;
+    if (!regionMatches(country, cand.country)) continue;
+    if (!regionMatches(adm1, cand.adm1)) continue;
+
+    const distance = angularDistanceDeg(coarseLat, coarseLon, cand.latitude, cand.longitude);
+    if (distance > MAX_CITY_MATCH_DEG) continue;
+
+    const exactScore = (country && cand.country ? 1 : 0) + (adm1 && cand.adm1 ? 1 : 0);
+    if (
+      exactScore > bestExactScore ||
+      (exactScore === bestExactScore && distance < bestDistance)
+    ) {
+      best = cand;
+      bestExactScore = exactScore;
+      bestDistance = distance;
+    }
+  }
+
+  return best;
 }
 
 async function fetchForecastWeather(
@@ -155,7 +218,9 @@ async function fetchForecastWeather(
     return null;
   }
 
-  const key = locationCacheKey(latitude, longitude, model);
+  const latParam = formatCoarseCoordinate(latitude);
+  const lonParam = formatCoarseCoordinate(longitude);
+  const key = `${latParam},${lonParam},${model ?? "auto"}`;
   const now = Date.now();
   const cached = weatherCache.get(key);
   if (cached && now - cached.fetchedAt < CACHE_TTL_MS) {
@@ -163,8 +228,8 @@ async function fetchForecastWeather(
   }
 
   const queryParts = [
-    `latitude=${encodeURIComponent(String(latitude))}`,
-    `longitude=${encodeURIComponent(String(longitude))}`,
+    `latitude=${encodeURIComponent(latParam)}`,
+    `longitude=${encodeURIComponent(lonParam)}`,
     "current=weather_code,temperature_2m",
     `timezone=${encodeURIComponent(timeZone)}`,
   ];
@@ -276,7 +341,11 @@ export async function searchCitiesOpenMeteo(
   }
 }
 
-/** Reverse-geocodes coordinates to the nearest city via BigDataCloud's keyless endpoint, gracefully returning `null` on failure. */
+/**
+ * Reverse-geocodes coordinates to the nearest city via BigDataCloud's keyless endpoint, gracefully returning `null` on failure.
+ * Coarsens coordinates to 2 decimal places before outbound lookup and replaces device coordinates with
+ * Open-Meteo's city representative center (or a 1-decimal ~11 km grid fallback) so precise GPS coordinates are never retained.
+ */
 export async function nearestCityOpenMeteo(
   latitude: number,
   longitude: number,
@@ -294,9 +363,11 @@ export async function nearestCityOpenMeteo(
     return null;
   }
 
+  const coarseLat = roundCoordinate(latitude, 2);
+  const coarseLon = roundCoordinate(longitude, 2);
   const url =
-    `${BIGDATACLOUD_REVERSE_URL}?latitude=${encodeURIComponent(String(latitude))}` +
-    `&longitude=${encodeURIComponent(String(longitude))}&localityLanguage=zh`;
+    `${BIGDATACLOUD_REVERSE_URL}?latitude=${encodeURIComponent(coarseLat.toFixed(2))}` +
+    `&longitude=${encodeURIComponent(coarseLon.toFixed(2))}&localityLanguage=zh`;
 
   try {
     const res = await fetchImpl(url, { signal });
@@ -320,13 +391,29 @@ export async function nearestCityOpenMeteo(
     }
 
     const adm2 = city && city !== name ? city : "";
+
+    let representative: City | null = null;
+    const searchQueries = Array.from(new Set([city, name].filter(Boolean)));
+    for (const query of searchQueries) {
+      const candidates = await searchCitiesOpenMeteo(query, fetchImpl, signal);
+      representative = pickRepresentativeCity(candidates, coarseLat, coarseLon, adm1, country);
+      if (representative) break;
+    }
+
+    const savedLat = representative
+      ? roundCoordinate(representative.latitude, 2)
+      : roundCoordinate(latitude, 1);
+    const savedLon = representative
+      ? roundCoordinate(representative.longitude, 2)
+      : roundCoordinate(longitude, 1);
+
     return {
       name,
       adm2,
       adm1,
       country,
-      latitude,
-      longitude,
+      latitude: savedLat,
+      longitude: savedLon,
     };
   } catch {
     return null;
