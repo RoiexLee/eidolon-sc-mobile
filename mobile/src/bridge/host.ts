@@ -27,6 +27,7 @@ import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import { fetchAndTranscodeOggUrlToDataUri as defaultTranscodeOggToDataUri } from "@mobile/engine/voice/oggDecode";
 import {
   handleLocalApiRequest as defaultHandleLocalApiRequest,
+  pickAndImportLocalPackNative as defaultPickAndImportLocalPackNative,
   switchAppModeWithReset as defaultSwitchAppModeWithReset,
 } from "@mobile/runtime/engineContainer";
 import { validateServerOrigin as defaultValidateServerOrigin } from "@mobile/runtime/serverOrigin";
@@ -273,6 +274,7 @@ export interface NativeBridgeHostDeps {
   shareImage?: (filename: string, base64: string) => Promise<void>;
   saveDownloadFile?: (filename: string, bytes: Uint8Array) => Promise<void>;
   transcodeOggToDataUri?: (url: string) => Promise<string | null>;
+  pickAndImportLocalPackNative?: typeof defaultPickAndImportLocalPackNative;
 }
 
 export interface NativeBridgeHost {
@@ -312,6 +314,8 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
   const shareImage = deps.shareImage ?? defaultShareImage;
   const saveDownloadFile = deps.saveDownloadFile ?? defaultSaveDownloadFile;
   const transcodeOggToDataUri = deps.transcodeOggToDataUri ?? defaultTranscodeOggToDataUri;
+  const pickAndImportLocalPack =
+    deps.pickAndImportLocalPackNative ?? defaultPickAndImportLocalPackNative;
 
   let disposed = false;
 
@@ -965,6 +969,42 @@ export function createNativeBridgeHost(deps: NativeBridgeHostDeps): NativeBridge
               type: "audio.transcoded",
               id: msg.id,
               dataUri: null,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        return;
+
+      case "packs.pickAndImport":
+        void pickAndImportLocalPack({
+          kind: msg.kind,
+          onProgress: (percent, phase, detail) => {
+            send({
+              type: "packs.importProgress",
+              id: msg.id,
+              percent,
+              phase,
+              detail,
+            });
+          },
+        })
+          .then((outcome) => {
+            if (outcome.canceled) {
+              send({ type: "packs.importResult", id: msg.id, ok: true, canceled: true });
+            } else {
+              send({
+                type: "packs.importResult",
+                id: msg.id,
+                ok: true,
+                canceled: false,
+                result: outcome.result,
+              });
+            }
+          })
+          .catch((err: unknown) => {
+            send({
+              type: "packs.importResult",
+              id: msg.id,
+              ok: false,
               error: err instanceof Error ? err.message : String(err),
             });
           });

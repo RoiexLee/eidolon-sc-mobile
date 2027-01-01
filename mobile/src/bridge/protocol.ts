@@ -6,8 +6,12 @@ import type { CallPreferences } from "@/lib/callPreferences";
 import type { LocalOwnKeys } from "@/lib/localOwnKeys";
 import type { ReadAloudState, Said } from "@/lib/readAloud";
 import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
+import type {
+  LocalPackImportResult,
+  LocalPackKind,
+} from "@mobile/engine/localPacks/packTypes";
 
-export type { LocalEnhancementKeys };
+export type { LocalEnhancementKeys, LocalPackImportResult, LocalPackKind };
 
 export type RuntimeModeKind = "local" | "remote";
 
@@ -124,6 +128,11 @@ export type WebToNativeMessage =
       type: "audio.transcodeOgg";
       id: string;
       url: string;
+    }
+  | {
+      type: "packs.pickAndImport";
+      id: string;
+      kind?: LocalPackKind;
     };
 
 /** Messages sent from the React Native host back to the WebView. */
@@ -222,6 +231,21 @@ export type NativeToWebMessage =
   | {
       type: "native.navigate";
       path: string;
+    }
+  | {
+      type: "packs.importProgress";
+      id: string;
+      percent: number;
+      phase: "picking" | "installing";
+      detail?: string;
+    }
+  | {
+      type: "packs.importResult";
+      id: string;
+      ok: boolean;
+      canceled?: boolean;
+      result?: LocalPackImportResult;
+      error?: string;
     };
 
 export const NATIVE_BRIDGE_CALLBACK = "__EIDOLON_ON_NATIVE_MESSAGE__";

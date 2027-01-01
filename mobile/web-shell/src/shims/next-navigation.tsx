@@ -57,6 +57,11 @@ export function normalizeHref(rawHref: string): string {
     pathAndSearch = `/conversations${url.search}`;
   }
 
+  // Mobile-only local assets & story corpus settings page lives under `/settings/assets`.
+  if (url.pathname === "/settings/assets") {
+    return `${pathAndSearch}${url.hash}`;
+  }
+
   for (let i = 0; i < 2; i += 1) {
     const redirected = settingsRedirect(pathAndSearch) ?? playRedirect(pathAndSearch);
     if (!redirected || redirected === pathAndSearch) break;

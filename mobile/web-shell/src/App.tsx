@@ -4,7 +4,6 @@ import NavLayout from "@/app/(app)/(nav)/layout";
 import ConversationsLayout from "@/app/(app)/(nav)/(conversations)/layout";
 import ConversationPage from "@/app/(app)/(nav)/(conversations)/conversation/[characterId]/page";
 import ConversationsHome from "@/app/(app)/(nav)/(conversations)/conversations/page";
-import SettingsLayout from "@/app/(app)/(nav)/settings/layout";
 import ConsentPage from "@/app/(app)/consent/page";
 import LoginPage from "@/app/(app)/login/page";
 import PrivacyPage from "@/app/(app)/privacy/page";
@@ -12,7 +11,6 @@ import TermsPage from "@/app/(app)/terms/page";
 import { AdminEntry } from "@/components/AdminEntry";
 import { AppearanceSettings } from "@/components/AppearanceSettings";
 import { DeleteAccount } from "@/components/DeleteAccount";
-import { LegalFooter } from "@/components/LegalFooter";
 import { MomentsPage } from "@/components/moments/MomentsPage";
 import { OwnKeysSettings } from "@/components/OwnKeysSettings";
 import { PageShell } from "@/components/app/PageShell";
@@ -60,6 +58,11 @@ import {
 } from "./bridge/transportClient";
 import { ExternalAssetSourceSection } from "./components/ExternalAssetSourceSection";
 import { LocalEnhancementKeysSection } from "./components/LocalEnhancementKeysSection";
+import { MobileAboutPage, MobileAboutSettings } from "./components/MobileAboutSettings";
+import {
+  MOBILE_ASSETS_SETTINGS_PATH,
+  MobileSettingsLayout,
+} from "./components/MobileSettingsLayout";
 import { RuntimeModeSection } from "./components/RuntimeModeSection";
 import {
   navigateTo,
@@ -124,21 +127,6 @@ function NotFoundScreen() {
   );
 }
 
-function AboutPage() {
-  return (
-    <PageShell
-      header={<SubpageHeader title={copy.settings.about.site} backHref="/settings/about" />}
-      footer={<LegalFooter />}
-    >
-      <div className="flex flex-col gap-4">
-        <h2 className="text-list-title">{copy.app.name}</h2>
-        <p className="text-body text-muted-foreground">{copy.app.description}</p>
-        <p className="text-meta text-muted-foreground">{copy.settings.about.disclaimer}</p>
-      </div>
-    </PageShell>
-  );
-}
-
 function useRuntimeModeKind(): RuntimeModeKind {
   const inWebView = isNativeWebView();
   const [mode, setMode] = useState<RuntimeModeKind>("local");
@@ -174,7 +162,13 @@ function SettingsRouteContent({ category }: { category: SettingsCategory }) {
     return (
       <SettingsPane category="appearance">
         <AppearanceSettings />
-        {runtimeMode === "local" && <ExternalAssetSourceSection />}
+      </SettingsPane>
+    );
+  }
+  if (category === "about") {
+    return (
+      <SettingsPane category="about">
+        <MobileAboutSettings />
       </SettingsPane>
     );
   }
@@ -202,6 +196,17 @@ function SettingsRouteContent({ category }: { category: SettingsCategory }) {
     );
   }
   return <SettingsCategoryPage category={category} />;
+}
+
+function AssetsSettingsPane() {
+  return (
+    <PageShell
+      header={<SubpageHeader title="素材与剧情" backHref="/settings" isBackNarrowOnly />}
+      isInShell
+    >
+      <ExternalAssetSourceSection />
+    </PageShell>
+  );
 }
 
 function useLocalBarAudioInstalled(): boolean {
@@ -267,12 +272,20 @@ function ShellRoutes() {
     }
   }
 
+  if (pathname === MOBILE_ASSETS_SETTINGS_PATH) {
+    return (
+      <MobileSettingsLayout>
+        <AssetsSettingsPane />
+      </MobileSettingsLayout>
+    );
+  }
+
   if (pathname === "/settings" || pathname.startsWith("/settings/")) {
     const category = settingsCategory(pathname) ?? "profile";
     return (
-      <SettingsLayout>
+      <MobileSettingsLayout>
         <SettingsRouteContent category={category} />
-      </SettingsLayout>
+      </MobileSettingsLayout>
     );
   }
 
@@ -290,7 +303,7 @@ function AppRoutes() {
   if (pathname === "/login") return <LoginPage />;
   if (pathname === "/privacy") return <PrivacyPage />;
   if (pathname === "/terms") return <TermsPage />;
-  if (pathname === "/about") return <AboutPage />;
+  if (pathname === "/about") return <MobileAboutPage />;
 
   if (isInShell(pathname)) {
     return (

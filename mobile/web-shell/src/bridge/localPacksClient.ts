@@ -11,6 +11,8 @@ import {
   type LocalPacksStatus,
 } from "@mobile/engine/localPacks/packTypes";
 
+import { pickAndImportNativePack } from "./transportClient";
+
 export { LOCAL_PACK_FILES_PREFIX, type LocalPackKind, type LocalPacksStatus };
 
 type Listener = (status: LocalPacksStatus) => void;
@@ -153,6 +155,17 @@ export async function importLocalPackFromUrl(
     updateCache(result.status);
   }
   return result;
+}
+
+export async function pickAndImportLocalPackNative(opts?: {
+  kind?: LocalPackKind;
+  onProgress?: (percent: number, phase: "picking" | "installing", detail?: string) => void;
+}): Promise<{ canceled: true } | { canceled: false; result: LocalPackImportResult }> {
+  const outcome = await pickAndImportNativePack(opts);
+  if (!outcome.canceled && outcome.result.status) {
+    updateCache(outcome.result.status);
+  }
+  return outcome;
 }
 
 export async function removeLocalPack(kind: LocalPackKind): Promise<LocalPacksStatus> {

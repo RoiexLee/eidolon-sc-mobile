@@ -20,6 +20,7 @@ import {
   fetchLocalPacksStatus,
   getCachedLocalPacksStatus,
   importLocalPackFromUrl,
+  pickAndImportLocalPackNative,
   removeLocalPack,
   subscribeLocalPacksStatus,
   uploadLocalPackFile,
@@ -97,6 +98,42 @@ export function ExternalAssetSourceSection() {
   }, [inWebView]);
 
   if (!isLocalMode) return null;
+
+  async function handlePickClick() {
+    if (packBusy) return;
+    if (!inWebView) {
+      fileInputRef.current?.click();
+      return;
+    }
+
+    setPackError(null);
+    setPackNotice(null);
+    setPackBusy(true);
+    setPackProgress("正在打开文件选择器…");
+    try {
+      const outcome = await pickAndImportLocalPackNative({
+        onProgress: (percent, phase, detail) => {
+          if (detail) {
+            setPackProgress(detail);
+          } else {
+            setPackProgress(phase === "picking" ? "正在打开文件选择器…" : `正在安装 ${percent}%…`);
+          }
+        },
+      });
+      if (outcome.canceled) return;
+      setPacks(outcome.result.status);
+      const label = outcome.result.installedKinds
+        .map((k) => (k === "stand" ? "立绘包" : k === "audio" ? "酒吧与信件音频包" : "原作剧情库"))
+        .join("、");
+      setPackNotice(`已导入本地${label}，离线即可生效。`);
+      reload();
+    } catch (err) {
+      setPackError(err instanceof Error ? err.message : "导入失败，请确认文件格式正确");
+    } finally {
+      setPackBusy(false);
+      setPackProgress(null);
+    }
+  }
 
   async function handleFileSelected(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -326,7 +363,7 @@ export function ExternalAssetSourceSection() {
               type="button"
               disabled={packBusy}
               aria-busy={packBusy}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => void handlePickClick()}
             >
               {packBusy && <Spinner data-icon="inline-start" aria-hidden />}
               {packProgress ?? "选择本地素材包 / 剧情库导入"}

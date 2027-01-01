@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openNodeSqlite } from "@mobile/engine/db/nodeSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
+import { encodeFloat32Vector } from "@mobile/engine/enhancement/embedding";
 import { tokenizeForFts } from "@mobile/engine/enhancement/memory";
+import type { LocalEnhancementKeys } from "@mobile/engine/enhancement/types";
 import type { LocalLlmSettings } from "@mobile/engine/llm/types";
 import { createNodeLocalPackStore } from "@mobile/engine/localPacks/nodePackStore";
 import {
@@ -414,6 +416,132 @@ describe("storyCorpus & LocalConversationEngine recall_story tool", () => {
       }>;
       const toolMsg = secondMessages.find((m) => m.role === "tool");
       expect(toolMsg?.content).toContain("迈向决赛的约定");
+    } finally {
+      storyDb.close();
+      await store.close();
+    }
+  });
+
+  it("retrieves story references via bare upstream model name + rerank when judge returns 'references'", async () => {
+    const root = makeTempDir("eidolon-story-refs-");
+    const storyFile = path.join(root, "stories-vec.sqlite");
+    createSampleStoriesSqlite(storyFile);
+    const storyDb = openNodeSqlite(storyFile);
+    // Attach an upstream bare-name vector (`Qwen3-Embedding-0.6B`) to passage 0.
+    storyDb.run(
+      `UPDATE episode_passages SET model = ?, embedding = ? WHERE episode_id = ? AND seq = 0`,
+      ["Qwen3-Embedding-0.6B", encodeFloat32Vector([1, 0, 0, 0]), "ep_mano_wing_1"],
+    );
+
+    const userDb = openNodeSqlite(":memory:");
+    const store = new LocalStore(userDb);
+    try {
+      const settings: LocalLlmSettings = {
+        chat: {
+          providerId: "openai",
+          protocol: "openai",
+          baseUrl: "https://mock.llm.local/v1",
+          apiKey: "test-key",
+          model: "gpt-test",
+        },
+      };
+      const enhancementKeys: LocalEnhancementKeys = {
+        judge: {
+          provider: "jev",
+          baseUrl: "https://mock.judge.local/v1",
+          apiKey: "judge-key",
+          model: "jev-test",
+        },
+        embedding: {
+          provider: "siliconflow",
+          baseUrl: "https://mock.embed.local/v1",
+          apiKey: "sf-key",
+          model: "Qwen/Qwen3-Embedding-0.6B",
+        },
+        rerank: {
+          provider: "siliconflow",
+          baseUrl: "https://mock.rerank.local/v1",
+          apiKey: "sf-key",
+          model: "BAAI/bge-reranker-v2-m3",
+        },
+      };
+
+      let embeddedQueryCalled = false;
+      let capturedChatMessages: Array<{ role?: string; content?: string }> = [];
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://mock.judge.local")) {
+          return new Response(
+            JSON.stringify({
+              answers: {
+                needs_retrieval: { noul: 0.95 },
+                recall: { noul: 0.1 },
+                about_producer: { noul: 0.05 },
+                warm: { noul: 0.1 },
+                grateful: { noul: 0.1 },
+                hurt: { noul: 0.01 },
+                hostile: { noul: 0.01 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.startsWith("https://mock.embed.local")) {
+          embeddedQueryCalled = true;
+          return new Response(
+            JSON.stringify({ data: [{ index: 0, embedding: [1, 0, 0, 0] }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.startsWith("https://mock.rerank.local")) {
+          return new Response(
+            JSON.stringify({ results: [{ index: 0, relevance_score: 0.92 }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ role?: string; content?: string }>;
+        };
+        capturedChatMessages = body.messages ?? [];
+        return makeSseResponse([
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content: "<ja>はい、あの舞台のことですね！</ja><zh>嗯，是说那个舞台的事呢！</zh>",
+                },
+              },
+            ],
+          })}\n\n`,
+          "data: [DONE]\n\n",
+        ]);
+      };
+
+      const conv = await store.createConversation("mano");
+      const engine = new LocalConversationEngine({
+        store,
+        getSettings: () => settings,
+        getEnhancementKeys: () => enhancementKeys,
+        getStoryDatabase: () => storyDb,
+        fetchImpl: mockFetch,
+        enableMemoryExtraction: false,
+      });
+
+      const events: Array<{ type: string }> = [];
+      for await (const ev of engine.runTurn(conv.id, "真乃平时也会想起那次大舞台吗？")) {
+        events.push(ev);
+      }
+
+      expect(embeddedQueryCalled).toBe(true);
+      expect(events.some((e) => e.type === "done")).toBe(true);
+      const dynamicSystem = capturedChatMessages
+        .filter((m) => m.role === "system")
+        .map((m) => m.content ?? "")
+        .join("\n");
+      expect(dynamicSystem).toContain("# 回忆与资料");
+      expect(dynamicSystem).toContain("## 剧情");
+      expect(dynamicSystem).toContain("迈向决赛的约定");
     } finally {
       storyDb.close();
       await store.close();

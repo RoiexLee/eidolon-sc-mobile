@@ -94,6 +94,11 @@ function buildIdolIdToCharIdMap(): Map<number, string> {
 
 export interface NativeLocalPackStore extends LocalPackProvider {
   getStoryDatabase(): SqlDatabase | null;
+  /** Opens the native OS file picker and installs the picked pack directly from disk (no WebView base64 IPC). */
+  pickAndImportFromDevice(opts?: {
+    kind?: LocalPackKind;
+    onProgress?: (percent: number, phase: "picking" | "installing", detail?: string) => void;
+  }): Promise<{ canceled: true } | { canceled: false; result: LocalPackImportResult }>;
   close(): void;
 }
 
@@ -247,6 +252,11 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
     stagedFile: File,
     filename: string,
     hintKind?: LocalPackKind,
+    opts?: {
+      /** When true, copies SQLite instead of moving the caller's picked file so original stays untouched. */
+      preserveSource?: boolean;
+      onProgress?: (percent: number, detail?: string) => void;
+    },
   ): Promise<LocalPackImportResult> => {
     if (!stagedFile.exists) {
       throw new LocalPackError("未找到待安装的素材文件", 400);
@@ -273,14 +283,29 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       isSqliteHeader(header);
 
     if (looksSqlite && isSqliteHeader(header)) {
-      const stagedName = stagedFile.uri.split("/").pop() || "staged.sqlite";
+      opts?.onProgress?.(20, "正在校验剧情库…");
+      let workingFile = stagedFile;
+      let tempCopy: File | null = null;
+      if (opts?.preserveSource) {
+        ensureDir(stagingDir);
+        uploadSeq += 1;
+        tempCopy = new File(stagingDir, `pick_${Date.now().toString(36)}_${uploadSeq}.sqlite`);
+        await stagedFile.copy(tempCopy, { overwrite: true });
+        workingFile = tempCopy;
+      }
+
+      const workingName = workingFile.uri.split("/").pop() || "staged.sqlite";
+      const workingDirUri = workingFile.uri.slice(0, workingFile.uri.lastIndexOf("/"));
       let probe: SqlDatabase | null = null;
       try {
-        probe = openExpoSqliteAt(stagedName, stagingDir.uri);
+        probe = openExpoSqliteAt(workingName, workingDirUri);
         const inspected = inspectStoryDatabase(probe);
         if (!inspected.valid) {
           throw new LocalPackError(inspected.reason || "不是有效的 Eidolon 剧情库文件", 422);
         }
+      } catch (err) {
+        if (tempCopy) safeDeleteFile(tempCopy);
+        throw err;
       } finally {
         try {
           probe?.close();
@@ -289,14 +314,16 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
         }
       }
 
+      opts?.onProgress?.(75, "正在安装剧情库…");
       closeStoryDb();
       ensureDir(storiesDir);
       safeDeleteFile(storiesDbFile);
       safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-wal`));
       safeDeleteFile(new File(storiesDir, `${STORIES_DB_NAME}-shm`));
-      await stagedFile.move(storiesDbFile, { overwrite: true });
+      await workingFile.move(storiesDbFile, { overwrite: true });
       saveTimestamps({ stories: new Date().toISOString() });
       const status = refreshStatus();
+      opts?.onProgress?.(100, "安装完成");
       return { kind: "stories", installedKinds: ["stories"], status };
     }
 
@@ -360,6 +387,7 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
 
     const CHUNK_SIZE = 1024 * 1024;
     const inHandle = stagedFile.open(FileMode.ReadOnly);
+    let lastReportedPercent = -1;
     try {
       let readTotal = 0;
       while (readTotal < totalSize) {
@@ -372,6 +400,13 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
           unzipper.push(chunk, isFinal);
         } catch {
           throw new LocalPackError("无法解压该 ZIP 素材包，请确认文件完整未损坏", 422);
+        }
+        if (opts?.onProgress) {
+          const pct = Math.min(98, Math.round((readTotal / totalSize) * 98));
+          if (pct !== lastReportedPercent && (pct - lastReportedPercent >= 2 || isFinal)) {
+            lastReportedPercent = pct;
+            opts.onProgress(pct, `正在解压 ${pct}%（已解出 ${extractedFiles} 个文件）…`);
+          }
         }
       }
       if (streamErr) throw streamErr;
@@ -401,6 +436,7 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
     }
     saveTimestamps(tsUpdates);
     const status = refreshStatus();
+    opts?.onProgress?.(100, "安装完成");
     const installedKinds = Array.from(extractedKinds) as LocalPackKind[];
     return {
       kind: installedKinds[0],
@@ -504,6 +540,31 @@ export function createNativeLocalPackStore(): NativeLocalPackStore {
       } finally {
         safeDeleteFile(target);
       }
+    },
+
+    async pickAndImportFromDevice(opts) {
+      opts?.onProgress?.(0, "picking", "正在打开系统文件选择器…");
+      const picked = await File.pickFileAsync({
+        multipleFiles: false,
+      });
+      if (picked.canceled || !picked.result) {
+        return { canceled: true };
+      }
+      const selectedFile = picked.result;
+      const filename =
+        selectedFile.uri.split("/").pop()?.split("?")[0] || "pack.zip";
+      opts?.onProgress?.(2, "installing", "开始读取并安装素材包…");
+      const result = await installFromStagedFile(
+        selectedFile,
+        decodeURIComponent(filename),
+        opts?.kind,
+        {
+          preserveSource: true,
+          onProgress: (percent, detail) =>
+            opts?.onProgress?.(percent, "installing", detail),
+        },
+      );
+      return { canceled: false, result };
     },
 
     async removePack(kind): Promise<LocalPacksStatus> {

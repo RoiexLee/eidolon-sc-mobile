@@ -23,6 +23,7 @@ vi.mock("@mobile/adapters/readAloud.native", () => ({
 }));
 vi.mock("@mobile/runtime/engineContainer", () => ({
   handleLocalApiRequest: vi.fn(),
+  pickAndImportLocalPackNative: vi.fn(),
   switchAppModeWithReset: vi.fn(),
 }));
 vi.mock("@mobile/runtime/storage", () => ({
@@ -1026,6 +1027,82 @@ describe("NativeBridgeHost", () => {
       id: "ogg_miss",
       dataUri: null,
     });
+
+    host.dispose();
+  });
+
+  it("bridges packs.pickAndImport progress and result messages", async () => {
+    const sent: NativeToWebMessage[] = [];
+    const pickMock = vi.fn(
+      async (opts?: {
+        onProgress?: (percent: number, phase: "picking" | "installing", detail?: string) => void;
+      }) => {
+        opts?.onProgress?.(45, "installing", "正在解压 45%…");
+        return {
+          canceled: false as const,
+          result: {
+            kind: "stories" as const,
+            installedKinds: ["stories" as const],
+            status: {
+              stand: {
+                installed: false,
+                fileCount: 0,
+                totalBytes: 0,
+                characterIds: [],
+                idolIds: [],
+                outfitCount: 0,
+                updatedAt: null,
+              },
+              audio: {
+                installed: false,
+                fileCount: 0,
+                totalBytes: 0,
+                barTrackCount: 0,
+                barSfxCount: 0,
+                letterMusicCount: 0,
+                hasM4a: false,
+                updatedAt: null,
+              },
+              stories: {
+                installed: true,
+                episodeCount: 8114,
+                characterCount: 29,
+                totalBytes: 194000000,
+                hasVectors: true,
+                vectorModel: "Qwen3-Embedding-0.6B",
+                updatedAt: "2027-01-01T00:00:00Z",
+              },
+            },
+          },
+        };
+      },
+    );
+
+    const host = createNativeBridgeHost({
+      send: (m) => sent.push(m),
+      getAppMode: () => "local",
+      pickAndImportLocalPackNative: pickMock,
+    });
+
+    host.handleMessage({ type: "packs.pickAndImport", id: "pack_1" });
+    await flushMicrotasks();
+
+    expect(pickMock).toHaveBeenCalledTimes(1);
+    expect(sent).toContainEqual({
+      type: "packs.importProgress",
+      id: "pack_1",
+      percent: 45,
+      phase: "installing",
+      detail: "正在解压 45%…",
+    });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "packs.importResult",
+        id: "pack_1",
+        ok: true,
+        canceled: false,
+      }),
+    );
 
     host.dispose();
   });

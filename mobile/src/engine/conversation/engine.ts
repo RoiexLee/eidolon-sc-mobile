@@ -52,6 +52,8 @@ import {
 } from "@mobile/engine/enhancement/memory";
 import { hasUsableRerankConfig } from "@mobile/engine/enhancement/rerank";
 import {
+  buildFtsMemoryQuery,
+  buildMemoryQuery,
   formatMemoriesForPrompt,
   retrieveMemoriesForTurn,
 } from "@mobile/engine/enhancement/retrieval";
@@ -102,9 +104,11 @@ import {
 import { formatCharacterScheduleForPrompt } from "@mobile/engine/schedule/schedule";
 import type { ServiceStatusTracker } from "@mobile/engine/serviceStatus";
 import {
+  formatStoryReferencesPrompt,
   hasStoriesForCharacter,
   RECALL_STORY_TOOL,
   recallStoryForCharacter,
+  retrieveStoryReferencesForTurn,
 } from "@mobile/engine/stories/storyCorpus";
 
 export const MAX_INPUT_LENGTH = 2000;
@@ -752,23 +756,50 @@ export class LocalConversationEngine {
       }
     }
 
-    // Strict upstream memory retrieval: returns [] with zero requests unless BOTH Embedding & Rerank
-    // are configured, and strictly fails closed ([]) if Rerank fails or Judge returned "nothing".
-    const retrievedMemories = await retrieveMemoriesForTurn({
-      store: this.store,
-      userText: trimmed,
-      prevCharReply: findPrevCharReply(judgeAndMemoryHistory),
-      judgeDecision: retrievalDecision,
-      embeddingConfig: enhancementKeys?.embedding,
-      rerankConfig: enhancementKeys?.rerank,
-      fetchImpl: effectiveFetch,
-      signal: opts?.signal,
-      statusTracker: effectiveStatusTracker,
-    });
+    // Strict upstream memory retrieval + optional story reference retrieval (`need === "references"`).
+    const prevCharReply = findPrevCharReply(judgeAndMemoryHistory);
+    const shouldRetrieveStoryRefs = Boolean(
+      storyDb &&
+        hasCharacterStories &&
+        !preRecalledStoryBlock &&
+        retrievalDecision === "references",
+    );
+
+    const [retrievedMemories, retrievedStoryRefs] = await Promise.all([
+      retrieveMemoriesForTurn({
+        store: this.store,
+        userText: trimmed,
+        prevCharReply,
+        judgeDecision: retrievalDecision,
+        embeddingConfig: enhancementKeys?.embedding,
+        rerankConfig: enhancementKeys?.rerank,
+        fetchImpl: effectiveFetch,
+        signal: opts?.signal,
+        statusTracker: effectiveStatusTracker,
+      }),
+      shouldRetrieveStoryRefs
+        ? retrieveStoryReferencesForTurn({
+            db: storyDb!,
+            characterId: character.id,
+            query: buildMemoryQuery(prevCharReply, trimmed),
+            ftsQuery: buildFtsMemoryQuery(prevCharReply, trimmed),
+            embeddingConfig: enhancementKeys?.embedding,
+            rerankConfig: enhancementKeys?.rerank,
+            fetchImpl: effectiveFetch,
+            signal: opts?.signal,
+            statusTracker: effectiveStatusTracker,
+          }).catch(() => [])
+        : Promise.resolve([]),
+    ]);
 
     if (opts?.signal?.aborted) {
       return;
     }
+
+    const storyReferencesBlock =
+      retrievedStoryRefs.length > 0
+        ? formatStoryReferencesPrompt(retrievedStoryRefs)
+        : null;
 
     const memoriesBlock =
       retrievedMemories.length > 0
@@ -857,6 +888,8 @@ export class LocalConversationEngine {
       const extraDynamic: string[] = [];
       if (preRecalledStoryBlock) {
         extraDynamic.push(preRecalledStoryBlock);
+      } else if (storyReferencesBlock) {
+        extraDynamic.push(storyReferencesBlock);
       }
       if (params.withToolHint) {
         extraDynamic.push(LOOK_UP_BOTH_HINT);

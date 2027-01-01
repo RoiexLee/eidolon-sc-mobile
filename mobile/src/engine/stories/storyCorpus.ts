@@ -34,6 +34,11 @@ export const RECALL_EPISODES = 2;
 export const RECALL_EPISODE_CHARS = 3000;
 export const STORY_CANDIDATES_LIMIT = 12;
 export const STORY_HYBRID_MULTIPLIER = 2;
+export const STORY_REFERENCES_MAX = 5;
+export const STORY_REFERENCES_FALLBACK = 3;
+
+const STORY_REFERENCE_GUIDE =
+  "「剧情」是你亲身经历过的原作剧情，可以像回忆往事一样自然地提起，不要照搬台词。";
 
 const CANON_RULE =
   "剧情里没有记录制作人当时选了哪个选项，不要断言制作人当时说了什么或选了什么。";
@@ -624,4 +629,143 @@ export async function recallStoryForCharacter(params: RecallStoryParams): Promis
 
   const catalog = getCharacterStoryCatalog(params.db, params.characterId);
   return formatRecallPrompt(asked, episodes, catalog);
+}
+
+/** Formats retrieved story passages under upstream `retrieval.py:ReferenceSources.prompt` heading. */
+export function formatStoryReferencesPrompt(passages: readonly StoryPassageHit[]): string {
+  if (passages.length === 0) return "";
+  const lines = [
+    "# 回忆与资料",
+    "下面是和制作人这句话可能有关的内容，按相关程度排列，和话题无关的可以忽略。",
+    `- ${STORY_REFERENCE_GUIDE}${CANON_RULE}`,
+  ];
+  for (const passage of passages) {
+    lines.push("", "## 剧情", passage.text);
+  }
+  return lines.join("\n");
+}
+
+export interface RetrieveStoryReferencesParams {
+  db: SqlDatabase;
+  characterId: string;
+  query: string;
+  ftsQuery?: string;
+  embeddingConfig?: LocalEmbeddingConfig | null;
+  rerankConfig?: LocalRerankConfig | null;
+  queryVector?: readonly number[] | null;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  recordServiceStatus?: (service: StatusService, ok: boolean) => void;
+  statusTracker?: Pick<ServiceStatusTracker, "record">;
+}
+
+/**
+ * Upstream `Retrieval._references` for `need === "references"` turns:
+ * searches story corpus via hybrid RRF (FTS5 + matching stored vectors) and reranks candidates
+ * against `getRerankThresholds(model).references`, returning up to 5 relevant passages (or
+ * top-3 by RRF score if reranking fails, matching `retrieval.py:_references`).
+ * Strictly returns `[]` when Rerank is not configured so casual turns never inject unthresholded
+ * story text.
+ */
+export async function retrieveStoryReferencesForTurn(
+  params: RetrieveStoryReferencesParams,
+): Promise<StoryPassageHit[]> {
+  if (!hasUsableRerankConfig(params.rerankConfig, params.embeddingConfig?.apiKey)) {
+    return [];
+  }
+  const query = params.query.trim();
+  const ftsQueryText = (params.ftsQuery ?? params.query).trim();
+  if (!query) return [];
+
+  const fetchLimit = STORY_CANDIDATES_LIMIT * STORY_HYBRID_MULTIPLIER;
+  const ftsHits = ftsQueryText
+    ? searchStoryPassagesByText(params.db, ftsQueryText, params.characterId, fetchLimit)
+    : [];
+
+  let vecHits: StoryPassageHit[] = [];
+  if (hasUsableEmbeddingConfig(params.embeddingConfig)) {
+    const rawModel = params.embeddingConfig.model.trim();
+    const bareModel = rawModel.includes("/") ? rawModel.split("/").pop() ?? "" : rawModel;
+    const modelKeys = Array.from(
+      new Set(
+        [embeddingModelKey(params.embeddingConfig), rawModel, bareModel].filter(Boolean),
+      ),
+    );
+    const hasMatchingVec =
+      params.db.get<{ ok: number }>(
+        `SELECT 1 AS ok FROM episode_passages
+         WHERE model IN (${modelKeys.map(() => "?").join(", ")})
+           AND embedding IS NOT NULL AND length(embedding) > 0
+         LIMIT 1`,
+        modelKeys,
+      ) !== null;
+
+    if (hasMatchingVec) {
+      let queryVec = params.queryVector ?? null;
+      if (!queryVec || queryVec.length === 0) {
+        try {
+          const embedded = await embedTexts(params.embeddingConfig, [query], "query", {
+            fetchImpl: params.fetchImpl,
+            signal: params.signal,
+            recordServiceStatus: params.recordServiceStatus,
+            statusTracker: params.statusTracker,
+          });
+          queryVec = embedded[0] ?? null;
+        } catch {
+          queryVec = null;
+        }
+      }
+      if (queryVec && queryVec.length > 0) {
+        vecHits = searchStoryPassagesByVector(
+          params.db,
+          queryVec,
+          modelKeys,
+          params.characterId,
+          fetchLimit,
+        );
+      }
+    }
+  }
+
+  const fused = rrfFuseWeighted<StoryPassageHit>(
+    [vecHits, ftsHits],
+    (hit) => `${hit.episodeId}#${hit.seq}`,
+    {
+      k: RRF_K,
+      weights: [VECTOR_RRF_WEIGHT, FTS_RRF_WEIGHT],
+      limit: STORY_CANDIDATES_LIMIT,
+    },
+  );
+  const candidates = fused.map((entry) => ({
+    ...entry.item,
+    score: entry.score,
+  }));
+  if (candidates.length === 0) return [];
+
+  try {
+    const ranked = await rerankDocuments(
+      params.rerankConfig,
+      query,
+      candidates.map((c) => c.text),
+      candidates.length,
+      {
+        embeddingFallbackKey: params.embeddingConfig?.apiKey,
+        fetchImpl: params.fetchImpl,
+        signal: params.signal,
+        recordServiceStatus: params.recordServiceStatus,
+        statusTracker: params.statusTracker,
+      },
+    );
+    const threshold = getRerankThresholds(resolveRerankModel(params.rerankConfig)).references;
+    const kept: StoryPassageHit[] = [];
+    for (const hit of ranked) {
+      if (hit.relevanceScore < threshold) continue;
+      const cand = candidates[hit.index];
+      if (cand) kept.push({ ...cand, score: hit.relevanceScore });
+      if (kept.length >= STORY_REFERENCES_MAX) break;
+    }
+    return kept;
+  } catch {
+    return candidates.slice(0, STORY_REFERENCES_FALLBACK);
+  }
 }

@@ -10,6 +10,10 @@ import {
   createNativeLocalPackStore,
   type NativeLocalPackStore,
 } from "@mobile/adapters/localPacks.native";
+import type {
+  LocalPackImportResult,
+  LocalPackKind,
+} from "@mobile/engine/localPacks/packTypes";
 import { LocalConversationEngine } from "@mobile/engine/conversation/engine";
 import { openExpoSqlite } from "@mobile/engine/db/expoSqliteAdapter";
 import { LocalStore } from "@mobile/engine/db/store";
@@ -152,6 +156,21 @@ export async function getOrCreateLocalStore(): Promise<LocalStore> {
   }
   ensureRouter();
   return store!;
+}
+
+/** Opens the native OS file picker and installs a local asset pack directly on disk. */
+export async function pickAndImportLocalPackNative(opts?: {
+  kind?: LocalPackKind;
+  onProgress?: (percent: number, phase: "picking" | "installing", detail?: string) => void;
+}): Promise<{ canceled: true } | { canceled: false; result: LocalPackImportResult }> {
+  if (pendingDispose) {
+    await pendingDispose;
+  }
+  ensureRouter();
+  if (!packStore) {
+    throw new Error("本地素材包存储未初始化");
+  }
+  return packStore.pickAndImportFromDevice(opts);
 }
 
 /** Dispatches an in-process `/api/*` request to the lazy-initialized LocalRouter. */

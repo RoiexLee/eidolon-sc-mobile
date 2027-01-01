@@ -68,6 +68,9 @@ export function saveLocalAssetSourceUrl(raw: string | null): string | null {
       // Ignore storage write errors in restricted browsing modes.
     }
   }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("eidolon:asset-source-changed"));
+  }
   return checked.url;
 }
 
@@ -78,6 +81,9 @@ export function clearLocalAssetSourceUrl(): void {
     localStorage.removeItem(LOCAL_ASSET_SOURCE_STORAGE_KEY);
   } catch {
     // Ignore storage removal errors in restricted browsing modes.
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("eidolon:asset-source-changed"));
   }
 }
 

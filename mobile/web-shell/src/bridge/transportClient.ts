@@ -4,6 +4,8 @@
 import {
   NATIVE_BRIDGE_CALLBACK,
   type LocalEnhancementKeys,
+  type LocalPackImportResult,
+  type LocalPackKind,
   type NativeToWebMessage,
   type RuntimeModeKind,
   type RuntimeModeSnapshot,
@@ -329,4 +331,43 @@ export function transcodeNativeOgg(url: string): Promise<string | null> {
 
   inflightOgg.set(trimmed, promise);
   return promise;
+}
+
+/**
+ * Opens the native OS file picker (`expo-file-system` `File.pickFileAsync`) and installs
+ * a local `.zip` or `.sqlite` pack directly on disk without tunneling bytes over WebView IPC.
+ */
+export function pickAndImportNativePack(opts?: {
+  kind?: LocalPackKind;
+  onProgress?: (percent: number, phase: "picking" | "installing", detail?: string) => void;
+}): Promise<{ canceled: true } | { canceled: false; result: LocalPackImportResult }> {
+  if (!isNativeWebView()) {
+    return Promise.reject(new Error("Not inside native WebView"));
+  }
+  const id = nextRequestId("pack");
+  return new Promise((resolve, reject) => {
+    const offProgress = onNativeMessageType("packs.importProgress", (msg) => {
+      if (msg.id !== id) return;
+      opts?.onProgress?.(msg.percent, msg.phase, msg.detail);
+    });
+    const offResult = onNativeMessageType("packs.importResult", (msg) => {
+      if (msg.id !== id) return;
+      offProgress();
+      offResult();
+      if (!msg.ok) {
+        reject(new Error(msg.error || "导入素材包失败"));
+        return;
+      }
+      if (msg.canceled || !msg.result) {
+        resolve({ canceled: true });
+        return;
+      }
+      resolve({ canceled: false, result: msg.result });
+    });
+    postToNative({
+      type: "packs.pickAndImport",
+      id,
+      ...(opts?.kind ? { kind: opts.kind } : {}),
+    });
+  });
 }
