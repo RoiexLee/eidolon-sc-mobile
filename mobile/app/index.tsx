@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppState,
   BackHandler,
+  Dimensions,
+  Keyboard,
   Linking,
   Platform,
   StyleSheet,
   useColorScheme,
   View,
+  type KeyboardEvent,
 } from "react-native";
 import { useSafeAreaInsets, type EdgeInsets } from "react-native-safe-area-context";
 import {
@@ -44,12 +47,15 @@ function buildNativeMessageScript(msg: NativeToWebMessage): string {
   return `(function(){try{var fn=window[${JSON.stringify(NATIVE_BRIDGE_CALLBACK)}];if(typeof fn==="function"){fn(JSON.parse(${serialized}));}}catch(_e){}})();true;`;
 }
 
-function buildSafeAreaScript(insets: EdgeInsets): string {
+function buildSafeAreaScript(insets: EdgeInsets, keyboardOpen = false): string {
   const top = Math.max(0, Math.round(insets.top));
-  const bottom = Math.max(0, Math.round(insets.bottom));
+  const bottom = keyboardOpen ? 0 : Math.max(0, Math.round(insets.bottom));
   const left = Math.max(0, Math.round(insets.left));
   const right = Math.max(0, Math.round(insets.right));
-  return `(function(){var r=document.documentElement;if(!r)return;r.style.setProperty("--eidolon-safe-top","${top}px");r.style.setProperty("--eidolon-safe-bottom","${bottom}px");r.style.setProperty("--eidolon-safe-left","${left}px");r.style.setProperty("--eidolon-safe-right","${right}px");})();true;`;
+  const kbAttr = keyboardOpen
+    ? `r.dataset.mobileKeyboard="1";`
+    : `delete r.dataset.mobileKeyboard;`;
+  return `(function(){var r=document.documentElement;if(!r)return;r.style.setProperty("--eidolon-safe-top","${top}px");r.style.setProperty("--eidolon-safe-bottom","${bottom}px");r.style.setProperty("--eidolon-safe-left","${left}px");r.style.setProperty("--eidolon-safe-right","${right}px");${kbAttr}if(window.scrollY!==0||r.scrollTop!==0){window.scrollTo(0,0);}})();true;`;
 }
 
 function originOf(url: string | null): string | null {
@@ -68,6 +74,47 @@ export default function WebViewShellScreen() {
   const canGoBackRef = useRef(false);
   const hasLoadedOnceRef = useRef(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  useEffect(() => {
+    const computeHeight = (event: KeyboardEvent): number => {
+      const end = event.endCoordinates;
+      if (!end) return 0;
+      const screenH = Dimensions.get("screen").height;
+      if (typeof end.screenY === "number" && end.screenY > 0 && screenH > 0) {
+        return Math.max(0, Math.round(screenH - end.screenY));
+      }
+      return Math.max(0, Math.round(end.height ?? 0));
+    };
+
+    if (Platform.OS === "ios") {
+      const onShow = Keyboard.addListener("keyboardWillShow", (e) => {
+        setKeyboardHeight(computeHeight(e));
+      });
+      const onChange = Keyboard.addListener("keyboardWillChangeFrame", (e) => {
+        setKeyboardHeight(computeHeight(e));
+      });
+      const onHide = Keyboard.addListener("keyboardWillHide", () => {
+        setKeyboardHeight(0);
+      });
+      return () => {
+        onShow.remove();
+        onChange.remove();
+        onHide.remove();
+      };
+    }
+
+    const onDidShow = Keyboard.addListener("keyboardDidShow", (e) => {
+      setKeyboardHeight(Math.max(0, Math.round(e.endCoordinates?.height ?? 0)));
+    });
+    const onDidHide = Keyboard.addListener("keyboardDidHide", () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      onDidShow.remove();
+      onDidHide.remove();
+    };
+  }, []);
 
   const devUrl = useMemo(() => {
     const raw = process.env.EXPO_PUBLIC_WEB_DEV_URL?.trim();
@@ -160,12 +207,16 @@ export default function WebViewShellScreen() {
     };
   }, []);
 
-  const safeAreaScript = useMemo(() => buildSafeAreaScript(insets), [insets]);
+  const initialSafeAreaScript = useMemo(() => buildSafeAreaScript(insets, false), [insets]);
+  const liveSafeAreaScript = useMemo(
+    () => buildSafeAreaScript(insets, keyboardHeight > 0),
+    [insets, keyboardHeight],
+  );
 
   useEffect(() => {
     if (!assetsReady) return;
-    webViewRef.current?.injectJavaScript(safeAreaScript);
-  }, [assetsReady, safeAreaScript]);
+    webViewRef.current?.injectJavaScript(liveSafeAreaScript);
+  }, [assetsReady, liveSafeAreaScript]);
 
   useEffect(() => {
     if (Platform.OS !== "android") return;
@@ -189,7 +240,7 @@ export default function WebViewShellScreen() {
 
   const handleLoadEnd = useCallback(() => {
     hasLoadedOnceRef.current = true;
-    webViewRef.current?.injectJavaScript(safeAreaScript);
+    webViewRef.current?.injectJavaScript(liveSafeAreaScript);
     const pendingRoute = pendingNotifyRouteRef.current;
     if (pendingRoute) {
       pendingNotifyRouteRef.current = null;
@@ -197,7 +248,7 @@ export default function WebViewShellScreen() {
         buildNativeMessageScript({ type: "native.navigate", path: pendingRoute }),
       );
     }
-  }, [safeAreaScript]);
+  }, [liveSafeAreaScript]);
 
   const handleShouldStartLoadWithRequest = useCallback(
     (request: ShouldStartLoadRequest): boolean => {
@@ -294,8 +345,10 @@ export default function WebViewShellScreen() {
 
   const bg = isDark ? "#0a0a0a" : "#ffffff";
 
+  const iosKeyboardInset = Platform.OS === "ios" ? keyboardHeight : 0;
+
   return (
-    <View style={[styles.container, { backgroundColor: bg }]}>
+    <View style={[styles.container, { backgroundColor: bg, paddingBottom: iosKeyboardInset }]}>
       {assetsReady ? (
         <WebView<object>
           key={reloadNonce}
@@ -310,10 +363,14 @@ export default function WebViewShellScreen() {
           mediaPlaybackRequiresUserAction={false}
           contentInsetAdjustmentBehavior="never"
           automaticallyAdjustContentInsets={false}
+          automaticallyAdjustsScrollIndicatorInsets={false}
           overScrollMode="never"
           bounces={false}
+          scrollEnabled={false}
+          hideKeyboardAccessoryView
+          removeIosKeyboardObserver
           allowsBackForwardNavigationGestures
-          injectedJavaScriptBeforeContentLoaded={safeAreaScript}
+          injectedJavaScriptBeforeContentLoaded={initialSafeAreaScript}
           onMessage={handleMessage}
           onLoadEnd={handleLoadEnd}
           onNavigationStateChange={handleNavigationStateChange}

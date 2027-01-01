@@ -63,6 +63,7 @@ const config: ExpoConfig = {
     package: "com.roiexlee.eidolonsc.mobile",
     versionCode: buildNumber,
     allowBackup: false,
+    softwareKeyboardLayoutMode: "resize",
     adaptiveIcon: {
       foregroundImage: "./assets/icon.png",
       backgroundColor: "#1c2a4a",

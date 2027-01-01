@@ -86,6 +86,7 @@ import {
   useRouter,
   useSearchParams,
 } from "./shims/next-navigation";
+import { applyMobileRouteAttributes, installMobileViewportShim } from "./shims/mobileViewport";
 import { parseOAuthStartHref } from "./shims/signIn";
 
 type SearchObject = Record<string, string | string[] | undefined>;
@@ -483,6 +484,9 @@ function ShellRoutes() {
 
 function AppRoutes() {
   const pathname = usePathname();
+  useEffect(() => {
+    applyMobileRouteAttributes(pathname);
+  }, [pathname]);
 
   if (pathname === "/consent") return <ConsentPage />;
   if (pathname === "/login") {
@@ -510,6 +514,7 @@ function AppRoutes() {
 
 export function App() {
   useEffect(() => {
+    const offViewport = installMobileViewportShim();
     const offNavigate = onNativeMessageType("native.navigate", (msg) => {
       if (typeof msg.path === "string" && msg.path.startsWith("/")) {
         navigateTo(msg.path);
@@ -525,6 +530,7 @@ export function App() {
     if (!hasEnhancement && !storedAssetSource) {
       return () => {
         offNavigate();
+        offViewport();
       };
     }
 
@@ -549,6 +555,7 @@ export function App() {
     return () => {
       active = false;
       offNavigate();
+      offViewport();
     };
   }, []);
 

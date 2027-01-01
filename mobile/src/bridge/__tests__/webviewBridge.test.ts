@@ -406,4 +406,177 @@ describe("WebView shell bridge modules (P0-02, P1-03, P1-06b)", () => {
     expect(await failRes.json()).toEqual({ detail: "开发登录已关闭" });
     expect(env.getPathname()).toBe("/login");
   });
+
+  it("classifies Option A mobile primary tabs vs secondary subpages and syncs root dataset attributes", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const dataset: Record<string, string | undefined> = {};
+    g.document = { documentElement: { dataset } };
+
+    const mod = (await import(webShellModulePath("shims/mobileViewport.ts"))) as {
+      classifyMobileRoute: (pathname: string) => { isSubpage: boolean; isConversation: boolean };
+      applyMobileRouteAttributes: (pathname: string) => { isSubpage: boolean; isConversation: boolean };
+    };
+
+    // Primary 4 top-level tabs show bottom dock.
+    for (const tabPath of ["/conversations", "/moments", "/play", "/settings", "/settings/"]) {
+      expect(mod.classifyMobileRoute(tabPath)).toEqual({ isSubpage: false, isConversation: false });
+    }
+
+    // Conversation detail is a secondary subpage + conversation.
+    expect(mod.classifyMobileRoute("/conversation/mano")).toEqual({
+      isSubpage: true,
+      isConversation: true,
+    });
+    expect(mod.classifyMobileRoute("/conversation/rinze?c=hist-1")).toEqual({
+      isSubpage: true,
+      isConversation: true,
+    });
+
+    // Settings & Play subpages are secondary subpages (non-conversation).
+    for (const subPath of [
+      "/settings/profile",
+      "/settings/own-keys",
+      "/settings/assets",
+      "/settings/sign-in",
+      "/play/gifts",
+      "/play/achievements",
+      "/play/calendar",
+      "/play/cycles",
+      "/play/bar",
+    ]) {
+      expect(mod.classifyMobileRoute(subPath)).toEqual({
+        isSubpage: true,
+        isConversation: false,
+      });
+    }
+
+    // Out-of-shell standalone pages are not marked as shell subpages.
+    for (const standalonePath of ["/login", "/consent", "/privacy", "/terms", "/about", "/about/mobile"]) {
+      expect(mod.classifyMobileRoute(standalonePath)).toEqual({
+        isSubpage: false,
+        isConversation: false,
+      });
+    }
+
+    // Root <html> dataset synchronization.
+    mod.applyMobileRouteAttributes("/conversation/mano");
+    expect(dataset.mobileSubpage).toBe("1");
+    expect(dataset.mobileInConversation).toBe("1");
+
+    mod.applyMobileRouteAttributes("/settings/own-keys");
+    expect(dataset.mobileSubpage).toBe("1");
+    expect(dataset.mobileInConversation).toBeUndefined();
+
+    mod.applyMobileRouteAttributes("/conversations");
+    expect(dataset.mobileSubpage).toBeUndefined();
+    expect(dataset.mobileInConversation).toBeUndefined();
+  });
+
+  it("locks outer window scroll and keeps pinned message viewport at bottom on keyboard resize", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const docListeners = new Map<string, Set<(event: unknown) => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    const vvListeners = new Map<string, Set<() => void>>();
+
+    class FakeHTMLElement {
+      scrollHeight = 1200;
+      clientHeight = 600;
+      scrollTop = 600;
+      constructor(private readonly slot: string) {}
+      getAttribute(name: string) {
+        return name === "data-slot" ? this.slot : null;
+      }
+    }
+
+    const viewport = new FakeHTMLElement("message-scroller-viewport");
+    const scrollToCalls: Array<[number, number]> = [];
+
+    const fakeDoc = {
+      documentElement: { scrollTop: 48, dataset: {} as Record<string, string | undefined> },
+      body: {},
+      querySelector: (selector: string) =>
+        selector === '[data-slot="message-scroller-viewport"]' ? viewport : null,
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (event: unknown) => void) => {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+
+    const fakeWin = {
+      innerHeight: 844,
+      scrollY: 48,
+      scrollTo: (x: number, y: number) => {
+        scrollToCalls.push([x, y]);
+        fakeWin.scrollY = y;
+        fakeDoc.documentElement.scrollTop = y;
+      },
+      addEventListener: (type: string, fn: () => void) => {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        winListeners.get(type)?.delete(fn);
+      },
+      visualViewport: {
+        addEventListener: (type: string, fn: () => void) => {
+          if (!vvListeners.has(type)) vvListeners.set(type, new Set());
+          vvListeners.get(type)!.add(fn);
+        },
+        removeEventListener: (type: string, fn: () => void) => {
+          vvListeners.get(type)?.delete(fn);
+        },
+      },
+    };
+
+    const origHTMLElement = g.HTMLElement;
+    const origRAF = g.requestAnimationFrame;
+    const origCancelRAF = g.cancelAnimationFrame;
+
+    g.HTMLElement = FakeHTMLElement;
+    g.document = fakeDoc;
+    g.window = fakeWin;
+    g.requestAnimationFrame = (cb: () => void) => {
+      cb();
+      return 1;
+    };
+    g.cancelAnimationFrame = () => {};
+
+    try {
+      const mod = (await import(webShellModulePath("shims/mobileViewport.ts"))) as {
+        installMobileViewportShim: () => () => void;
+      };
+      const cleanup = mod.installMobileViewportShim();
+
+      // Simulate keyboard shrinking height from 844 -> 500 while pinned to bottom.
+      fakeWin.innerHeight = 500;
+      viewport.clientHeight = 260;
+      for (const fn of winListeners.get("resize") ?? []) fn();
+
+      expect(scrollToCalls).toContainEqual([0, 0]);
+      expect(viewport.scrollTop).toBe(1200);
+
+      // Simulate user scrolling up into message history (distance > 96px): next resize must not snap back down.
+      viewport.scrollTop = 200;
+      for (const fn of docListeners.get("scroll") ?? []) fn({ target: viewport });
+
+      fakeWin.innerHeight = 460;
+      viewport.clientHeight = 220;
+      for (const fn of winListeners.get("resize") ?? []) fn();
+      expect(viewport.scrollTop).toBe(200);
+
+      cleanup();
+      expect(docListeners.get("scroll")?.size ?? 0).toBe(0);
+      expect(winListeners.get("resize")?.size ?? 0).toBe(0);
+    } finally {
+      if (origHTMLElement === undefined) delete g.HTMLElement;
+      else g.HTMLElement = origHTMLElement;
+      if (origRAF === undefined) delete g.requestAnimationFrame;
+      else g.requestAnimationFrame = origRAF;
+      if (origCancelRAF === undefined) delete g.cancelAnimationFrame;
+      else g.cancelAnimationFrame = origCancelRAF;
+    }
+  });
 });

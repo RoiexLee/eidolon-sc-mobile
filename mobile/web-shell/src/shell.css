@@ -21,6 +21,14 @@
   --safe-area-bottom: max(var(--eidolon-safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
   --safe-area-left: max(var(--eidolon-safe-left, 0px), env(safe-area-inset-left, 0px));
   --safe-area-right: max(var(--eidolon-safe-right, 0px), env(safe-area-inset-right, 0px));
+
+  /* Effective top safe-area for page headers; zeroed beneath a top-level shell CallBar so safe-area isn't doubled. */
+  --header-safe-top: var(--safe-area-top);
+}
+
+/* While the native soft keyboard is open, bottom controls hug the keyboard edge with zero home-bar gap. */
+html[data-mobile-keyboard="1"] {
+  --safe-area-bottom: 0px;
 }
 
 html,
@@ -29,30 +37,72 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
   -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* Lock top-level shell height to #root (100%) so iOS WKWebView frame resizes during keyboard
+   animations stay pixel-synced without transient 100dvh lag. */
+#root > .h-dvh {
+  height: 100%;
+}
+
+/* Native-app touch feel: suppress web link callout/selection on chrome, keep message text & inputs selectable. */
+header,
+nav,
+button,
+a,
+[role="button"],
+[role="tab"],
+[data-slot="drawer-swipe-handle"] {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+[data-slot="bubble-content"],
+[data-slot="message-content"] p,
+textarea,
+input {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 /* Page headers & conversation top bars absorb top safe area so backgrounds/wallpapers bleed under the status bar. */
 header.shrink-0 {
-  padding-top: var(--safe-area-top);
+  padding-top: var(--header-safe-top);
 }
 
 /* Fixed-height headers (`h-14` in ConversationView, `h-12` in AdminShell) must grow with safe-area-top
    under `box-sizing: border-box`, otherwise top padding crushes content height to 0 and bubbles overlap it. */
 header.shrink-0.h-14 {
-  height: calc(3.5rem + var(--safe-area-top));
+  height: calc(3.5rem + var(--header-safe-top));
 }
 
 header.shrink-0.h-12 {
-  height: calc(3rem + var(--safe-area-top));
+  height: calc(3rem + var(--header-safe-top));
 }
 
 header.shrink-0.min-h-14 {
-  min-height: calc(3.5rem + var(--safe-area-top));
+  min-height: calc(3.5rem + var(--header-safe-top));
 }
 
 header.shrink-0.pt-3 {
-  padding-top: calc(0.75rem + var(--safe-area-top));
+  padding-top: calc(0.75rem + var(--header-safe-top));
+}
+
+/* Top-level shell CallBar (when a call is folded while viewing another tab) absorbs top safe area cleanly,
+   and zeroes `--header-safe-top` for the sibling content area below it so safe area is never applied twice. */
+.h-dvh > div.flex.min-h-0.flex-1.flex-col > div.shrink-0:has(> button.h-call-bar) > button.h-call-bar {
+  padding-top: var(--safe-area-top);
+  height: calc(2.5rem + var(--safe-area-top));
+}
+
+.h-dvh > div.flex.min-h-0.flex-1.flex-col > div.shrink-0:has(> button.h-call-bar) + div.relative {
+  --header-safe-top: 0px;
 }
 
 /* Fullscreen voice call layer header & dock respect notch and bottom home indicator. */
@@ -64,9 +114,32 @@ section.fixed > footer {
   padding-bottom: calc(2rem + var(--safe-area-bottom));
 }
 
+/* Bottom drawers (OutfitPicker, PastConversations, Achievements, Schedule editors) clear the home indicator. */
+[data-slot="drawer-popup"][data-swipe-direction="down"] {
+  padding-bottom: var(--safe-area-bottom);
+}
+
 /* Mobile bottom NavDock absorbs native bottom safe area (iPhone home bar / Android gesture bar). */
 nav[aria-label].border-t {
   padding-bottom: var(--safe-area-bottom);
+}
+
+/* Option A native-IM navigation on mobile (< 768px):
+   - Hide bottom NavDock on all secondary pages (`/conversation/:id`, `/settings/*`, `/play/*`).
+   - Hand off bottom safe-area inset to the conversation composer/cards and secondary scrollable pages. */
+@media (max-width: 767.98px) {
+  html[data-mobile-subpage="1"] nav[aria-label].border-t {
+    display: none;
+  }
+
+  html[data-mobile-in-conversation="1"] .bg-her-wall > form.shrink-0.border-t.bg-background,
+  html[data-mobile-in-conversation="1"] .bg-her-wall > div.shrink-0.border-t.bg-background {
+    padding-bottom: calc(0.5rem + var(--safe-area-bottom));
+  }
+
+  html[data-mobile-subpage="1"]:not([data-mobile-in-conversation="1"]) main.overflow-y-auto > div {
+    padding-bottom: calc(1.5rem + var(--safe-area-bottom));
+  }
 }
 
 /* Standalone full-viewport pages outside NavShell (e.g. /login, /consent, /about) absorb bottom safe area in footer. */
