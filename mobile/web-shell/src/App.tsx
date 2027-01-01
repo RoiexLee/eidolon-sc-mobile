@@ -58,7 +58,12 @@ import {
 } from "./bridge/transportClient";
 import { ExternalAssetSourceSection } from "./components/ExternalAssetSourceSection";
 import { LocalEnhancementKeysSection } from "./components/LocalEnhancementKeysSection";
-import { MobileAboutPage, MobileAboutSettings } from "./components/MobileAboutSettings";
+import {
+  MOBILE_ABOUT_PATH,
+  MobileAboutPage,
+  MobileAboutSettings,
+  UpstreamAboutPage,
+} from "./components/MobileAboutSettings";
 import {
   MOBILE_ASSETS_SETTINGS_PATH,
   MobileSettingsLayout,
@@ -303,7 +308,8 @@ function AppRoutes() {
   if (pathname === "/login") return <LoginPage />;
   if (pathname === "/privacy") return <PrivacyPage />;
   if (pathname === "/terms") return <TermsPage />;
-  if (pathname === "/about") return <MobileAboutPage />;
+  if (pathname === "/about") return <UpstreamAboutPage />;
+  if (pathname === MOBILE_ABOUT_PATH) return <MobileAboutPage />;
 
   if (isInShell(pathname)) {
     return (
