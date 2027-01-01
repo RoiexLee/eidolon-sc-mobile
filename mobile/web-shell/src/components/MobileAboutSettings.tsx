@@ -108,14 +108,6 @@ export function MobileAboutPage() {
             GitHub 仓库（移动端）
             <ExternalLinkIcon data-icon="inline-end" aria-hidden />
           </Button>
-          <Button
-            variant="ghost"
-            nativeButton={false}
-            render={<a href={REPOSITORY_URL} target="_blank" rel="noopener noreferrer" />}
-          >
-            GitHub 仓库（原版）
-            <ExternalLinkIcon data-icon="inline-end" aria-hidden />
-          </Button>
         </section>
       </div>
     </PageShell>
